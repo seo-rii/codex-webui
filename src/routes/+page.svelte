@@ -51,6 +51,7 @@
   import {
     applyStreamEvent,
     createConversationState,
+    getCommandOutput,
     getTurnHistoryItems,
     mergeConversationState,
     mergeConversationTurnState,
@@ -13814,7 +13815,7 @@
 
   function getDeferredToolBody(item: CodexItem) {
     if (item.type === "commandExecution") {
-      return String(item.aggregatedOutput ?? "");
+      return getCommandOutput(item);
     }
     if (item.type === "fileChange") {
       return getFileChangeViews(item)

@@ -289,6 +289,25 @@ function mergeStructuredMetadata(existing: unknown, incoming: unknown): unknown 
   return incoming;
 }
 
+export function getCommandOutput(item: CodexItem): string {
+  if (typeof item.aggregatedOutput === "string" && item.aggregatedOutput.length > 0) {
+    return item.aggregatedOutput;
+  }
+  const result = item.result;
+  if (typeof result === "string") return result;
+  if (!result || typeof result !== "object") return "";
+  const content = "content" in result ? result.content : result;
+  if (typeof content === "string") return content;
+  const parts = Array.isArray(content) ? content : [content];
+  return parts.flatMap((part) => {
+    if (typeof part === "string") return [part];
+    if (!part || typeof part !== "object") return [];
+    if (typeof part.text === "string") return [part.text];
+    if (typeof part.output === "string") return [part.output];
+    return [];
+  }).join("\n");
+}
+
 function commandTextLength(command: unknown) {
   if (typeof command === "string") return command.trim().length;
   return Array.isArray(command) ? command.join(" ").trim().length : 0;

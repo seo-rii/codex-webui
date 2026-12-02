@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   applyStreamEvent,
   createConversationState,
+  getCommandOutput,
   getTurnHistoryItems,
   mergeConversationState,
   mergeConversationTurnState,
@@ -530,4 +531,14 @@ test("truncated command snapshots retain the complete command line for string an
     const merged = mergeConversationTurnState(current, { ...current, items: [{ ...item, command: partial }] });
     assert.deepEqual(merged.items[0].command, command);
   }
+});
+
+test("response-only shell calls display their saved function result until native output is available", () => {
+  const command = { id: "call", type: "commandExecution", aggregatedOutput: "", result: "first line\nsecond line\n" };
+  assert.equal(getCommandOutput(command), "first line\nsecond line\n");
+  assert.equal(getCommandOutput({ ...command, aggregatedOutput: "native output" }), "native output");
+  assert.equal(getCommandOutput({ ...command, result: { content: [
+    { type: "output_text", text: "first" }, { type: "input_image", image_url: "skip" }, { type: "text", text: "second" }
+  ] } }), "first\nsecond");
+  assert.equal(getCommandOutput({ ...command, result: null }), "");
 });

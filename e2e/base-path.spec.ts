@@ -72,3 +72,68 @@ test("serves the static shell under a base path and keeps login state after relo
   await page.reload();
   await expect(page.getByTestId("workspace-shell")).toBeVisible();
 });
+
+test("loads historical commands only when their rows are opened", async ({ page, baseURL }, testInfo) => {
+  const timestamp = Date.parse("2026-05-03T00:00:00Z").toString(16).padStart(12, "0");
+  const sessionId = `${timestamp.slice(0, 8)}-${timestamp.slice(8)}-7${crypto.randomUUID().slice(15)}`;
+  const codexHome = testInfo.config.metadata.codexHome as string;
+  const directory = path.join(codexHome, "sessions", "2026", "05", "03");
+  const rollout = path.join(directory, `rollout-2026-05-03T00-00-00-${sessionId}.jsonl`);
+  const prompt = "Inspect the historical request";
+  const final = "Finished checking the historical request";
+  const command = "echo history-marker";
+  const output = "recorded command output";
+  const records = [
+    ["session_meta", { id: sessionId, cwd: process.cwd(), timestamp: "2026-05-03T00:00:00Z" }],
+    ["event_msg", { type: "task_started", turn_id: "history-turn" }],
+    ["event_msg", { type: "user_message", message: prompt }],
+    ["response_item", { type: "function_call", name: "exec_command", call_id: "history-call", arguments: JSON.stringify({ cmd: command }) }],
+    ["response_item", { type: "function_call_output", call_id: "history-call", output }],
+    ["event_msg", { type: "agent_message", phase: "final_answer", message: final }],
+    ["event_msg", { type: "task_complete", turn_id: "history-turn" }]
+  ];
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(rollout, records.map(([type, payload], i) =>
+    JSON.stringify({ timestamp: `2026-05-03T00:00:0${i}Z`, type, payload })
+  ).join("\n") + "\n");
+
+  const reads: string[] = [];
+  page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+    if (typeof payload !== "string") return;
+    const request = JSON.parse(payload);
+    if (request.params?.sessionId === sessionId &&
+        ["session/turn/get", "session/itemDetail/get"].includes(request.method)) {
+      reads.push(request.method);
+    }
+  }));
+  try {
+    await page.goto("/");
+    await page.getByTestId("login-password").fill(process.env.CODEX_WEBUI_E2E_PASSWORD ?? "test");
+    await page.getByTestId("login-submit").click();
+    await expect(page.getByTestId("workspace-shell")).toBeVisible();
+    await page.goto(`${baseURL}/?session=${sessionId}`);
+    await expect(page.getByText(final, { exact: true })).toBeVisible();
+    await expect(page.getByText(prompt, { exact: true }).last()).toBeVisible();
+    const history = page.getByRole("button", { name: /1 work items/i });
+    const row = page.getByRole("button", { name: new RegExp(command) });
+    await expect(row).toHaveCount(0);
+    expect(reads).toEqual([]);
+    await history.click();
+    await expect(row).toBeVisible();
+    await expect(page.getByText(output, { exact: true })).toHaveCount(0);
+    expect(reads).toEqual(["session/turn/get"]);
+    await row.click();
+    await expect(page.getByText(output, { exact: true })).toBeVisible();
+    await history.click();
+    await history.click();
+    await expect(row).toBeVisible();
+    expect(reads).toEqual(["session/turn/get", "session/itemDetail/get"]);
+    await page.reload();
+    await expect(page.getByText(final, { exact: true })).toBeVisible();
+    await expect(history).toBeVisible();
+    await expect(row).toHaveCount(0);
+    expect(reads).toEqual(["session/turn/get", "session/itemDetail/get"]);
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});

@@ -1,9 +1,6 @@
 import { base } from "$app/paths";
 import { clearSessionBrowserCache } from "$lib/session-browser-cache";
 
-const APP_VERSION_STORAGE_KEY = "codex-webui.app-version";
-const APP_VERSION_FLUSH_STORAGE_KEY = "codex-webui.app-version-flush";
-
 type AppVersionPayload = {
   version?: string;
 };
@@ -34,42 +31,35 @@ async function readCurrentAppVersion() {
   return version || null;
 }
 
-async function clearControlledCacheStorage() {
+async function clearControlledCacheStorage(scopeKey: string) {
   if (!("caches" in window)) {
     return;
   }
 
   try {
     const keys = await window.caches.keys();
-    await Promise.all(keys.filter((key) => key.startsWith("codex-webui-")).map((key) => window.caches.delete(key)));
+    const prefix = `${scopeKey}:codex-webui-shell-`;
+    await Promise.all(keys.filter((key) => key.startsWith(prefix)).map((key) => window.caches.delete(key)));
   } catch {
     // CacheStorage is best-effort and may be blocked in hardened browser profiles.
   }
 }
 
-async function unregisterScopedServiceWorkers() {
+async function unregisterScopedServiceWorkers(scopeUrl: URL) {
   if (!("serviceWorker" in navigator)) {
     return;
   }
 
   try {
-    const scopePrefix = new URL(base ? `${base}/` : "/", window.location.origin).toString();
     const registrations = await navigator.serviceWorker.getRegistrations();
     await Promise.all(
       registrations
-        .filter((registration) => registration.scope.startsWith(scopePrefix))
+        .filter((registration) => registration.scope === scopeUrl.href)
         .map((registration) => registration.unregister())
     );
   } catch {
     // A failed unregister should not block the hard reload fallback.
   }
-}
-
-async function flushAppCachesForVersion(nextVersion: string) {
-  window.sessionStorage.setItem(APP_VERSION_FLUSH_STORAGE_KEY, nextVersion);
-  window.localStorage.setItem(APP_VERSION_STORAGE_KEY, nextVersion);
-  await Promise.all([clearControlledCacheStorage(), clearSessionBrowserCache(), unregisterScopedServiceWorkers()]);
-  window.location.reload();
 }
 
 async function checkAppVersionOnce() {
@@ -78,23 +68,29 @@ async function checkAppVersionOnce() {
     return;
   }
 
-  const previousVersion = window.localStorage.getItem(APP_VERSION_STORAGE_KEY);
+  const scopeUrl = new URL(`${base}/`, window.location.origin);
+  const scopeKey = encodeURIComponent(scopeUrl.pathname);
+  const versionKey = `codex-webui.app-version:${scopeKey}`;
+  const flushKey = `codex-webui.app-version-flush:${scopeKey}`;
+  const previousVersion = window.localStorage.getItem(versionKey);
   if (!previousVersion) {
-    window.localStorage.setItem(APP_VERSION_STORAGE_KEY, nextVersion);
+    window.localStorage.setItem(versionKey, nextVersion);
     return;
   }
 
   if (previousVersion === nextVersion) {
-    window.sessionStorage.removeItem(APP_VERSION_FLUSH_STORAGE_KEY);
+    window.sessionStorage.removeItem(flushKey);
     return;
   }
 
-  if (window.sessionStorage.getItem(APP_VERSION_FLUSH_STORAGE_KEY) === nextVersion) {
-    window.localStorage.setItem(APP_VERSION_STORAGE_KEY, nextVersion);
+  window.localStorage.setItem(versionKey, nextVersion);
+  if (window.sessionStorage.getItem(flushKey) === nextVersion) {
     return;
   }
 
-  await flushAppCachesForVersion(nextVersion);
+  window.sessionStorage.setItem(flushKey, nextVersion);
+  await Promise.all([clearControlledCacheStorage(scopeKey), clearSessionBrowserCache(), unregisterScopedServiceWorkers(scopeUrl)]);
+  window.location.reload();
 }
 
 export function startAppVersionGuard() {

@@ -1,13 +1,7 @@
-const CACHE_NAME = "codex-webui-shell-__CODEX_WEBUI_APP_VERSION__";
-
-function getScopePath() {
-  const pathname = new URL(self.registration.scope).pathname.replace(/\/+$/u, "");
-  return pathname ? `${pathname}/` : "/";
-}
-
-function getAppShellUrl() {
-  return new URL(getScopePath(), self.location.origin).toString();
-}
+const scopePath = new URL(self.registration.scope).pathname;
+const scopeKey = encodeURIComponent(scopePath);
+const CACHE_PREFIX = `${scopeKey}:codex-webui-shell-`;
+const CACHE_NAME = `${scopeKey}:codex-webui-shell-__CODEX_WEBUI_APP_VERSION__`;
 
 function isNavigationRequest(request) {
   if (request.mode === "navigate") {
@@ -28,9 +22,20 @@ function isDynamicEndpoint(url) {
 
 function isResponseInsideScope(response) {
   try {
-    return new URL(response.url).pathname.startsWith(getScopePath());
+    const url = new URL(response.url);
+    return url.origin === self.location.origin && url.pathname.startsWith(scopePath);
   } catch {
     return false;
+  }
+}
+
+function openShellCache() {
+  return caches.open(CACHE_NAME).catch(() => undefined);
+}
+
+function storeResponse(event, cache, key, response) {
+  if (cache) {
+    event.waitUntil(cache.put(key, response.clone()).catch(() => {}));
   }
 }
 
@@ -39,13 +44,13 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) =>
       cache.addAll([
-        getAppShellUrl(),
+        self.registration.scope,
         new URL("manifest.webmanifest", self.registration.scope).toString(),
         new URL("apple-touch-icon.png", self.registration.scope).toString(),
         new URL("icon-192.png", self.registration.scope).toString(),
         new URL("icon-512.png", self.registration.scope).toString()
-      ]).catch(() => {})
-    )
+      ])
+    ).catch(() => {})
   );
 });
 
@@ -53,14 +58,9 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.map((key) => {
-          if (key === CACHE_NAME) {
-            return Promise.resolve();
-          }
-          return caches.delete(key);
-        })
+        keys.filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME).map((key) => caches.delete(key))
       )
-    ).then(() => self.clients.claim())
+    ).catch(() => {}).then(() => self.clients.claim())
   );
 });
 
@@ -75,24 +75,26 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (!url.pathname.startsWith(getScopePath()) || isDynamicEndpoint(url)) {
+  if (!url.pathname.startsWith(scopePath) || isDynamicEndpoint(url)) {
     return;
   }
 
   if (isNavigationRequest(request)) {
     event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
+      openShellCache().then(async (cache) => {
         try {
           const response = await fetch(request, { cache: "no-store", credentials: "include" });
           if (response.redirected && !isResponseInsideScope(response)) {
             return Response.redirect(response.url, 302);
           }
           if (response.ok && isResponseInsideScope(response)) {
-            await cache.put(getAppShellUrl(), response.clone());
+            storeResponse(event, cache, self.registration.scope, response);
           }
           return response;
         } catch {
-          return (await cache.match(request)) || (await cache.match(getAppShellUrl())) || Response.error();
+          return (await cache?.match(request).catch(() => undefined))
+            || (await cache?.match(self.registration.scope).catch(() => undefined))
+            || Response.error();
         }
       })
     );
@@ -104,23 +106,26 @@ self.addEventListener("fetch", (event) => {
   }
 
   event.respondWith(
-    caches.open(CACHE_NAME).then(async (cache) => {
+    openShellCache().then(async (cache) => {
       const isShellMetadata =
         url.pathname.endsWith("/service-worker.js") ||
         url.pathname.endsWith("/manifest.webmanifest") ||
         url.pathname.endsWith("/_app/env.js");
-      const cached = isShellMetadata ? null : await cache.match(request);
+      const cached = isShellMetadata ? null : await cache?.match(request).catch(() => undefined);
+      if (cached && url.pathname.startsWith(`${scopePath}_app/immutable/`)) {
+        return cached;
+      }
       const networkPromise = fetch(request, { credentials: "include" })
-        .then(async (response) => {
-          if (response.ok && !isShellMetadata) {
-            await cache.put(request, response.clone());
+        .then((response) => {
+          if (response.ok && !response.redirected && !isShellMetadata) {
+            storeResponse(event, cache, request, response);
           }
           return response;
         })
         .catch(() => null);
 
       if (cached) {
-        void networkPromise;
+        event.waitUntil(networkPromise);
         return cached;
       }
 

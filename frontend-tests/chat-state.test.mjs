@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   applyStreamEvent,
   createConversationState,
+  getTurnHistoryItems,
   mergeConversationState,
   mergeConversationTurnState,
   sessionStateKey
@@ -468,4 +469,65 @@ test("a fully hydrated turn clears its deferred item count", () => {
   assert.equal(merged.detailState, "full");
   assert.equal(merged.hiddenItemCount, 0);
   assert.equal(merged.items.length, 2);
+});
+
+test("collapsed history exposes prompts and the final response across current and legacy sessions", () => {
+  const prompt = { id: "prompt", type: "userMessage", text: "question" };
+  const commentary = { id: "update", type: "agentMessage", phase: "commentary", text: "working" };
+  const legacy = { id: "legacy", type: "agentMessage", text: "unphased" };
+  const final = { id: "final", type: "agentMessage", phase: "final_answer", text: "answer" };
+  const command = { id: "command", type: "commandExecution" };
+  const marker = { id: "done", type: "task_complete" };
+  const turn = detailWithItems([prompt, commentary, final, legacy, command, marker], "completed").thread.turns[0];
+  assert.deepEqual(getTurnHistoryItems(turn), {
+    userItems: [prompt], finalAgentItem: final, collapsedItems: [commentary, legacy, command]
+  });
+  const old = { ...turn, items: [prompt, legacy, commentary] };
+  assert.equal(getTurnHistoryItems(old).finalAgentItem, legacy);
+  assert.equal(getTurnHistoryItems({ ...old, status: "inProgress" }).finalAgentItem, null);
+  assert.deepEqual(getTurnHistoryItems({ ...old, items: [prompt, commentary], status: "interrupted" }).collapsedItems, [commentary]);
+});
+
+test("collapsed refreshes retain pending live history and reuse previously expanded rows", () => {
+  const turn = detailWithItems([]).thread.turns[0];
+  const summary = { ...turn, detailState: "summary", hiddenItemCount: 2 };
+  assert.equal(mergeConversationTurnState(summary, summary).hiddenItemCount, 2);
+  const full = { ...turn, detailState: "full", hiddenItemCount: 0, items: [
+    { id: "one", type: "commandExecution" }, { id: "two", type: "commandExecution" }
+  ] };
+  const refreshed = mergeConversationTurnState(full, summary);
+  assert.equal(refreshed.hiddenItemCount, 0);
+  assert.equal(refreshed.detailState, "full");
+
+  const newer = mergeConversationTurnState(full, { ...summary, hiddenItemCount: 3 });
+  assert.equal(newer.hiddenItemCount, 3);
+  assert.equal(newer.detailState, "summary");
+});
+
+test("deferred tool headers preserve string commands and previously requested file contents", () => {
+  const file = { id: "file", type: "fileChange", detailState: "loaded", changes: [{ path: "app.ts", diff: "+line" }] };
+  const command = { id: "shell", type: "commandExecution", command: "pwd", aggregatedOutput: "/tmp" };
+  const current = detailWithItems([command, file]).thread.turns[0];
+  const merged = mergeConversationTurnState(current, { ...current, items: [
+    { id: "shell", type: "commandExecution", detailState: "deferred" },
+    { id: "file", type: "fileChange", detailState: "deferred", changes: [{ path: "app.ts" }] }
+  ] });
+  assert.equal(merged.items[0].command, "pwd");
+  assert.equal(merged.items[0].aggregatedOutput, "/tmp");
+  assert.deepEqual(merged.items[1].changes, file.changes);
+});
+
+test("truncated command snapshots retain the complete command line for string and argv representations", () => {
+  for (const [command, partial] of [
+    ["git status --short", "git"],
+    [["git", "status", "--short"], ["git"]],
+    [["bash", "-c", "printf 'long content'"], ["bash", "-c", "printf"]],
+    ["git status --short", ["git"]],
+    [["git", "status", "--short"], "git"]
+  ]) {
+    const item = { id: "shell", type: "commandExecution", command };
+    const current = detailWithItems([item]).thread.turns[0];
+    const merged = mergeConversationTurnState(current, { ...current, items: [{ ...item, command: partial }] });
+    assert.deepEqual(merged.items[0].command, command);
+  }
 });

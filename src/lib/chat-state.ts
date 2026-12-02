@@ -14,6 +14,38 @@ export function sessionStateKey(sessionId: string, profileId: string | null | un
   return `${normalizeSessionStateProfileId(profileId)}\u0000${sessionId}`;
 }
 
+const internalHistoryItemTypes = new Set([
+  "task_complete", "turn_aborted", "turn_started", "turn_completed", "agent_reasoning_section_break"
+]);
+
+const terminalHistoryStatuses = new Set([
+  "completed", "done", "success", "failed", "error", "systemError", "interrupted", "cancelled", "canceled", "aborted"
+]);
+
+export function getTurnHistoryItems(turn: CodexTurn) {
+  let explicitFinal: CodexItem | null = null;
+  let legacyFinal: CodexItem | null = null;
+  for (const item of turn.items) {
+    if (item.type !== "agentMessage") continue;
+    if (item.phase === "final_answer" || item.phase === "finalAnswer") {
+      explicitFinal = item;
+    } else if (!item.phase && terminalHistoryStatuses.has(turn.status)) {
+      legacyFinal = item;
+    }
+  }
+  const finalAgentItem = explicitFinal ?? legacyFinal;
+  const userItems: CodexItem[] = [];
+  const collapsedItems: CodexItem[] = [];
+  for (const item of turn.items) {
+    if (item.type === "userMessage") {
+      userItems.push(item);
+    } else if (item !== finalAgentItem && !internalHistoryItemTypes.has(item.type)) {
+      collapsedItems.push(item);
+    }
+  }
+  return { userItems, finalAgentItem, collapsedItems };
+}
+
 function cloneTurn(turn: CodexTurn): CodexTurn {
   return {
     ...turn,
@@ -82,7 +114,7 @@ function ensureTurn(state: ConversationState, turnId: string, seed?: Partial<Cod
     });
     index = turns.length - 1;
   } else {
-    turns[index] = cloneTurn(turns[index]);
+    turns[index] = { ...turns[index] };
   }
   return {
     turns,
@@ -102,9 +134,9 @@ function upsertItem(turn: CodexTurn, item: CodexItem) {
   if (index === -1) {
     const contextCompactionIndex = isContextCompactionItem(normalizedItem) ? findContextCompactionItemIndex(turn.items) : -1;
     if (contextCompactionIndex !== -1) {
-    const items = [...turn.items];
-    items[contextCompactionIndex] = mergeItem(items[contextCompactionIndex], normalizedItem);
-    turn.items = items;
+      const items = [...turn.items];
+      items[contextCompactionIndex] = mergeItem(items[contextCompactionIndex], normalizedItem);
+      turn.items = items;
       return;
     }
     turn.items = [...turn.items, normalizedItem];
@@ -257,6 +289,11 @@ function mergeStructuredMetadata(existing: unknown, incoming: unknown): unknown 
   return incoming;
 }
 
+function commandTextLength(command: unknown) {
+  if (typeof command === "string") return command.trim().length;
+  return Array.isArray(command) ? command.join(" ").trim().length : 0;
+}
+
 function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem): CodexItem {
   const normalizedIncomingItem: CodexItem = {
     ...incomingItem,
@@ -303,10 +340,16 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem)
     merged.summary = mergeStringArray(existingItem.summary, incomingItem.summary);
   }
   if ("changes" in existingItem || "changes" in incomingItem) {
-    merged.changes = preferRicherArray(existingItem.changes, incomingItem.changes);
+    merged.changes =
+      existingItem.detailState === "loaded" && incomingItem.detailState === "deferred"
+        ? existingItem.changes
+        : preferRicherArray(existingItem.changes, incomingItem.changes);
   }
   if ("command" in existingItem || "command" in incomingItem) {
-    merged.command = preferRicherArray(existingItem.command, incomingItem.command);
+    merged.command =
+      commandTextLength(existingItem.command) > commandTextLength(incomingItem.command)
+        ? existingItem.command
+        : (incomingItem.command ?? existingItem.command);
   }
   if ("diff" in existingItem || "diff" in incomingItem) {
     merged.diff = preferProgressiveString(existingItem.diff, incomingItem.diff);
@@ -470,25 +513,29 @@ function mergeTurn(existingTurn: CodexTurn | undefined, incomingTurn: CodexTurn)
   const completedAt = status === "inProgress" ? null : (incomingTurn.completedAt ?? existingTurn.completedAt);
   const durationMs = status === "inProgress" ? null : (incomingTurn.durationMs ?? existingTurn.durationMs);
 
+  const items = mergeTurnItems(existingTurn.items, incomingTurn.items);
+  let detailState = incomingTurn.detailState ?? existingTurn.detailState;
+  let hiddenItemCount = incomingTurn.hiddenItemCount ?? existingTurn.hiddenItemCount ?? 0;
+  if (existingTurn.detailState === "full" && incomingTurn.detailState !== "full") {
+    // A later collapsed snapshot can cover work the user has already opened.
+    const knownWorkCount = getTurnHistoryItems({ ...incomingTurn, items, status }).collapsedItems.length;
+    if (knownWorkCount >= hiddenItemCount) {
+      detailState = "full";
+      hiddenItemCount = 0;
+    }
+  }
+
   return {
     ...existingTurn,
     ...incomingTurn,
-    items: mergeTurnItems(existingTurn.items, incomingTurn.items),
+    items,
     status,
     error: incomingTurn.error ?? existingTurn.error,
     startedAt: incomingTurn.startedAt ?? existingTurn.startedAt,
     completedAt,
     durationMs,
-    detailState:
-      existingTurn.detailState === "full" && incomingTurn.detailState !== "full"
-        ? "full"
-        : (incomingTurn.detailState ?? existingTurn.detailState),
-    hiddenItemCount:
-      status === "inProgress"
-        ? 0
-        : incomingTurn.detailState === "full"
-          ? Number(incomingTurn.hiddenItemCount ?? 0)
-          : Math.max(Number(existingTurn.hiddenItemCount ?? 0), Number(incomingTurn.hiddenItemCount ?? 0))
+    detailState,
+    hiddenItemCount
   };
 }
 

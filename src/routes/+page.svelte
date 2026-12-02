@@ -51,6 +51,7 @@
   import {
     applyStreamEvent,
     createConversationState,
+    getTurnHistoryItems,
     mergeConversationState,
     mergeConversationTurnState,
     normalizeSessionStateProfileId,
@@ -547,15 +548,6 @@
         key: string;
         items: CodexItem[];
       };
-  type TurnRenderModel = {
-    userItems: CodexItem[];
-    finalAgentItem: CodexItem | null;
-    collapsedItems: CodexItem[];
-    collapsedEntries: RenderableTurnEntry[];
-    visibleSummaryEntries: RenderableTurnEntry[];
-    fullEntries: RenderableTurnEntry[];
-  };
-
   const rawRequestPlaceholder = '{"action":"decline","content":null}';
   const readOnlyParsedCommandTypes = new Set(["read", "list_files", "search"]);
   const scrollBottomThreshold = 48;
@@ -1754,6 +1746,7 @@
   let sessionSelectionVersion = 0;
   let accountProfileSwitchGeneration = 0;
   let accountProfileSwitchQueue: Promise<void> = Promise.resolve();
+  const pendingTurnDetailRequests = new Map<string, Promise<void>>();
   const itemDetailRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lazyWorkspaceLoads = new Map<LazyWorkspaceKind, Promise<void>>();
   let transcriptElement = $state<HTMLDivElement | undefined>(undefined);
@@ -6970,21 +6963,7 @@
           const turnId = String(payload.params.turnId ?? "");
           const itemRecord = payload.params.item as Record<string, unknown> | undefined;
           const itemId = String(itemRecord?.id ?? payload.params.itemId ?? "");
-          const itemType = String(itemRecord?.type ?? "");
-          if (turnId && itemId) {
-            if (payload.method === "item/started" && itemType === "commandExecution") {
-              expandedItems = {
-                ...expandedItems,
-                [getItemKey(turnId, itemId)]: true
-              };
-              void loadItemDetail(turnId, itemId, true);
-            }
-            if (payload.method === "item/completed" && itemType === "commandExecution") {
-              expandedItems = {
-                ...expandedItems,
-                [getItemKey(turnId, itemId)]: false
-              };
-            }
+          if (turnId && itemId && payload.method === "item/completed") {
             scheduleExpandedItemRefresh(turnId, itemId);
           }
         }
@@ -12796,7 +12775,7 @@
     return "";
   }
 
-  function summarizeCommand(item: Record<string, unknown>) {
+  function getCommandText(item: Record<string, unknown>) {
     const command = item.command;
     if (Array.isArray(command)) {
       const fragments = command
@@ -12806,7 +12785,11 @@
       return fragments.join(" ").trim() || m.command();
     }
 
-    return formatValue(command).replace(/\s+/g, " ").trim() || m.command();
+    return formatValue(command).trim() || m.command();
+  }
+
+  function summarizeCommand(item: Record<string, unknown>) {
+    return getCommandText(item).replace(/\s+/g, " ");
   }
 
   function getParsedCommands(item: Record<string, unknown>) {
@@ -13153,11 +13136,10 @@
         return;
       }
 
-      entries.push({
-        kind: "readGroup",
-        key: `read-group:${readOnlyBuffer[0]?.id ?? Math.random().toString(36)}:${readOnlyBuffer.at(-1)?.id ?? ""}`,
-        items: readOnlyBuffer
-      });
+      const first = readOnlyBuffer[0];
+      entries.push(readOnlyBuffer.length === 1
+        ? { kind: "item", key: first.id, item: first }
+        : { kind: "readGroup", key: `read-group:${first.id}`, items: readOnlyBuffer });
       readOnlyBuffer = [];
     };
 
@@ -13166,11 +13148,10 @@
         return;
       }
 
-      entries.push({
-        kind: "fileChangeGroup",
-        key: `file-change-group:${fileChangeBuffer[0]?.id ?? Math.random().toString(36)}:${fileChangeBuffer.at(-1)?.id ?? ""}`,
-        items: fileChangeBuffer
-      });
+      const first = fileChangeBuffer[0];
+      entries.push(fileChangeBuffer.length === 1
+        ? { kind: "item", key: first.id, item: first }
+        : { kind: "fileChangeGroup", key: `file-change-group:${first.id}`, items: fileChangeBuffer });
       fileChangeBuffer = [];
     };
 
@@ -13201,54 +13182,12 @@
     return entries;
   }
 
-  const turnRenderModelCache = new WeakMap<CodexTurn, TurnRenderModel>();
+  const turnRenderModelCache = new WeakMap<CodexTurn, ReturnType<typeof getTurnHistoryItems>>();
 
-  function getTurnRenderModel(turn: CodexTurn): TurnRenderModel {
+  function getTurnRenderModel(turn: CodexTurn) {
     const cached = turnRenderModelCache.get(turn);
-    if (cached) {
-      return cached;
-    }
-
-    let finalAgentItem: CodexItem | null = null;
-    const userItems: CodexItem[] = [];
-    const collapsedItems: CodexItem[] = [];
-    const summaryItems: CodexItem[] = [];
-
-    for (const item of turn.items) {
-      if (item.type === "userMessage") {
-        userItems.push(item);
-      }
-      if (item.type === "agentMessage") {
-        finalAgentItem = item;
-      }
-      if (item.type === "plan" || item.type === "fileChange" || item.type === "imageGeneration") {
-        summaryItems.push(item);
-      }
-    }
-
-    if (finalAgentItem) {
-      for (const item of turn.items) {
-        if (
-          item.type !== "userMessage" &&
-          !isInternalTranscriptItem(item) &&
-          item.type !== "plan" &&
-          item.type !== "fileChange" &&
-          item.type !== "imageGeneration" &&
-          item.id !== finalAgentItem.id
-        ) {
-          collapsedItems.push(item);
-        }
-      }
-    }
-
-    const model: TurnRenderModel = {
-      userItems,
-      finalAgentItem,
-      collapsedItems,
-      collapsedEntries: getRenderableTurnEntries(collapsedItems),
-      visibleSummaryEntries: getRenderableTurnEntries(summaryItems),
-      fullEntries: getRenderableTurnEntries(turn.items.filter((item) => item.type !== "userMessage" && !isInternalTranscriptItem(item)))
-    };
+    if (cached) return cached;
+    const model = getTurnHistoryItems(turn);
     turnRenderModelCache.set(turn, model);
     return model;
   }
@@ -13429,7 +13368,7 @@
 
   function getToolItemSummary(item: CodexItem) {
     if (item.type === "commandExecution") {
-      return isReadOnlyShellCommand(item) ? summarizeReadOnlyCommandGroup([item]) : summarizeCommand(item);
+      return summarizeCommand(item);
     }
     if (item.type === "fileChange") {
       return summarizeFileChanges(item);
@@ -13516,9 +13455,10 @@
     const selectionVersion = sessionSelectionVersion;
     const turn = conversation.thread.turns.find((candidate) => candidate.id === turnId);
     const hasDeferredItems = Number(turn?.hiddenItemCount ?? 0) > 0;
-    if (!turn || (turn.detailState === "full" && !hasDeferredItems) || loadingTurns[turnId]) {
-      return;
-    }
+    if (!turn || !hasDeferredItems) return;
+    const requestKey = JSON.stringify([selectionVersion, turnId]);
+    const pending = pendingTurnDetailRequests.get(requestKey);
+    if (pending) return pending;
 
     loadingTurns = {
       ...loadingTurns,
@@ -13529,14 +13469,13 @@
       [turnId]: ""
     };
 
-    try {
-      const response = await api.getSessionTurn(sessionId, turnId, sessionProfileId);
+    const request = api.getSessionTurn(sessionId, turnId, sessionProfileId).then((response) => {
       if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion) || !conversation) {
         return;
       }
 
       replaceConversationTurn(turnId, response.turn);
-    } catch (error) {
+    }).catch((error) => {
       if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion) || !conversation) {
         return;
       }
@@ -13544,7 +13483,8 @@
         ...turnLoadErrors,
         [turnId]: describeError(error)
       };
-    } finally {
+    }).finally(() => {
+      pendingTurnDetailRequests.delete(requestKey);
       if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion) || !conversation) {
         return;
       }
@@ -13552,7 +13492,9 @@
         ...loadingTurns,
         [turnId]: false
       };
-    }
+    });
+    pendingTurnDetailRequests.set(requestKey, request);
+    return request;
   }
 
   async function applyOlderTurnPage(
@@ -13745,26 +13687,39 @@
         return;
       }
 
-      if (match.requiresFullTurn) {
+      const turn = conversation.thread.turns.find((turn) => turn.id === match.turnId)!;
+      const targetItemId = match.itemId;
+      const { finalAgentItem, userItems } = getTurnRenderModel(turn);
+      const targetInHistory = targetItemId && finalAgentItem?.id !== targetItemId && !userItems.some((item) => item.id === targetItemId);
+      if (match.requiresFullTurn || targetInHistory) {
+        expandedTurnLogs = { ...expandedTurnLogs, [match.turnId]: true };
         await loadTurnDetails(match.turnId);
-        if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) {
-          return;
-        }
-        expandedTurnLogs = {
-          ...expandedTurnLogs,
-          [match.turnId]: true
-        };
+        if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) return;
       }
 
-      if (match.itemId && match.requiresItemDetail) {
-        expandedItems = {
-          ...expandedItems,
-          [getItemKey(match.turnId, match.itemId)]: true
-        };
-        await loadItemDetail(match.turnId, match.itemId);
-        if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) {
-          return;
+      const openedTurn = conversation.thread.turns.find((candidate) => candidate.id === match.turnId);
+      if (!openedTurn) return;
+      if (targetInHistory) {
+        const entries = getRenderableTurnEntries(getTurnRenderModel(openedTurn).collapsedItems);
+        const index = entries.findIndex((entry) => entry.kind === "item"
+          ? entry.item.id === targetItemId
+          : entry.items.some((item) => item.id === targetItemId));
+        if (index >= 0) {
+          turnEntryRenderLimits = {
+            ...turnEntryRenderLimits,
+            [turn.id]: Math.max(getTurnEntryRenderLimit(turn.id), entries.length - index)
+          };
+          const entry = entries[index];
+          if (entry.kind !== "item") {
+            expandedItems = { ...expandedItems, [getItemKey(turn.id, entry.key)]: true };
+          }
         }
+      }
+      const targetItem = openedTurn.items.find((item) => item.id === targetItemId);
+      if (targetItemId && (match.requiresItemDetail || targetItem?.detailState === "deferred")) {
+        expandedItems = { ...expandedItems, [getItemKey(turn.id, targetItemId)]: true };
+        await loadItemDetail(turn.id, targetItemId);
+        if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) return;
       }
 
       suspendTranscriptAutoScrollForUser();
@@ -13832,7 +13787,7 @@
       return;
     }
 
-    if (!force && item.detailState === "loaded") {
+    if (loadingItemDetails[itemKey] || (!force && (item.detailState === "loaded" || item.detailState === "inline"))) {
       return;
     }
 
@@ -13852,33 +13807,6 @@
       }
       updateConversationItem(turnId, itemId, response.item);
     } catch (error) {
-      const message =
-        error instanceof Error ? error.message : typeof error === "string" ? error : "";
-      if (
-        message.includes("Transcript item detail not found.") &&
-        conversation &&
-        matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)
-      ) {
-        try {
-          const response = await api.getSessionTurn(sessionId, turnId, sessionProfileId);
-          if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion) || !conversation) {
-            return;
-          }
-          replaceConversationTurn(turnId, response.turn);
-          expandedItems = {
-            ...expandedItems,
-            [itemKey]: false
-          };
-          itemDetailErrors = {
-            ...itemDetailErrors,
-            [itemKey]: ""
-          };
-          return;
-        } catch {
-          // Fall through to surface the original detail error.
-        }
-      }
-
       if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion) || !conversation) {
         return;
       }
@@ -13913,7 +13841,8 @@
   function scheduleExpandedItemRefresh(turnId: string, itemId: string) {
     const sessionId = selectedSessionId;
     const itemKey = getItemKey(turnId, itemId);
-    if (!sessionId || !expandedItems[itemKey] || itemDetailRefreshTimers.has(itemKey)) {
+    const selectionVersion = sessionSelectionVersion;
+    if (!sessionId || !expandedTurnLogs[turnId] || !expandedItems[itemKey] || itemDetailRefreshTimers.has(itemKey)) {
       return;
     }
 
@@ -13921,10 +13850,14 @@
       itemKey,
       setTimeout(() => {
         itemDetailRefreshTimers.delete(itemKey);
-        if (selectedSessionId !== sessionId) {
+        if (sessionSelectionVersion !== selectionVersion || !expandedTurnLogs[turnId] || !expandedItems[itemKey]) {
           return;
         }
-        void loadItemDetail(turnId, itemId, true);
+        if (loadingItemDetails[itemKey]) {
+          scheduleExpandedItemRefresh(turnId, itemId);
+        } else {
+          void loadItemDetail(turnId, itemId, true);
+        }
       }, 240)
     );
   }
@@ -14035,32 +13968,6 @@
     return true;
   }
 
-  function getFinalAgentItem(turn: ConversationState["thread"]["turns"][number]) {
-    return getTurnRenderModel(turn).finalAgentItem;
-  }
-
-  function getCollapsedTurnItems(turn: ConversationState["thread"]["turns"][number]) {
-    return getTurnRenderModel(turn).collapsedItems;
-  }
-
-  function isInternalTranscriptItem(item: CodexItem) {
-    return [
-      "task_complete",
-      "turn_aborted",
-      "turn_started",
-      "turn_completed",
-      "agent_reasoning_section_break"
-    ].includes(item.type);
-  }
-
-  function getVisibleSummaryEntries(turn: ConversationState["thread"]["turns"][number]) {
-    if (!shouldCollapseTurnLogs(turn)) {
-      return [] as RenderableTurnEntry[];
-    }
-
-    return getTurnRenderModel(turn).visibleSummaryEntries;
-  }
-
   function getFileChangeEntryKey(turnId: string, itemId: string, change: FileChangeView) {
     return `${turnId}:${itemId}:${change.path}:${change.movePath ?? ""}`;
   }
@@ -14075,30 +13982,6 @@
       ...expandedFileChangeEntries,
       [nextKey]: !expandedFileChangeEntries[nextKey]
     };
-  }
-
-  function getCollapsedTurnEntries(turn: ConversationState["thread"]["turns"][number]) {
-    return getTurnRenderModel(turn).collapsedEntries;
-  }
-
-  function getTurnEntries(turn: ConversationState["thread"]["turns"][number]) {
-    return getTurnRenderModel(turn).fullEntries;
-  }
-
-  function getCollapsedTurnProgressCount(turn: ConversationState["thread"]["turns"][number]) {
-    if (turn.detailState === "summary" && typeof turn.hiddenItemCount === "number") {
-      return turn.hiddenItemCount + (conversation?.livePlans[turn.id] ? 1 : 0) + (conversation?.liveDiffs[turn.id] ? 1 : 0);
-    }
-    return (
-      getTurnRenderModel(turn).collapsedEntries.length +
-      (conversation?.livePlans[turn.id] ? 1 : 0) +
-      (conversation?.liveDiffs[turn.id] ? 1 : 0)
-    );
-  }
-
-  function shouldCollapseTurnLogs(turn: ConversationState["thread"]["turns"][number]) {
-    const model = getTurnRenderModel(turn);
-    return !isTurnRunning(turn.id) && Boolean(model.finalAgentItem) && getCollapsedTurnProgressCount(turn) > 0;
   }
 
   function isTurnLogExpanded(turnId: string) {
@@ -14130,80 +14013,9 @@
     await loadTurnDetails(turnId);
   }
 
-  async function toggleReadOnlyCommandGroup(turnId: string, groupId: string, items: CodexItem[]) {
-    const itemKey = getItemKey(turnId, groupId);
-    const nextExpanded = !expandedItems[itemKey];
-    expandedItems = {
-      ...expandedItems,
-      [itemKey]: nextExpanded
-    };
-
-    if (!nextExpanded) {
-      return;
-    }
-
-    loadingItemDetails = {
-      ...loadingItemDetails,
-      [itemKey]: true
-    };
-    itemDetailErrors = {
-      ...itemDetailErrors,
-      [itemKey]: ""
-    };
-
-    try {
-      await Promise.all(items.map((item) => loadItemDetail(turnId, item.id)));
-      const firstError = items.map((item) => getItemDetailError(turnId, item.id)).find((value) => value.length > 0) ?? "";
-      if (firstError) {
-        itemDetailErrors = {
-          ...itemDetailErrors,
-          [itemKey]: firstError
-        };
-      }
-    } finally {
-      loadingItemDetails = {
-        ...loadingItemDetails,
-        [itemKey]: false
-      };
-    }
-  }
-
-  async function toggleFileChangeGroup(turnId: string, groupId: string, items: CodexItem[]) {
-    const itemKey = getItemKey(turnId, groupId);
-    const nextExpanded = !expandedItems[itemKey];
-    expandedItems = {
-      ...expandedItems,
-      [itemKey]: nextExpanded
-    };
-
-    if (!nextExpanded) {
-      return;
-    }
-
-    loadingItemDetails = {
-      ...loadingItemDetails,
-      [itemKey]: true
-    };
-    itemDetailErrors = {
-      ...itemDetailErrors,
-      [itemKey]: ""
-    };
-
-    try {
-      await Promise.all(items.map((item) => loadItemDetail(turnId, item.id)));
-      const firstError = items.map((item) => getItemDetailError(turnId, item.id)).find((value) => value.length > 0) ?? "";
-      if (firstError) {
-        itemDetailErrors = {
-          ...itemDetailErrors,
-          [itemKey]: firstError
-        };
-      }
-    } finally {
-      loadingItemDetails = {
-        ...loadingItemDetails,
-        [itemKey]: false
-      };
-    }
+  function toggleTurnItemGroup(turnId: string, groupId: string) {
+    const key = getItemKey(turnId, groupId);
+    expandedItems = { ...expandedItems, [key]: !expandedItems[key] };
   }
 
   function getCodeDiffTabHeight(change: FileChangeView) {
@@ -15025,7 +14837,9 @@
                   {/if}
                 {#each visibleTranscriptTurns as turn, visibleTurnIndex (turn.id)}
                   {@const turnModel = getTurnRenderModel(turn)}
-                  {@const collapsedProgressCount = getCollapsedTurnProgressCount(turn)}
+                  {@const collapsedProgressCount = Math.max(turn.hiddenItemCount ?? 0, turnModel.collapsedItems.length)
+                    + (turn.id !== conversation.activeTurnId && conversation.livePlans[turn.id] ? 1 : 0)
+                    + (turn.id !== conversation.activeTurnId && conversation.liveDiffs[turn.id] ? 1 : 0)}
                   <div
                     class={`space-y-8 rounded-[1.75rem] px-3 py-3 transition-[background-color,box-shadow,border-color] duration-300 ${
                       sessionTurnSearchFocusedTurnId === turn.id
@@ -15069,52 +14883,41 @@
                     <div class="flex gap-4">
                       <div class="flex-shrink-0 w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shadow-sm mt-1"><Bot size={18} /></div>
                       <div class="flex-1 min-w-0 space-y-6">
-                        {#if shouldCollapseTurnLogs(turn)}
-                          {#if collapsedProgressCount > 0}
-                            <div class="turn-card-shell border border-gray-100 rounded-xl bg-gray-50/50 overflow-hidden">
-                              <button
-                                class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-4 py-3 hover:bg-gray-100/50 transition-colors"
-                                data-sticky-level="0"
-                                onclick={() => void toggleTurnLogs(turn.id)}
-                              >
-                                <div class="flex items-center gap-3">
-                                  <div class="p-1.5 bg-white border border-gray-200 rounded-lg text-gray-400"><History size={14} /></div>
-                                  <span class="text-xs font-bold text-gray-600 tracking-tight uppercase">{m.work_steps_count({ count: String(collapsedProgressCount) })}</span>
-                                </div>
-                                <ChevronDown size={14} class="text-gray-400 {isTurnLogExpanded(turn.id) ? 'rotate-180' : ''} transition-transform" />
-                              </button>
-                              {#if isTurnLogExpanded(turn.id)}
-                                <div class="turn-card-expand p-4 pt-0 space-y-4 bg-white/50 border-t border-gray-100" transition:slide|local={{ duration: 220 }}>
-                                  {#if isTurnLoading(turn.id)}<div class="py-4 flex items-center justify-center gap-2 text-xs text-gray-400"><RefreshCw size={12} class="animate-spin" />{m.loading()}</div>
-                                  {:else if getTurnLoadError(turn.id)}<div class="p-3 bg-red-50 text-red-600 rounded-xl text-xs">{getTurnLoadError(turn.id)}</div>
-                                  {:else}
-                                    {@const collapsedEntries = turnModel.collapsedEntries}
-                                    {@const hiddenCollapsedEntryCount = getHiddenTurnEntryCount(turn.id, collapsedEntries)}
-                                    {@const visibleCollapsedEntries = getVisibleTurnEntries(turn.id, collapsedEntries)}
-                                    {@render renderHiddenTurnEntriesControl(turn.id, hiddenCollapsedEntryCount, collapsedEntries)}
-                                    {#each visibleCollapsedEntries as entry (entry.key)}{@render renderTurnEntry(turn.id, entry, 1)}{/each}
-                                  {/if}
-                                </div>
-                              {/if}
-                            </div>
-                          {/if}
-                          {#each turnModel.visibleSummaryEntries as entry (entry.key)}{@render renderTurnEntry(turn.id, entry, 0)}{/each}
-                          {#if turnModel.finalAgentItem}
-                            {@render renderTurnItem(turn.id, turnModel.finalAgentItem, 0)}
-                            {@render renderMessageTimestamp(turn.completedAt, ui.agentReplyTimestamp, "left")}
-                          {/if}
-                        {:else}
-                          {@const fullEntries = turnModel.fullEntries}
-                          {@const hiddenFullEntryCount = getHiddenTurnEntryCount(turn.id, fullEntries)}
-                          {@const visibleFullEntries = getVisibleTurnEntries(turn.id, fullEntries)}
-                          {@render renderHiddenTurnEntriesControl(turn.id, hiddenFullEntryCount, fullEntries)}
-                          {#each visibleFullEntries as entry (entry.key)}{@render renderTurnEntry(turn.id, entry, 0)}{/each}
-                          {#if turn.completedAt}
-                            {@render renderMessageTimestamp(turn.completedAt, ui.agentReplyTimestamp, "left")}
-                          {/if}
+                        {#if collapsedProgressCount > 0}
+                          <div class="turn-card-shell border border-gray-100 rounded-xl bg-gray-50/50 overflow-hidden">
+                            <button
+                              class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-4 py-3 hover:bg-gray-100/50 transition-colors"
+                              data-sticky-level="0"
+                              aria-expanded={isTurnLogExpanded(turn.id)}
+                              onclick={() => void toggleTurnLogs(turn.id)}
+                            >
+                              <div class="flex items-center gap-3">
+                                <div class="p-1.5 bg-white border border-gray-200 rounded-lg text-gray-400"><History size={14} /></div>
+                                <span class="text-xs font-bold text-gray-600 tracking-tight uppercase">{m.work_steps_count({ count: String(collapsedProgressCount) })}</span>
+                              </div>
+                              <ChevronDown size={14} class="text-gray-400 {isTurnLogExpanded(turn.id) ? 'rotate-180' : ''} transition-transform" />
+                            </button>
+                            {#if isTurnLogExpanded(turn.id)}
+                              <div class="turn-card-expand p-4 pt-0 space-y-4 bg-white/50 border-t border-gray-100" transition:slide|local={{ duration: 220 }}>
+                                {#if isTurnLoading(turn.id)}<div class="py-4 flex items-center justify-center gap-2 text-xs text-gray-400"><RefreshCw size={12} class="animate-spin" />{m.loading()}</div>
+                                {:else if getTurnLoadError(turn.id)}<div class="p-3 bg-red-50 text-red-600 rounded-xl text-xs">{getTurnLoadError(turn.id)} <button class="ml-2 font-bold underline" onclick={() => void loadTurnDetails(turn.id)} type="button">{m.load_details()}</button></div>
+                                {:else}
+                                  {@const collapsedEntries = getRenderableTurnEntries(turnModel.collapsedItems)}
+                                  {@const hiddenCollapsedEntryCount = getHiddenTurnEntryCount(turn.id, collapsedEntries)}
+                                  {@const visibleCollapsedEntries = getVisibleTurnEntries(turn.id, collapsedEntries)}
+                                  {@render renderHiddenTurnEntriesControl(turn.id, hiddenCollapsedEntryCount, collapsedEntries)}
+                                  {#each visibleCollapsedEntries as entry (entry.key)}{@render renderTurnEntry(turn.id, entry, 1)}{/each}
+                                {/if}
+                              </div>
+                            {/if}
+                          </div>
                         {/if}
-                        
-                        {#if conversation.livePlans[turn.id] && turn.id !== conversation.activeTurnId}
+                        {#if turnModel.finalAgentItem}
+                          {@render renderTurnItem(turn.id, turnModel.finalAgentItem, 0)}
+                          {@render renderMessageTimestamp(turn.completedAt, ui.agentReplyTimestamp, "left")}
+                        {/if}
+
+                        {#if isTurnLogExpanded(turn.id) && conversation.livePlans[turn.id] && turn.id !== conversation.activeTurnId}
                           <div class="turn-card-shell w-full min-w-0 border border-amber-100 rounded-xl bg-amber-50/30 overflow-hidden">
                             <div class="turn-card-header turn-card-header--amber px-4 py-2 border-b border-amber-100 flex items-center gap-2 text-[10px] font-bold text-amber-700 uppercase tracking-widest" data-sticky-level="0"><ListTodo size={12} /><span>{ui.livePlan}</span></div>
                             <div class="p-4 text-sm text-gray-700 space-y-3">
@@ -15130,7 +14933,7 @@
                             </div>
                           </div>
                         {/if}
-                        {#if conversation.liveDiffs[turn.id] && turn.id !== conversation.activeTurnId}
+                        {#if isTurnLogExpanded(turn.id) && conversation.liveDiffs[turn.id] && turn.id !== conversation.activeTurnId}
                           {@const turnDiffStats = diffLineStats(conversation.liveDiffs[turn.id])}
                           <div class="turn-card-shell group bg-gray-50 border border-gray-200 rounded-xl overflow-hidden">
                             <button
@@ -17908,7 +17711,7 @@
     </div>
   {:else if ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"].includes(item.type)}
     <div class="turn-card-shell border border-gray-200 rounded-2xl bg-white overflow-hidden shadow-sm hover:shadow-md transition-shadow">
-      <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-2.5 px-3 py-2.25 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel} onclick={() => void toggleToolItem(turnId, item.id)}>
+      <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-2.5 px-3 py-2.25 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel} aria-expanded={isItemExpanded(turnId, item.id)} onclick={() => void toggleToolItem(turnId, item.id)}>
         <div class="flex min-w-0 flex-1 items-center gap-2.5">
           <div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-500">
             {#if item.type === 'commandExecution'}
@@ -17927,7 +17730,7 @@
           </div>
         </div>
         <div class="flex shrink-0 items-center gap-2">
-          {#if item.type === "commandExecution" && item.exitCode !== null}
+          {#if item.type === "commandExecution" && item.exitCode != null}
             <span class="px-1.5 py-0.5 bg-gray-100 text-[9px] font-bold text-gray-500 rounded uppercase tracking-tighter">{m.exit_label()} {item.exitCode}</span>
           {/if}
           <ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, item.id) ? 'rotate-180' : ''} transition-transform" />
@@ -17935,13 +17738,16 @@
       </button>
       {#if isItemExpanded(turnId, item.id)}
         <div class="turn-card-expand p-0 border-t border-gray-100" transition:slide|local={{ duration: 220 }}>
-          {#if isItemDetailLoading(turnId, item.id)}
+          {#if item.type === "commandExecution" && item.command}
+            <pre class="overflow-x-auto whitespace-pre-wrap break-words border-b border-gray-100 px-4 py-2 font-mono text-xs">{getCommandText(item)}</pre>
+          {/if}
+          {#if isItemDetailLoading(turnId, item.id) && item.detailState !== "loaded"}
             {#if item.type === "fileChange"}
               {@render renderDiffLoadingCard(ui.computingDiffs)}
             {:else}
               <div class="flex items-center justify-center gap-2 p-6 text-xs italic text-gray-400"><RefreshCw size={15} class="animate-spin" />{ui.fetching}</div>
             {/if}
-          {:else if getItemDetailError(turnId, item.id)}<div class="p-4 bg-red-50 text-red-600 text-xs border-t border-red-100">{getItemDetailError(turnId, item.id)}</div>
+          {:else if getItemDetailError(turnId, item.id)}<div class="p-4 bg-red-50 text-red-600 text-xs border-t border-red-100">{getItemDetailError(turnId, item.id)} <button class="ml-2 font-bold underline" onclick={() => void loadItemDetail(turnId, item.id, true)} type="button">{m.load_details()}</button></div>
           {:else if item.type === "fileChange" && getFileChangeViews(item).length > 0}
             <div class="p-0 space-y-0">{#each getFileChangeViews(item) as change}<div class="border-b border-gray-100 last:border-0"><button class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-4 py-1.75 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel + 1} onclick={() => toggleFileChangeEntry(turnId, item.id, change)}><div class="flex items-center gap-2"><span class="text-[10px] font-mono font-bold text-gray-600">{change.path}</span><span class="px-1.5 py-0.5 bg-gray-100 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{change.kind}</span></div><ChevronDown size={12} class="text-gray-300 {isFileChangeEntryExpanded(turnId, item.id, change) ? 'rotate-180' : ''} transition-transform" /></button>{#if isFileChangeEntryExpanded(turnId, item.id, change)}<div class="turn-card-expand bg-gray-50 p-0 border-t border-gray-100" transition:slide|local={{ duration: 180 }}>{#if change.renderable}<LazyMonacoDiffEditor fallbackText={change.diff} height={400} modified={change.modified} original={change.original} path={change.path} />{:else}<pre class="p-3 text-[10px] font-mono text-gray-600 overflow-x-auto">{change.diff}</pre>{/if}</div>{/if}</div>{/each}</div>
           {:else if item.type === "dynamicToolCall" && (getDynamicToolTextItems(item).length > 0 || getDynamicToolImageUrls(item).length > 0)}
@@ -17977,17 +17783,20 @@
   {#if entry.kind === "item"}{@render renderTurnItem(turnId, entry.item, stickyLevel)}
   {:else if entry.kind === "readGroup"}
     <div class="turn-card-shell border border-gray-200 rounded-2xl bg-white overflow-hidden shadow-sm">
-      <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-2.5 px-3 py-2.25 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel} onclick={() => void toggleReadOnlyCommandGroup(turnId, entry.key, entry.items)}><div class="flex min-w-0 flex-1 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400">{#if getReadOnlyCommandGroupKind(entry.items) === "git"}<GitBranch size={14} />{:else}<Search size={14} />{/if}</div><div class="min-w-0 flex-1 text-left"><h4 class="truncate text-[11px] font-bold leading-tight text-gray-900">{getReadOnlyCommandGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeReadOnlyCommandGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{ui.opsCount(entry.items.length)}</span><ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, entry.key) ? 'rotate-180' : ''} transition-transform" /></div></button>
+      <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-2.5 px-3 py-2.25 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel} aria-expanded={isItemExpanded(turnId, entry.key)} onclick={() => toggleTurnItemGroup(turnId, entry.key)}><div class="flex min-w-0 flex-1 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400">{#if getReadOnlyCommandGroupKind(entry.items) === "git"}<GitBranch size={14} />{:else}<Search size={14} />{/if}</div><div class="min-w-0 flex-1 text-left"><h4 class="truncate text-[11px] font-bold leading-tight text-gray-900">{getReadOnlyCommandGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeReadOnlyCommandGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{ui.opsCount(entry.items.length)}</span><ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, entry.key) ? 'rotate-180' : ''} transition-transform" /></div></button>
       {#if isItemExpanded(turnId, entry.key)}
-        <div class="turn-card-expand border-t border-gray-100 bg-gray-50/30" transition:slide|local={{ duration: 220 }}>{#if isItemDetailLoading(turnId, entry.key)}<div class="flex justify-center p-5 text-xs italic text-gray-400 animate-pulse">{ui.readingFileData}</div>
-          {:else}<div class="p-0">{#each entry.items as commandItem}<div class="border-b border-gray-100 p-3 last:border-0"><div class="mb-1.5 flex items-center justify-between"><span class="text-[10px] font-bold uppercase tracking-widest text-gray-500">{summarizeCommand(commandItem)}</span>{#if commandItem.exitCode !== null}<span class="text-[9px] font-mono text-gray-400">{m.exit_label()} {commandItem.exitCode}</span>{/if}</div>{@render renderCappedOutput(String(commandItem.aggregatedOutput ?? ""), getOutputPreviewKey(turnId, `${entry.key}:${commandItem.id}`), true)}</div>{/each}</div>{/if}</div>
+        <div class="turn-card-expand space-y-2 border-t border-gray-100 p-2" transition:slide|local={{ duration: 220 }}>
+          {#each entry.items as item (item.id)}
+            {@render renderTurnItem(turnId, item, stickyLevel + 1)}
+          {/each}
+        </div>
       {/if}
     </div>
   {:else}
     <div class="turn-card-shell border border-gray-200 rounded-2xl bg-white overflow-hidden shadow-sm">
       <div class="turn-card-header turn-card-header--neutral flex items-center gap-2 pr-3" data-sticky-level={stickyLevel}>
-        <button class="min-w-0 flex-1 flex items-center justify-between px-3 py-2.25 hover:bg-gray-50 transition-colors" onclick={() => void toggleFileChangeGroup(turnId, entry.key, entry.items)} type="button"><div class="flex min-w-0 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400"><FileDiff size={14} /></div><div class="min-w-0 text-left"><h4 class="text-[11px] font-bold leading-tight text-gray-900">{getFileChangeGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeFileChangeGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{getFileChangeGroupSummaryEntries(entry.items).length} {m.files_count_label()}</span><ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, entry.key) ? 'rotate-180' : ''} transition-transform" /></div></button>
-        {#if getFileChangeGroupViews(entry.items).length > 0}
+        <button class="min-w-0 flex-1 flex items-center justify-between px-3 py-2.25 hover:bg-gray-50 transition-colors" aria-expanded={isItemExpanded(turnId, entry.key)} onclick={() => toggleTurnItemGroup(turnId, entry.key)} type="button"><div class="flex min-w-0 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400"><FileDiff size={14} /></div><div class="min-w-0 text-left"><h4 class="text-[11px] font-bold leading-tight text-gray-900">{getFileChangeGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeFileChangeGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{getFileChangeGroupSummaryEntries(entry.items).length} {m.files_count_label()}</span><ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, entry.key) ? 'rotate-180' : ''} transition-transform" /></div></button>
+        {#if entry.items.every((item) => item.detailState === "loaded")}
           <button
             class="shrink-0 rounded-md border border-gray-200 bg-white px-2.5 py-1 text-[10px] font-bold text-gray-700 transition-colors hover:bg-gray-50"
             onclick={(event) => {
@@ -18001,8 +17810,11 @@
         {/if}
       </div>
       {#if isItemExpanded(turnId, entry.key)}
-        <div class="turn-card-expand border-t border-gray-100" transition:slide|local={{ duration: 220 }}>{#if isItemDetailLoading(turnId, entry.key)}{@render renderDiffLoadingCard(ui.computingDiffs)}
-          {:else}<div class="p-0">{#each getFileChangeGroupViews(entry.items) as change}<div class="border-b border-gray-100 last:border-0"><button class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-5 py-2 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel + 1} onclick={() => toggleFileChangeEntry(turnId, entry.key, change)}><span class="text-[10px] font-mono font-bold text-gray-600">{change.path}</span><ChevronDown size={12} class="text-gray-300 {isFileChangeEntryExpanded(turnId, entry.key, change) ? 'rotate-180' : ''} transition-transform" /></button>{#if isFileChangeEntryExpanded(turnId, entry.key, change)}<div class="turn-card-expand bg-gray-50 border-t border-gray-100" transition:slide|local={{ duration: 180 }}>{#if change.renderable}<LazyMonacoDiffEditor fallbackText={change.diff} height={400} modified={change.modified} original={change.original} path={change.path} />{:else}<pre class="p-4 text-[10px] font-mono text-gray-600 overflow-x-auto">{change.diff}</pre>{/if}</div>{/if}</div>{/each}</div>{/if}</div>
+        <div class="turn-card-expand space-y-2 border-t border-gray-100 p-2" transition:slide|local={{ duration: 220 }}>
+          {#each entry.items as item (item.id)}
+            {@render renderTurnItem(turnId, item, stickyLevel + 1)}
+          {/each}
+        </div>
       {/if}
     </div>
   {/if}

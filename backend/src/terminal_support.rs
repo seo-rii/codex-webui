@@ -156,6 +156,62 @@ async fn spawn_terminal_process(cwd: &str) -> Result<Child> {
     }
 }
 
+const TERMINAL_BATCH_BYTES: usize = 16 * 1024;
+const TERMINAL_BATCH_DELAY: Duration = Duration::from_millis(50);
+
+fn complete_terminal_utf8_len(bytes: &[u8]) -> usize {
+    // A UTF-8 character can leave at most three incomplete bytes at the end.
+    let start = bytes.len().saturating_sub(3);
+    let tail = &bytes[start..];
+    if let Some(lead) = tail.iter().rposition(|byte| byte & 0xc0 != 0x80)
+        && std::str::from_utf8(&tail[lead..]).is_err_and(|error| error.error_len().is_none())
+    {
+        return start + lead;
+    }
+    bytes.len()
+}
+
+async fn forward_terminal_output(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    session: &TerminalSession,
+) -> std::io::Result<()> {
+    let mut buffer = [0_u8; TERMINAL_BATCH_BYTES];
+    let mut used = 0;
+    loop {
+        let mut read = reader.read(&mut buffer[used..]).await;
+        let batch_delay = tokio::time::sleep(TERMINAL_BATCH_DELAY);
+        tokio::pin!(batch_delay);
+        while let Ok(count @ 1..) = read {
+            used += count;
+            if used == buffer.len() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut batch_delay => break,
+                result = reader.read(&mut buffer[used..]) => read = result,
+            }
+        }
+
+        let finished = !matches!(read, Ok(1..));
+        let end = if finished {
+            used
+        } else {
+            complete_terminal_utf8_len(&buffer[..used])
+        };
+        if end > 0 {
+            session
+                .append_output(&String::from_utf8_lossy(&buffer[..end]))
+                .await;
+        }
+        if finished {
+            return read.map(|_| ());
+        }
+        buffer.copy_within(end..used, 0);
+        used -= end;
+    }
+}
+
 pub(crate) async fn create_terminal(
     state: AppState,
     cwd: Option<String>,
@@ -230,44 +286,8 @@ pub(crate) async fn create_terminal(
 
     let output_session = session.clone();
     tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        let mut buffer = [0_u8; 4096];
-        let mut pending_output = String::new();
-        loop {
-            let read_result = if pending_output.is_empty() {
-                Ok(reader.read(&mut buffer).await)
-            } else {
-                tokio::time::timeout(Duration::from_millis(50), reader.read(&mut buffer)).await
-            };
-            match read_result {
-                Ok(Ok(0)) => {
-                    if !pending_output.is_empty() {
-                        output_session.append_output(&pending_output).await;
-                    }
-                    break;
-                }
-                Ok(Ok(read)) => {
-                    let text = String::from_utf8_lossy(&buffer[..read]).to_string();
-                    pending_output.push_str(&text);
-                    if pending_output.len() >= 16 * 1024 {
-                        output_session.append_output(&pending_output).await;
-                        pending_output.clear();
-                    }
-                }
-                Ok(Err(error)) => {
-                    if !pending_output.is_empty() {
-                        output_session.append_output(&pending_output).await;
-                    }
-                    warn!("terminal output stream failed: {error:#}");
-                    break;
-                }
-                Err(_) => {
-                    if !pending_output.is_empty() {
-                        output_session.append_output(&pending_output).await;
-                        pending_output.clear();
-                    }
-                }
-            }
+        if let Err(error) = forward_terminal_output(stdout, &output_session).await {
+            warn!("terminal output stream failed: {error:#}");
         }
     });
 
@@ -329,4 +349,95 @@ pub(crate) async fn close_terminal(state: AppState, terminal_id: &str) -> Result
 
     emit_terminals_updated(&state).await;
     Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn test_session() -> Arc<TerminalSession> {
+        Arc::new(TerminalSession {
+            summary: Mutex::new(TerminalSummaryState {
+                id: "test".into(),
+                title: "test".into(),
+                cwd: ".".into(),
+                status: "running".into(),
+                created_at: 0,
+                last_activity_at: 0,
+                exit_code: None,
+            }),
+            stdin: Mutex::new(None),
+            buffer: Mutex::new(String::new()),
+            relay: broadcast::channel(16).0,
+            pid: None,
+            process_identity: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn terminal_keeps_utf8_across_size_limit_and_replaces_incomplete_eof() {
+        let prefix = "x".repeat(TERMINAL_BATCH_BYTES - 1);
+        let mut data = prefix.as_bytes().to_vec();
+        data.extend_from_slice("한🙂".as_bytes());
+        data.extend_from_slice(&[0xff, 0xed, 0x95]);
+        let session = test_session();
+        let mut output = session.relay.subscribe();
+        forward_terminal_output(&data[..], &session).await.unwrap();
+        assert_eq!(output.try_recv().unwrap()["params"]["text"], prefix);
+        assert_eq!(output.try_recv().unwrap()["params"]["text"], "한🙂��");
+    }
+
+    #[tokio::test]
+    async fn terminal_timeout_keeps_incomplete_character_for_next_batch() {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let session = test_session();
+        let mut output = session.relay.subscribe();
+        let task =
+            tokio::spawn(async move { forward_terminal_output(reader, &session).await.unwrap() });
+        writer.write_all(b"ready:\xed\x95").await.unwrap();
+        let prefix = tokio::time::timeout(Duration::from_secs(3), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefix["params"]["text"], "ready:");
+        writer.write_all(&[0x9c]).await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(output.recv().await.unwrap()["params"]["text"], "한");
+        assert!(matches!(
+            output.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_flushes_during_continuous_small_writes() {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        let session = test_session();
+        let mut output = session.relay.subscribe();
+        let task_session = session.clone();
+        let task = tokio::spawn(async move {
+            forward_terminal_output(reader, &task_session)
+                .await
+                .unwrap()
+        });
+        let mut writes = 0;
+        let mut ticker = tokio::time::interval(Duration::from_millis(5));
+        let batch_len = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    event = output.recv() => break event.unwrap()["params"]["text"].as_str().unwrap().len(),
+                    _ = ticker.tick() => {
+                        writer.write_all(b".").await.unwrap();
+                        writes += 1;
+                    }
+                }
+            }
+        }).await.expect("low-rate output should be visible while the stream is active");
+        assert!(batch_len > 0 && batch_len < TERMINAL_BATCH_BYTES);
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(session.buffer.lock().await.len(), writes);
+    }
 }

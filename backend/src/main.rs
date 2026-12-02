@@ -45,7 +45,7 @@ use subtle::ConstantTimeEq;
 use time::Duration as CookieDuration;
 use tokio::{
     fs as tokio_fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     process::{Child, Command},
     runtime::Builder as TokioRuntimeBuilder,
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch},

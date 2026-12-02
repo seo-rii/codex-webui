@@ -5,16 +5,16 @@ pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Res
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
 
-    let cache_key = relative_path.to_string_lossy().into_owned();
+    let cache_key = relative_path.to_string_lossy();
     let cacheable = static_asset_backend_cacheable(route_path);
     if cacheable {
-        if let Some(cached) = state
+        let cached = state
             .static_asset_cache
             .lock()
             .await
-            .get(&cache_key)
-            .cloned()
-        {
+            .get(cache_key.as_ref())
+            .cloned();
+        if let Some(cached) = cached {
             return static_asset_response(cached);
         }
     }
@@ -24,7 +24,7 @@ pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Res
         if cacheable {
             let mut cache = state.static_asset_cache.lock().await;
             if asset.bytes.len() <= STATIC_ASSET_CACHE_MAX_BYTES {
-                cache.insert(cache_key, asset.clone());
+                cache.insert(cache_key.into_owned(), asset.clone());
             }
 
             let mut total_bytes = cache.values().map(|asset| asset.bytes.len()).sum::<usize>();
@@ -125,10 +125,9 @@ async fn load_static_asset(
 
     if static_asset_is_text(asset_path) {
         let text = tokio_fs::read_to_string(asset_path).await.ok()?;
-        let replaced = text.replace(STATIC_BASE_PLACEHOLDER, &config.base_path);
         return Some(CachedStaticAsset {
             created_at: Instant::now(),
-            bytes: Bytes::from(replaced),
+            bytes: static_text_bytes(text, &config.base_path),
             content_type,
             cache_control,
         });
@@ -141,6 +140,39 @@ async fn load_static_asset(
         content_type,
         cache_control,
     })
+}
+
+fn static_text_bytes(text: String, base_path: &str) -> Bytes {
+    if text.contains(STATIC_BASE_PLACEHOLDER) {
+        Bytes::from(text.replace(STATIC_BASE_PLACEHOLDER, base_path))
+    } else {
+        Bytes::from(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_text_without_a_placeholder_reuses_the_file_buffer() {
+        let input = "export const worker = true;\n".repeat(1_024);
+        let allocation = input.as_ptr();
+        let len = input.len();
+        let result = static_text_bytes(input, "/tools");
+        assert_eq!(result.len(), len);
+        assert_eq!(result.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn static_text_rewrites_every_placeholder_for_root_and_nested_mounts() {
+        let input = format!("{STATIC_BASE_PLACEHOLDER}/app {STATIC_BASE_PLACEHOLDER}/icon");
+        assert_eq!(static_text_bytes(input.clone(), "").as_ref(), b"/app /icon");
+        assert_eq!(
+            static_text_bytes(input, "/tools/webui").as_ref(),
+            b"/tools/webui/app /tools/webui/icon"
+        );
+    }
 }
 
 fn static_asset_response(asset: CachedStaticAsset) -> Response {

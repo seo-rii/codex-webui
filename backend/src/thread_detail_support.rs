@@ -796,6 +796,64 @@ fn visit_rollout_lines(
     Ok(())
 }
 
+struct LocatedTurnRange {
+    bytes: std::ops::Range<u64>,
+    independent_and_complete: bool,
+}
+
+// Logical offsets are reusable only for the exact physical file revision. A
+// fresh snapshot is cheap on Unix, including for atomically replaced rollouts.
+#[derive(Clone, PartialEq, Eq)]
+struct TurnRangeRevision {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn turn_range_revision(metadata: &fs::Metadata) -> Option<TurnRangeRevision> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.is_file() && metadata.ino() != 0).then(|| TurnRangeRevision {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+struct CachedTurnRange {
+    path: PathBuf,
+    turn_id: String,
+    revision: TurnRangeRevision,
+    bytes: std::ops::Range<u64>,
+}
+
+static TURN_RANGES: std::sync::Mutex<VecDeque<CachedTurnRange>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+fn cached_turn_range(
+    path: &Path,
+    turn_id: &str,
+    revision: &TurnRangeRevision,
+) -> Option<std::ops::Range<u64>> {
+    TURN_RANGES
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.path == path && entry.turn_id == turn_id && &entry.revision == revision)
+        .map(|entry| entry.bytes.clone())
+}
+
 // Most completed turns occupy one contiguous range. Keep the full suffix for
 // rollbacks, late results or other references that can still modify this turn.
 fn requested_turn_range(
@@ -803,7 +861,7 @@ fn requested_turn_range(
     range: std::ops::Range<u64>,
     skip_partial: bool,
     turn_id: &str,
-) -> Result<Option<std::ops::Range<u64>>, String> {
+) -> Result<Option<LocatedTurnRange>, String> {
     let mut start = None;
     let mut end = None;
     let mut completed = false;
@@ -843,20 +901,25 @@ fn requested_turn_range(
             end = Some(offset);
             need_suffix = !completed;
         } else {
-            if selected && record.kind == "event_msg" && payload.kind == "task_complete" {
-                completed = true;
+            if selected && record.kind == "event_msg" {
+                match payload.kind.as_str() {
+                    "task_complete" => completed = true,
+                    "task_started" => completed = false,
+                    _ => {}
+                }
             }
             if let Some(id) = payload.call_id {
                 call_ids.insert(id);
             }
         }
     })?;
-    Ok(start.map(|start| {
-        start..if need_suffix {
+    Ok(start.map(|start| LocatedTurnRange {
+        bytes: start..if need_suffix {
             range.end
         } else {
             end.unwrap_or(range.end)
-        }
+        },
+        independent_and_complete: completed && !need_suffix,
     }))
 }
 
@@ -941,8 +1004,11 @@ fn rollout_tail_records_with_filter(
     parse_record: impl Fn(&str) -> serde_json::Result<Option<Value>>,
     purpose: RolloutTailPurpose,
 ) -> Result<RolloutRecordWindow, String> {
-    let metadata =
-        fs::metadata(path).map_err(|error| format!("failed to stat rollout file: {error}"))?;
+    let mut file =
+        fs::File::open(path).map_err(|error| format!("failed to open rollout file: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to stat rollout file: {error}"))?;
     let file_len = metadata.len();
     let modified_at_ms = metadata
         .modified()
@@ -960,8 +1026,6 @@ fn rollout_tail_records_with_filter(
         } else {
             file_len.saturating_sub(window)
         };
-        let mut file = fs::File::open(path)
-            .map_err(|error| format!("failed to open rollout file: {error}"))?;
         let starts_at_line_boundary = if start == 0 {
             true
         } else {
@@ -975,15 +1039,37 @@ fn rollout_tail_records_with_filter(
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))
             .map_err(|error| format!("failed to seek rollout file: {error}"))?;
         let mut parsed = ParsedRolloutLines::default();
+        let mut new_range = None;
         if purpose == RolloutTailPurpose::ExpandedTurn
             && let Some(turn_id) = expected_turn_id
         {
-            let range = requested_turn_range(
-                &mut file,
-                start..file_len,
-                !starts_at_line_boundary,
-                turn_id,
-            )?;
+            let revision = turn_range_revision(&metadata);
+            let cached = revision
+                .as_ref()
+                .and_then(|revision| cached_turn_range(path, turn_id, revision));
+            let range = if cached.is_some() {
+                cached
+            } else {
+                requested_turn_range(
+                    &mut file,
+                    start..file_len,
+                    !starts_at_line_boundary,
+                    turn_id,
+                )?
+                .map(|located| {
+                    if located.independent_and_complete
+                        && let Some(revision) = revision
+                    {
+                        new_range = Some(CachedTurnRange {
+                            path: path.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            revision,
+                            bytes: located.bytes.clone(),
+                        });
+                    }
+                    located.bytes
+                })
+            };
             if range.is_none() && start > 0 {
                 // Older turns need a marker search from the beginning. Stream the
                 // bytes once instead of repeatedly growing a session-sized buffer.
@@ -1082,6 +1168,16 @@ fn rollout_tail_records_with_filter(
         {
             let metadata_after = fs::metadata(path)
                 .map_err(|error| format!("failed to restat rollout file: {error}"))?;
+            if !corruption_detected
+                && !trailing_incomplete
+                && let Some(entry) = new_range
+                && turn_range_revision(&metadata_after).as_ref() == Some(&entry.revision)
+                && let Ok(mut entries) = TURN_RANGES.lock()
+            {
+                entries.retain(|old| old.path != entry.path || old.turn_id != entry.turn_id);
+                entries.push_front(entry);
+                entries.truncate(128);
+            }
             let modified_at_ms_after = metadata_after
                 .modified()
                 .ok()
@@ -3761,6 +3857,7 @@ fn requested_turn_range_handles_late_results_and_rollbacks() {
             "wanted",
         )
         .unwrap()
+        .map(|located| located.bytes)
     };
     let offset = before.len() as u64;
     assert_eq!(locate(&log, 0), Some(offset..offset + wanted.len() as u64));
@@ -3830,4 +3927,72 @@ fn requested_item_decoding_skips_sibling_outputs_and_merges_commands() {
         assert!(turn["items"][sibling]["result"].is_null());
         assert!(turn["items"][0]["aggregatedOutput"].is_null());
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn requested_range_cache_reuses_only_unchanged_independent_turns() {
+    use std::io::Write;
+
+    let path = std::env::temp_dir().join(format!("turn-range-{}.jsonl", uuid::Uuid::new_v4()));
+    let event = |kind: &str, id: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"event_msg","payload":{"type":kind,"turn_id":id,"last_agent_message":"done"}})
+        )
+    };
+    let log = event("task_started", "target") + &event("task_complete", "target");
+    fs::write(&path, &log).unwrap();
+    let revision = || turn_range_revision(&fs::metadata(&path).unwrap()).unwrap();
+    let lookup = || cached_turn_range(&path, "target", &revision());
+    let read = || {
+        rollout_tail_records_with_filter(
+            &path,
+            1,
+            64,
+            u64::MAX,
+            Some("target"),
+            parse_rollout_detail_record,
+            RolloutTailPurpose::ExpandedTurn,
+        )
+        .unwrap()
+    };
+    assert_eq!(lookup(), None);
+    let first = read();
+    assert_eq!(lookup(), Some(0..log.len() as u64));
+    assert_eq!(read().records.len(), first.records.len());
+
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}})
+    )
+    .unwrap();
+    assert_eq!(lookup(), None);
+    assert!(
+        build_turn_window_from_rollout_records(read(), 1)
+            .turns
+            .is_empty()
+    );
+    assert_eq!(lookup(), None);
+
+    let replacement = path.with_extension("new");
+    fs::write(&replacement, &log).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(lookup(), None);
+    assert_eq!(read().records.len(), 2);
+    assert!(lookup().is_some());
+    let replacement = path.with_extension("new");
+    fs::write(&replacement, log.replace("target", "second")).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(lookup(), None);
+    assert!(
+        read()
+            .records
+            .iter()
+            .all(|r| r.value["payload"]["turn_id"] != "target")
+    );
+    assert_eq!(lookup(), None);
+    fs::remove_file(path).unwrap();
 }

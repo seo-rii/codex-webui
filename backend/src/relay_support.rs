@@ -21,6 +21,152 @@ async fn send_relay_envelope(out_tx: &WsOutbound, message: ServerEnvelope, conte
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct DeltaKey<'a> {
+    method: &'a str,
+    turn_id: &'a str,
+    item_id: &'a str,
+    role: &'a str,
+    summary_index: Option<i64>,
+}
+
+impl DeltaKey<'_> {
+    fn can_batch(&self) -> bool {
+        if self.method == "thread/realtime/transcript/delta" {
+            !self.role.is_empty()
+        } else {
+            !self.turn_id.is_empty() && !self.item_id.is_empty()
+        }
+    }
+}
+
+fn session_delta(event: &Value) -> Option<(DeltaKey<'_>, &str)> {
+    let method = event.get("method")?.as_str()?;
+    if !matches!(
+        method,
+        "item/commandExecution/outputDelta"
+            | "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/reasoning/textDelta"
+            | "item/reasoning/summaryTextDelta"
+            | "thread/realtime/transcript/delta"
+    ) {
+        return None;
+    }
+    let params = &event["params"];
+    Some((
+        DeltaKey {
+            method,
+            turn_id: params["turnId"].as_str().unwrap_or_default(),
+            item_id: params["itemId"].as_str().unwrap_or_default(),
+            role: params["role"].as_str().unwrap_or_default(),
+            summary_index: params["summaryIndex"].as_i64(),
+        },
+        params["delta"].as_str().unwrap_or_default(),
+    ))
+}
+
+struct PendingDelta {
+    event: Value,
+    started_at: Instant,
+}
+
+impl PendingDelta {
+    fn matches(&self, key: &DeltaKey<'_>) -> bool {
+        session_delta(&self.event).is_some_and(|(pending, _)| &pending == key)
+    }
+
+    fn append(&mut self, text: &str, sequence: Option<u64>) {
+        if let Some(Value::String(delta)) = self
+            .event
+            .get_mut("params")
+            .and_then(|params| params.get_mut("delta"))
+        {
+            delta.push_str(text);
+        }
+        if let Some(sequence) = sequence {
+            self.event["streamSequence"] = Value::from(sequence);
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.event["params"]["delta"]
+            .as_str()
+            .unwrap_or_default()
+            .len()
+            >= RELAY_DELTA_MAX_BYTES
+            || self.started_at.elapsed() >= RELAY_DELTA_MAX_FLUSH_INTERVAL
+    }
+
+    fn finish(mut self) -> Value {
+        let params = &mut self.event["params"];
+        let length = params["delta"].as_str().unwrap_or_default().chars().count();
+        params["deltaLength"] = Value::from(length);
+        self.event
+    }
+}
+
+#[cfg(test)]
+mod delta_batch_tests {
+    use super::*;
+
+    #[test]
+    fn delta_batch_counts_unicode_once_and_preserves_sequence_range() {
+        let mut batch = PendingDelta {
+            event: json!({
+                "method": "item/agentMessage/delta",
+                "streamSequenceStart": 3, "streamSequence": 3,
+                "params": { "turnId": "t", "itemId": "i", "delta": "한", "deltaLength": 1 }
+            }),
+            started_at: Instant::now(),
+        };
+        batch.append("글", Some(4));
+        batch.append("🌱", Some(5));
+        let event = batch.finish();
+        assert_eq!(event["params"]["delta"], "한글🌱");
+        assert_eq!(event["params"]["deltaLength"], 3);
+        assert_eq!(event["streamSequenceStart"], 3);
+        assert_eq!(event["streamSequence"], 5);
+    }
+
+    #[test]
+    fn delta_batch_compares_turn_and_item_ids_independently() {
+        let batch = PendingDelta {
+            event: json!({
+                "method": "item/agentMessage/delta",
+                "params": { "turnId": "a\0b", "itemId": "c", "delta": "1" }
+            }),
+            started_at: Instant::now(),
+        };
+        let event = json!({
+            "method": "item/agentMessage/delta",
+            "params": { "turnId": "a", "itemId": "b\0c", "delta": "2" }
+        });
+        assert!(!batch.matches(&session_delta(&event).unwrap().0));
+    }
+}
+
+async fn flush_pending_delta(
+    pending: &mut Option<PendingDelta>,
+    out_tx: &WsOutbound,
+    profile_id: &str,
+    session_id: &str,
+) -> bool {
+    let Some(batch) = pending.take() else {
+        return true;
+    };
+    send_relay_envelope(
+        out_tx,
+        ServerEnvelope::Event {
+            session_id: session_id.to_owned(),
+            profile_id: profile_id.to_owned(),
+            event: batch.finish(),
+        },
+        "session-subscription-output-delta",
+    )
+    .await
+}
+
 pub(crate) async fn subscribe_session(
     state: AppState,
     out_tx: WsOutbound,
@@ -37,218 +183,79 @@ pub(crate) async fn subscribe_session(
     let cleanup_state = state.clone();
     let stream_out_tx = out_tx.clone();
     let handle = tokio::spawn(async move {
-        let mut pending_delta_event: Option<Value> = None;
-        let mut pending_delta_key = String::new();
-        let mut pending_delta_started_at: Option<Instant> = None;
+        let mut pending: Option<PendingDelta> = None;
         loop {
-            let received = if pending_delta_event.is_some() {
+            let received = if pending.is_some() {
                 tokio::time::timeout(RELAY_DELTA_IDLE_FLUSH_TIMEOUT, receiver.recv()).await
             } else {
                 Ok(receiver.recv().await)
             };
             match received {
                 Err(_) => {
-                    if let Some(event) = pending_delta_event.take() {
-                        if !send_relay_envelope(
-                            &stream_out_tx,
-                            ServerEnvelope::Event {
-                                session_id: session_key.clone(),
-                                profile_id: profile_key.clone(),
-                                event,
-                            },
-                            "session-subscription-output-delta",
-                        )
-                        .await
-                        {
-                            break;
-                        }
+                    if !flush_pending_delta(
+                        &mut pending,
+                        &stream_out_tx,
+                        &profile_key,
+                        &session_key,
+                    )
+                    .await
+                    {
+                        break;
                     }
-                    pending_delta_key.clear();
-                    pending_delta_started_at = None;
                 }
                 Ok(Ok(event)) => {
-                    let Some(mut event) = filter_session_event_for_role(role, event) else {
+                    let Some(event) = filter_session_event_for_role(role, event) else {
                         continue;
                     };
-
-                    let event_method = event
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if matches!(
-                        event_method.as_str(),
-                        "item/commandExecution/outputDelta"
-                            | "item/agentMessage/delta"
-                            | "item/plan/delta"
-                            | "item/reasoning/textDelta"
-                            | "item/reasoning/summaryTextDelta"
-                            | "thread/realtime/transcript/delta"
-                    ) {
-                        let params = event.get("params").and_then(Value::as_object);
-                        let turn_id = params
-                            .and_then(|params| params.get("turnId"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let item_id = params
-                            .and_then(|params| params.get("itemId"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let role = params
-                            .and_then(|params| params.get("role"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let summary_index = params
-                            .and_then(|params| params.get("summaryIndex"))
-                            .and_then(Value::as_i64)
-                            .map(|value| value.to_string())
-                            .unwrap_or_default();
-                        let delta = params
-                            .and_then(|params| params.get("delta"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        if delta.is_empty() {
+                    if let Some((key, text)) = session_delta(&event) {
+                        if text.is_empty() {
                             continue;
                         }
-                        let missing_required_key =
-                            if event_method == "thread/realtime/transcript/delta" {
-                                role.is_empty()
+                        if key.can_batch() {
+                            if let Some(batch) =
+                                pending.as_mut().filter(|batch| batch.matches(&key))
+                            {
+                                batch.append(text, event["streamSequence"].as_u64());
                             } else {
-                                turn_id.is_empty() || item_id.is_empty()
-                            };
-                        if missing_required_key {
-                            if let Some(pending_event) = pending_delta_event.take() {
-                                if !send_relay_envelope(
+                                if !flush_pending_delta(
+                                    &mut pending,
                                     &stream_out_tx,
-                                    ServerEnvelope::Event {
-                                        session_id: session_key.clone(),
-                                        profile_id: profile_key.clone(),
-                                        event: pending_event,
-                                    },
-                                    "session-subscription-output-delta",
+                                    &profile_key,
+                                    &session_key,
                                 )
                                 .await
                                 {
                                     break;
                                 }
-                            }
-                            pending_delta_key.clear();
-                        } else {
-                            let next_key = format!(
-                                "{event_method}\u{0}{turn_id}\u{0}{item_id}\u{0}{role}\u{0}{summary_index}"
-                            );
-                            if pending_delta_event.is_some() && pending_delta_key == next_key {
-                                pending_delta_started_at.get_or_insert_with(Instant::now);
-                                let stream_sequence =
-                                    event.get("streamSequence").and_then(Value::as_u64);
-                                if let (Some(stream_sequence), Some(pending)) =
-                                    (stream_sequence, pending_delta_event.as_mut())
-                                {
-                                    if let Some(pending) = pending.as_object_mut() {
-                                        pending.insert(
-                                            "streamSequence".to_string(),
-                                            json!(stream_sequence),
-                                        );
-                                    }
-                                }
-                                if let Some(params) = pending_delta_event
-                                    .as_mut()
-                                    .and_then(|pending| pending.get_mut("params"))
-                                    .and_then(Value::as_object_mut)
-                                {
-                                    let mut next_delta = params
-                                        .get("delta")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_string();
-                                    next_delta.push_str(&delta);
-                                    params.insert(
-                                        "deltaLength".to_string(),
-                                        json!(next_delta.chars().count()),
-                                    );
-                                    params.insert("delta".to_string(), Value::String(next_delta));
-                                }
-                            } else {
-                                if let Some(pending_event) = pending_delta_event.take() {
-                                    if !send_relay_envelope(
-                                        &stream_out_tx,
-                                        ServerEnvelope::Event {
-                                            session_id: session_key.clone(),
-                                            profile_id: profile_key.clone(),
-                                            event: pending_event,
-                                        },
-                                        "session-subscription-output-delta",
-                                    )
-                                    .await
-                                    {
-                                        break;
-                                    }
-                                }
-                                pending_delta_key = next_key;
-                                pending_delta_started_at = Some(Instant::now());
-                                event.get_mut("params").and_then(Value::as_object_mut).map(
-                                    |params| {
-                                        params.insert(
-                                            "deltaLength".to_string(),
-                                            json!(delta.chars().count()),
-                                        );
-                                    },
-                                );
-                                pending_delta_event = Some(event);
-                            }
-                            let pending_delta_bytes = pending_delta_event
-                                .as_ref()
-                                .and_then(|pending| pending.get("params"))
-                                .and_then(|params| params.get("delta"))
-                                .and_then(Value::as_str)
-                                .map(str::len)
-                                .unwrap_or(0);
-                            let pending_delta_elapsed =
-                                pending_delta_started_at.is_some_and(|started_at| {
-                                    started_at.elapsed() >= RELAY_DELTA_MAX_FLUSH_INTERVAL
+                                pending = Some(PendingDelta {
+                                    event,
+                                    started_at: Instant::now(),
                                 });
-                            if pending_delta_bytes >= RELAY_DELTA_MAX_BYTES || pending_delta_elapsed
+                            }
+                            if pending.as_ref().is_some_and(PendingDelta::ready)
+                                && !flush_pending_delta(
+                                    &mut pending,
+                                    &stream_out_tx,
+                                    &profile_key,
+                                    &session_key,
+                                )
+                                .await
                             {
-                                if let Some(pending_event) = pending_delta_event.take() {
-                                    if !send_relay_envelope(
-                                        &stream_out_tx,
-                                        ServerEnvelope::Event {
-                                            session_id: session_key.clone(),
-                                            profile_id: profile_key.clone(),
-                                            event: pending_event,
-                                        },
-                                        "session-subscription-output-delta",
-                                    )
-                                    .await
-                                    {
-                                        break;
-                                    }
-                                }
-                                pending_delta_key.clear();
-                                pending_delta_started_at = None;
+                                break;
                             }
                             continue;
                         }
                     }
-
-                    if let Some(pending_event) = pending_delta_event.take() {
-                        if !send_relay_envelope(
-                            &stream_out_tx,
-                            ServerEnvelope::Event {
-                                session_id: session_key.clone(),
-                                profile_id: profile_key.clone(),
-                                event: pending_event,
-                            },
-                            "session-subscription-output-delta",
-                        )
-                        .await
-                        {
-                            break;
-                        }
+                    if !flush_pending_delta(
+                        &mut pending,
+                        &stream_out_tx,
+                        &profile_key,
+                        &session_key,
+                    )
+                    .await
+                    {
+                        break;
                     }
-                    pending_delta_key.clear();
-                    pending_delta_started_at = None;
                     if !send_relay_envelope(
                         &stream_out_tx,
                         ServerEnvelope::Event {
@@ -279,18 +286,7 @@ pub(crate) async fn subscribe_session(
                 Ok(Err(broadcast::error::RecvError::Closed)) => break,
             }
         }
-        if let Some(event) = pending_delta_event.take() {
-            let _ = send_relay_envelope(
-                &stream_out_tx,
-                ServerEnvelope::Event {
-                    session_id: session_key.clone(),
-                    profile_id: profile_key.clone(),
-                    event,
-                },
-                "session-subscription-output-delta",
-            )
-            .await;
-        }
+        let _ = flush_pending_delta(&mut pending, &stream_out_tx, &profile_key, &session_key).await;
         drop(receiver);
         prune_unused_session_relay(&cleanup_state, &profile_key, &session_key).await;
     });

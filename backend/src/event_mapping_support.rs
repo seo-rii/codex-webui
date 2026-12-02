@@ -74,10 +74,10 @@ pub(crate) fn prepare_session_deferred_item_payload(
     turn_id: &str,
     item_index: usize,
 ) -> Value {
-    let mut normalized = normalize_session_item_payload(item, turn_id, item_index)
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let mut normalized = match normalize_session_item_payload(item, turn_id, item_index) {
+        Value::Object(fields) => fields,
+        _ => Default::default(),
+    };
     let item_type = normalized
         .get("type")
         .and_then(Value::as_str)
@@ -113,11 +113,10 @@ pub(crate) fn prepare_session_deferred_item_payload(
         }
         "fileChange" => {
             remove_deferred_item_detail_fields(&mut normalized);
-            let changes = normalized
-                .get("changes")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let changes = match normalized.remove("changes") {
+                Some(Value::Array(changes)) => changes,
+                _ => Vec::new(),
+            };
             let first_path = changes
                 .iter()
                 .find_map(|entry: &Value| entry.get("path").and_then(value_text));
@@ -394,8 +393,7 @@ pub(crate) fn map_app_server_computer_frame_notification(
 pub(crate) fn map_app_server_session_notification(
     notification: &AppServerNotification,
 ) -> Option<Value> {
-    let params = notification.params.as_object().cloned().unwrap_or_default();
-    let mut mapped = params.clone();
+    let mut mapped = notification.params.as_object().cloned().unwrap_or_default();
 
     match notification.method.as_str() {
         "turn/started" | "turn/completed" => {
@@ -410,7 +408,7 @@ pub(crate) fn map_app_server_session_notification(
             } else {
                 "completed"
             };
-            let mut turn = mapped.get("turn").cloned().unwrap_or_else(|| {
+            let mut turn = mapped.remove("turn").unwrap_or_else(|| {
                 json!({
                     "id": fallback_turn_id,
                     "status": fallback_status,
@@ -433,13 +431,13 @@ pub(crate) fn map_app_server_session_notification(
             mapped.insert("turn".to_string(), normalized_turn);
         }
         "item/started" | "item/completed" => {
+            let mut item = mapped.remove("item").unwrap_or_else(
+                || json!({ "id": mapped.get("itemId").cloned().unwrap_or(Value::Null) }),
+            );
             let turn_id = mapped
                 .get("turnId")
                 .and_then(Value::as_str)
                 .unwrap_or("turn-0");
-            let mut item = mapped.get("item").cloned().unwrap_or_else(
-                || json!({ "id": mapped.get("itemId").cloned().unwrap_or(Value::Null) }),
-            );
             if let Some(item_object) = item.as_object_mut() {
                 let needs_id = item_object
                     .get("id")
@@ -534,22 +532,21 @@ pub(crate) fn map_app_server_session_notification(
             let delta = mapped
                 .get("delta")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+                .unwrap_or_default();
             if delta.is_empty() {
                 return None;
             }
-            mapped.insert("delta".to_string(), Value::String(delta.clone()));
             mapped.insert("deltaLength".to_string(), json!(delta.chars().count()));
         }
         _ => {}
     }
 
-    Some(json!({
+    let mut event = json!({
         "kind": "notification",
-        "method": notification.method,
-        "params": Value::Object(mapped)
-    }))
+        "method": notification.method
+    });
+    event["params"] = Value::Object(mapped);
+    Some(event)
 }
 
 pub(crate) fn map_app_server_global_notification(

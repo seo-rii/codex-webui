@@ -4559,10 +4559,9 @@
   function measureTranscriptTurn(node: HTMLElement, initialTurnId: string) {
     let turnId = initialTurnId;
     const recordHeight = (entry?: ResizeObserverEntry) => {
-      const borderBoxSize = entry?.borderBoxSize;
-      const nextHeight = Array.isArray(borderBoxSize)
-        ? borderBoxSize[0]?.blockSize
-        : borderBoxSize?.blockSize;
+      // Older ResizeObserver implementations report a single box.
+      const boxes = entry?.borderBoxSize as readonly ResizeObserverSize[] | ResizeObserverSize | undefined;
+      const nextHeight = boxes && ("blockSize" in boxes ? boxes.blockSize : boxes[0]?.blockSize);
       queueTranscriptTurnMeasurement(turnId, nextHeight ?? node.getBoundingClientRect().height);
     };
     const observer =

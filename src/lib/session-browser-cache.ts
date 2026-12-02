@@ -10,7 +10,7 @@ type CacheEnvelope<T> = {
 };
 
 const DB_NAME = "codex-webui-browser-cache";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const BROWSER_CACHE_OPERATION_TIMEOUT_MS = 1_500;
 const PERSISTENT_PRUNE_INTERVAL_MS = 30_000;
 const STORE_LIMITS: Record<CacheStoreName, { maxEntries: number; ttlMs: number }> = {
@@ -100,16 +100,21 @@ function openDatabase() {
 
     request.onupgradeneeded = () => {
       const database = request.result;
-      if (!database.objectStoreNames.contains("session-lists")) {
-        database.createObjectStore("session-lists", { keyPath: "key" });
-      }
-      if (!database.objectStoreNames.contains("session-details")) {
-        database.createObjectStore("session-details", { keyPath: "key" });
+      for (const name of ["session-lists", "session-details"]) {
+        const store = database.objectStoreNames.contains(name)
+          ? request.transaction!.objectStore(name)
+          : database.createObjectStore(name, { keyPath: "key" });
+        store.createIndex("savedAt", "savedAt");
       }
     };
 
     request.onsuccess = () => {
-      resolve(request.result);
+      const database = request.result;
+      database.onversionchange = () => {
+        database.close();
+        databasePromise = null;
+      };
+      resolve(database);
     };
 
     request.onerror = () => {
@@ -214,26 +219,23 @@ async function prunePersistentStore(storeName: CacheStoreName) {
   try {
     await withBrowserCacheTimeout(
       runStoreRequest<void>(storeName, "readwrite", (store, resolve, reject) => {
-        const request = store.getAll();
-        request.onsuccess = () => {
-          const entries = ((request.result as CacheEnvelope<unknown>[] | undefined) ?? []).filter(Boolean);
-          const expiredKeys = entries.filter((entry) => isExpiredEnvelope(storeName, entry)).map((entry) => entry.key);
-          const maxEntries = STORE_LIMITS[storeName].maxEntries;
-          const overflowKeys =
-            entries.length > maxEntries
-              ? entries
-                  .filter((entry) => !expiredKeys.includes(entry.key))
-                  .sort((left, right) => left.savedAt - right.savedAt)
-                  .slice(0, entries.length - maxEntries)
-                  .map((entry) => entry.key)
-              : [];
-          for (const key of new Set([...expiredKeys, ...overflowKeys])) {
-            store.delete(key);
-          }
-          resolve();
-        };
-        request.onerror = () => {
-          reject(request.error ?? new Error("Browser cache prune failed."));
+        const { maxEntries, ttlMs } = STORE_LIMITS[storeName];
+        const cutoff = Date.now() - ttlMs;
+        const count = store.count();
+        store.transaction.oncomplete = () => resolve();
+        store.transaction.onabort = () => reject(store.transaction.error ?? new Error("Browser cache prune aborted."));
+        count.onsuccess = () => {
+          let remaining = count.result;
+          const request = store.index("savedAt").openKeyCursor();
+          request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor || (remaining <= maxEntries && Number(cursor.key) >= cutoff)) {
+              return;
+            }
+            store.delete(cursor.primaryKey);
+            remaining -= 1;
+            cursor.continue();
+          };
         };
       })
     );

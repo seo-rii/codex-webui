@@ -168,7 +168,8 @@
   } from "$lib/types";
 
   const SESSION_LIST_BROWSER_CACHE_SCHEMA_VERSION = 2;
-  const SESSION_DETAIL_BROWSER_CACHE_SCHEMA_VERSION = 2;
+  const SESSION_DETAIL_BROWSER_CACHE_SCHEMA_VERSION = 3;
+  const SESSION_DETAIL_CACHE_HEAD_START_MS = 50;
   const SESSION_LIST_VERSION_HINT_LIMIT = 240;
   const SESSION_DETAIL_VERSION_HINT_LIMIT = 5_000;
   const transcriptTurnEstimatedHeight = 420;
@@ -296,7 +297,6 @@
   const HUNDRED_M_CONTEXT_WINDOW = 100_000_000;
   const LOCAL_QUEUE_MODE_GRACE_MS = 120_000;
   const sessionPageSize = 20;
-  const SESSION_DETAIL_CACHE_INLINE_IMAGE_RESULT_MAX_CHARS = 256 * 1024;
 
   let config = $state<AppConfigPayload | null>(null);
   let catalog = $state<CatalogPayload | null>(null);
@@ -4885,81 +4885,6 @@
     return JSON.parse(JSON.stringify(payload)) as T;
   }
 
-  function sanitizeSessionDetailItemForBrowserCache(item: CodexItem) {
-    const largeImageResult =
-      item.type === "imageGeneration" &&
-      typeof item.result === "string" &&
-      item.result.length > SESSION_DETAIL_CACHE_INLINE_IMAGE_RESULT_MAX_CHARS;
-    if (!largeImageResult && !["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"].includes(item.type)) {
-      return clonePayloadForCache(item);
-    }
-
-    const sanitized = clonePayloadForCache(item) as CodexItem & Record<string, unknown>;
-    delete sanitized.aggregatedOutput;
-    delete sanitized.output;
-    delete sanitized.stdout;
-    delete sanitized.stderr;
-    delete sanitized.logs;
-    delete sanitized.result;
-    delete sanitized.response;
-    delete sanitized.raw;
-    delete sanitized.diff;
-    delete sanitized.original;
-    delete sanitized.modified;
-    delete sanitized.content;
-    delete sanitized.patch;
-
-    if (sanitized.type === "fileChange" && Array.isArray(sanitized.changes)) {
-      sanitized.changes = sanitized.changes.map((change) => {
-        if (!change || typeof change !== "object") {
-          return change;
-        }
-        const record = change as Record<string, unknown>;
-        return {
-          path: typeof record.path === "string" ? record.path : "",
-          kind: record.kind ?? "update"
-        };
-      });
-    }
-
-    if (sanitized.type === "webSearch") {
-      delete sanitized.action;
-      delete sanitized.results;
-      delete sanitized.sources;
-      delete sanitized.citations;
-      delete sanitized.searchResults;
-      delete sanitized.sourceResults;
-      delete sanitized.citationResults;
-    }
-
-    if (sanitized.type === "mcpToolCall" || sanitized.type === "dynamicToolCall") {
-      delete sanitized.action;
-      delete sanitized.invocation;
-    }
-
-    if (sanitized.type === "imageGeneration") {
-      sanitized.result = null;
-      sanitized.resultOmitted = true;
-    }
-
-    sanitized.detailState = "deferred";
-    return sanitized;
-  }
-
-  function sanitizeSessionDetailForBrowserCache(payload: SessionDetailPayload): SessionDetailPayload {
-    const cloned = clonePayloadForCache(payload);
-    return {
-      ...cloned,
-      thread: {
-        ...cloned.thread,
-        turns: cloned.thread.turns.map((turn) => ({
-          ...turn,
-          items: turn.items.map((item) => sanitizeSessionDetailItemForBrowserCache(item))
-        }))
-      }
-    };
-  }
-
   function buildSessionListBrowserCacheKey(cursor: string | null = null, limit = sessionPageSize) {
     if (!activeProfileId) {
       return null;
@@ -5010,22 +4935,35 @@
 
   function conversationToSessionDetailPayload(state: ConversationState): SessionDetailPayload {
     const { livePlans, liveDiffs, ...detail } = state;
+    const recentTurns = detail.thread.turns.slice(-olderTurnPageSize);
+    const omittedTurns = detail.thread.turns.length - recentTurns.length;
+    const turns = recentTurns.map((turn) => {
+      const { userItems, finalAgentItem, collapsedItems } = getTurnRenderModel(turn);
+      const hiddenItemCount = Math.max(turn.hiddenItemCount ?? 0, collapsedItems.length);
+      return {
+        ...turn,
+        items: finalAgentItem ? [...userItems, finalAgentItem] : userItems,
+        detailState: "summary" as const,
+        hiddenItemCount
+      };
+    });
+    // Version hints describe a specific server window. A cropped snapshot must be revalidated in full.
     const payload: SessionDetailPayload = {
-      ...clonePayloadForCache(detail),
-      cacheVersion: sessionDetailCacheVersion ?? detail.cacheVersion ?? "",
+      ...detail,
+      thread: { ...detail.thread, turns },
+      hydration: {
+        ...detail.hydration,
+        loadedTurns: turns.length,
+        remainingTurns: detail.hydration.remainingTurns + omittedTurns
+      },
+      cacheVersion: omittedTurns ? "" : sessionDetailCacheVersion ?? detail.cacheVersion ?? "",
+      stateHash: omittedTurns ? undefined : sessionDetailStateHash ?? undefined,
+      metadataVersion: omittedTurns ? undefined : sessionDetailMetadataVersion ?? undefined,
+      turnIds: turns.map((turn) => turn.id),
+      turnVersions: omittedTurns ? undefined : sessionTurnVersionsById,
       notModified: false
     };
-    if (sessionDetailStateHash) {
-      payload.stateHash = sessionDetailStateHash;
-    }
-    if (sessionDetailMetadataVersion) {
-      payload.metadataVersion = sessionDetailMetadataVersion;
-    }
-    if (Object.keys(sessionTurnVersionsById).length > 0) {
-      payload.turnVersions = { ...sessionTurnVersionsById };
-      payload.turnIds = state.thread.turns.map((turn) => turn.id);
-    }
-    return sanitizeSessionDetailForBrowserCache(payload);
+    return clonePayloadForCache(payload);
   }
 
   function currentSessionListPayload(): SessionListPayload {
@@ -6523,19 +6461,20 @@
     try {
       const detailCacheKey = buildSessionDetailBrowserCacheKey(sessionId, resolvedProfileId);
       let knownVersion: string | null = null;
-      let turnLimit = olderTurnPageSize;
       const terminalSelection = Boolean(
         summaryForSelection && !isLiveConversationStatus(summaryForSelection.status)
       );
 
       if (detailCacheKey) {
         const cacheReadEventRevision = sessionEventRevisions.get(selectionScopeKey) ?? 0;
-        const cachedEntry = await readSessionDetailCache(detailCacheKey);
-        if (selectedSessionId !== sessionId || sessionSelectionVersion !== selectionVersion) {
-          return false;
-        }
-        if (cachedEntry) {
-          sessionDetailCacheVersion = cachedEntry.version;
+        const cacheRead = readSessionDetailCache(detailCacheKey).then((cachedEntry) => {
+          if (
+            !cachedEntry ||
+            !matchesSessionSelection(sessionId, resolvedProfileId, selectionVersion) ||
+            sessionDetailCacheVersion !== null
+          ) {
+            return null;
+          }
           applyLoadedSessionDetail(
             sessionId,
             resolvedProfileId,
@@ -6543,18 +6482,29 @@
             true,
             (sessionEventRevisions.get(selectionScopeKey) ?? 0) > cacheReadEventRevision
           );
-          knownVersion =
-            cachedEntry.payload.stateHash && cachedEntry.payload.turnVersions
-              ? cachedEntry.version
-              : null;
-          turnLimit = Math.max(olderTurnPageSize, cachedEntry.payload.thread.turns.length);
           requestTranscriptBottomScroll(true);
+          return cachedEntry.payload.stateHash && cachedEntry.payload.turnVersions ? cachedEntry.version : null;
+        });
+        // Let a fast cache supply validation hints, but never hold a network read behind slow IndexedDB.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          knownVersion = await Promise.race([
+            cacheRead,
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => resolve(null), SESSION_DETAIL_CACHE_HEAD_START_MS);
+            })
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!matchesSessionSelection(sessionId, resolvedProfileId, selectionVersion)) {
+          return false;
         }
       }
 
       const nextConversation = await refreshSelectedSessionState(
         sessionId,
-        turnLimit,
+        olderTurnPageSize,
         true,
         knownVersion,
         false,

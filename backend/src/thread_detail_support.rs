@@ -2032,6 +2032,14 @@ pub(crate) async fn local_session_has_active_turn_payload(
     ))
 }
 
+fn take_thread_turns(thread: &mut Value) -> Vec<Value> {
+    thread
+        .get_mut("turns")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
 pub(crate) async fn session_detail_payload(
     state: &AppState,
     profile_id: &str,
@@ -2060,7 +2068,7 @@ pub(crate) async fn session_detail_payload(
                     .modified_at_ms
                     .is_some_and(|modified_at| metadata_updated_at > modified_at);
             if terminal_metadata_is_newer_than_rollout {
-                if let Ok(Some(response)) = tokio::time::timeout(
+                if let Ok(Some(mut response)) = tokio::time::timeout(
                     Duration::from_millis(SESSION_DETAIL_ACTIVE_RECONCILE_TIMEOUT_MS),
                     async {
                         let Ok(client) =
@@ -2084,19 +2092,17 @@ pub(crate) async fn session_detail_payload(
                 )
                 .await
                 {
-                    if let Some(authoritative_thread) = response.get("thread").cloned() {
-                        let authoritative_turns = authoritative_thread
-                            .get("turns")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
+                    if let Some(mut authoritative_thread) =
+                        response.get_mut("thread").map(Value::take)
+                    {
+                        let mut authoritative_turns = take_thread_turns(&mut authoritative_thread);
                         if !authoritative_turns.is_empty() {
                             let window_size = limit.clamp(1, 200) as usize;
                             let loaded_start =
                                 authoritative_turns.len().saturating_sub(window_size);
-                            turn_window.turns = authoritative_turns[loaded_start..].to_vec();
-                            turn_window.loaded_start = loaded_start;
                             turn_window.known_total_turns = Some(authoritative_turns.len());
+                            turn_window.turns = authoritative_turns.split_off(loaded_start);
+                            turn_window.loaded_start = loaded_start;
                             turn_window.truncated = false;
                             if let Some(token_usage) =
                                 authoritative_thread.get("tokenUsage").cloned()
@@ -2166,12 +2172,8 @@ pub(crate) async fn session_detail_payload(
             )
         }
         None => match read_thread_payload(state, profile_id, session_id, true).await {
-            Ok(thread) => {
-                let turns = thread
-                    .get("turns")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+            Ok(mut thread) => {
+                let turns = take_thread_turns(&mut thread);
                 let total_turns = turns.len();
                 let window_size = limit.clamp(1, 200) as usize;
                 let start = total_turns.saturating_sub(window_size);
@@ -2235,7 +2237,7 @@ pub(crate) async fn session_detail_payload(
                         }),
                     )
                 } else {
-                    let thread = read_thread_metadata_payload(state, profile_id, session_id)
+                    let mut thread = read_thread_metadata_payload(state, profile_id, session_id)
                         .await
                         .map_err(|_| error.clone())?;
                     let rollout_path = resolve_rollout_path(state, profile_id, session_id, &thread)
@@ -2250,11 +2252,7 @@ pub(crate) async fn session_detail_payload(
                         return Err(error);
                     }
 
-                    let turns = thread
-                        .get("turns")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
+                    let turns = take_thread_turns(&mut thread);
                     let total_turns = turns.len();
                     let window_size = limit.clamp(1, 200) as usize;
                     let start = total_turns.saturating_sub(window_size);
@@ -2282,12 +2280,11 @@ pub(crate) async fn session_detail_payload(
             }
         },
     };
-    let turns = visible_turns.clone();
     let runtime_key = runtime_session_key(
         &resolve_runtime_profile_entry(&state.config, profile_id).0,
         session_id,
     );
-    let raw_active_turn_id_from_payload = active_turn_id_from_turns(&turns);
+    let raw_active_turn_id_from_payload = active_turn_id_from_turns(&visible_turns);
     let runtime_status_entry = with_ui_state_read(state, profile_id, |ui_state| {
         Ok(ui_state
             .get("runtimeStatusByThreadId")
@@ -2328,7 +2325,7 @@ pub(crate) async fn session_detail_payload(
                     )
                     .await
                     .ok()
-                    .and_then(|response| response.get("thread").cloned()),
+                    .and_then(|mut response| response.get_mut("thread").map(Value::take)),
                 Err(_) => None,
             };
         let app_server_status = app_server_thread
@@ -2542,7 +2539,7 @@ pub(crate) async fn session_detail_payload(
             })
         });
 
-    let payload = json!({
+    let metadata = json!({
         "profileId": detail_profile_id,
         "profileLabel": detail_profile.label,
         "profileCodexHome": detail_profile.codex_home.display().to_string(),
@@ -2559,7 +2556,7 @@ pub(crate) async fn session_detail_payload(
             "isSubagent": thread.get("isSubagent").cloned().unwrap_or_else(|| json!(false)),
             "agentNickname": thread.get("agentNickname").cloned().unwrap_or(Value::Null),
             "agentRole": thread.get("agentRole").cloned().unwrap_or(Value::Null),
-            "turns": visible_turns
+            "turns": []
         },
         "preferences": preferences,
         "selectedSkills": selected_skills,
@@ -2578,32 +2575,23 @@ pub(crate) async fn session_detail_payload(
             "recovery": hydration_recovery
         }
     });
-    Ok(augment_session_detail_payload(payload))
+    Ok(build_versioned_session_detail(metadata, visible_turns))
 }
 
-fn augment_session_detail_payload(mut payload: Value) -> Value {
-    let turns = payload
-        .get("thread")
-        .and_then(|thread| thread.get("turns"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+fn build_versioned_session_detail(mut metadata: Value, turns: Vec<Value>) -> Value {
     let (turn_ids, turn_versions) = session_detail_turn_state(&turns);
-    let metadata_version = payload_cache_version(&session_detail_metadata_payload(&payload));
+    // Hash the metadata before attaching the separately versioned turns.
+    let metadata_version = payload_cache_version(&metadata);
     let state_hash = session_detail_state_hash(&metadata_version, &turn_ids, &turn_versions);
     let cache_version = session_detail_cache_version(&metadata_version, &turn_ids, &turn_versions);
 
-    if let Some(payload_object) = payload.as_object_mut() {
-        payload_object.insert("cacheVersion".to_string(), Value::String(cache_version));
-        payload_object.insert("turnIds".to_string(), json!(turn_ids));
-        payload_object.insert("turnVersions".to_string(), json!(turn_versions));
-        payload_object.insert(
-            "metadataVersion".to_string(),
-            Value::String(metadata_version),
-        );
-        payload_object.insert("stateHash".to_string(), Value::String(state_hash));
-    }
-    payload
+    metadata["thread"]["turns"] = Value::Array(turns);
+    metadata["cacheVersion"] = Value::String(cache_version);
+    metadata["turnIds"] = json!(turn_ids);
+    metadata["turnVersions"] = json!(turn_versions);
+    metadata["metadataVersion"] = Value::String(metadata_version);
+    metadata["stateHash"] = Value::String(state_hash);
+    metadata
 }
 
 fn session_detail_turn_state(turns: &[Value]) -> (Vec<String>, HashMap<String, String>) {
@@ -2619,34 +2607,6 @@ fn session_detail_turn_state(turns: &[Value]) -> (Vec<String>, HashMap<String, S
     }
 
     (turn_ids, turn_versions)
-}
-
-fn session_detail_metadata_payload(payload: &Value) -> Value {
-    let Some(payload_object) = payload.as_object() else {
-        return payload.clone();
-    };
-    let mut metadata_object = serde_json::Map::with_capacity(payload_object.len());
-    for (key, value) in payload_object {
-        if matches!(
-            key.as_str(),
-            "cacheVersion"
-                | "notModified"
-                | "turnIds"
-                | "turnVersions"
-                | "metadataVersion"
-                | "stateHash"
-        ) {
-            continue;
-        }
-        if key == "thread" {
-            let mut thread = value.as_object().cloned().unwrap_or_default();
-            thread.insert("turns".to_string(), json!([]));
-            metadata_object.insert(key.clone(), Value::Object(thread));
-        } else {
-            metadata_object.insert(key.clone(), value.clone());
-        }
-    }
-    Value::Object(metadata_object)
 }
 
 pub(crate) fn session_detail_turn_versions_from_value(

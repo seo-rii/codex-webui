@@ -13963,9 +13963,18 @@
     await loadTurnDetails(turnId);
   }
 
-  function toggleTurnItemGroup(turnId: string, groupId: string) {
-    const key = getItemKey(turnId, groupId);
-    expandedItems = { ...expandedItems, [key]: !expandedItems[key] };
+  function isTurnItemGroupExpanded(turnId: string, entry: Exclude<RenderableTurnEntry, { kind: "item" }>) {
+    // A second live command can turn an open single row into a group.
+    return expandedItems[getItemKey(turnId, entry.key)] ?? entry.items.some((item) => isItemExpanded(turnId, item.id));
+  }
+
+  function toggleTurnItemGroup(turnId: string, entry: Exclude<RenderableTurnEntry, { kind: "item" }>) {
+    const open = !isTurnItemGroupExpanded(turnId, entry);
+    const updated = { ...expandedItems, [getItemKey(turnId, entry.key)]: open };
+    if (!open) {
+      for (const item of entry.items) delete updated[getItemKey(turnId, item.id)];
+    }
+    expandedItems = updated;
   }
 
   function getCodeDiffTabHeight(change: FileChangeView) {
@@ -17733,8 +17742,8 @@
   {#if entry.kind === "item"}{@render renderTurnItem(turnId, entry.item, stickyLevel)}
   {:else if entry.kind === "readGroup"}
     <div class="turn-card-shell border border-gray-200 rounded-2xl bg-white overflow-hidden shadow-sm">
-      <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-2.5 px-3 py-2.25 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel} aria-expanded={isItemExpanded(turnId, entry.key)} onclick={() => toggleTurnItemGroup(turnId, entry.key)}><div class="flex min-w-0 flex-1 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400">{#if getReadOnlyCommandGroupKind(entry.items) === "git"}<GitBranch size={14} />{:else}<Search size={14} />{/if}</div><div class="min-w-0 flex-1 text-left"><h4 class="truncate text-[11px] font-bold leading-tight text-gray-900">{getReadOnlyCommandGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeReadOnlyCommandGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{ui.opsCount(entry.items.length)}</span><ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, entry.key) ? 'rotate-180' : ''} transition-transform" /></div></button>
-      {#if isItemExpanded(turnId, entry.key)}
+      <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-2.5 px-3 py-2.25 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel} aria-expanded={isTurnItemGroupExpanded(turnId, entry)} onclick={() => toggleTurnItemGroup(turnId, entry)}><div class="flex min-w-0 flex-1 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400">{#if getReadOnlyCommandGroupKind(entry.items) === "git"}<GitBranch size={14} />{:else}<Search size={14} />{/if}</div><div class="min-w-0 flex-1 text-left"><h4 class="truncate text-[11px] font-bold leading-tight text-gray-900">{getReadOnlyCommandGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeReadOnlyCommandGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{ui.opsCount(entry.items.length)}</span><ChevronDown size={14} class="text-gray-400 {isTurnItemGroupExpanded(turnId, entry) ? 'rotate-180' : ''} transition-transform" /></div></button>
+      {#if isTurnItemGroupExpanded(turnId, entry)}
         <div class="turn-card-expand space-y-2 border-t border-gray-100 p-2" transition:slide|local={{ duration: 220 }}>
           {#each entry.items as item (item.id)}
             {@render renderTurnItem(turnId, item, stickyLevel + 1)}
@@ -17745,7 +17754,7 @@
   {:else}
     <div class="turn-card-shell border border-gray-200 rounded-2xl bg-white overflow-hidden shadow-sm">
       <div class="turn-card-header turn-card-header--neutral flex items-center gap-2 pr-3" data-sticky-level={stickyLevel}>
-        <button class="min-w-0 flex-1 flex items-center justify-between px-3 py-2.25 hover:bg-gray-50 transition-colors" aria-expanded={isItemExpanded(turnId, entry.key)} onclick={() => toggleTurnItemGroup(turnId, entry.key)} type="button"><div class="flex min-w-0 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400"><FileDiff size={14} /></div><div class="min-w-0 text-left"><h4 class="text-[11px] font-bold leading-tight text-gray-900">{getFileChangeGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeFileChangeGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{getFileChangeGroupSummaryEntries(entry.items).length} {m.files_count_label()}</span><ChevronDown size={14} class="text-gray-400 {isItemExpanded(turnId, entry.key) ? 'rotate-180' : ''} transition-transform" /></div></button>
+        <button class="min-w-0 flex-1 flex items-center justify-between px-3 py-2.25 hover:bg-gray-50 transition-colors" aria-expanded={isTurnItemGroupExpanded(turnId, entry)} onclick={() => toggleTurnItemGroup(turnId, entry)} type="button"><div class="flex min-w-0 items-center gap-2.5"><div class="shrink-0 rounded-lg bg-gray-100 p-1.5 text-gray-400"><FileDiff size={14} /></div><div class="min-w-0 text-left"><h4 class="text-[11px] font-bold leading-tight text-gray-900">{getFileChangeGroupLabel(entry.items)}</h4><p class="mt-0.5 truncate text-[10px] font-medium text-gray-500">{summarizeFileChangeGroup(entry.items)}</p></div></div><div class="flex shrink-0 items-center gap-2"><span class="px-1.5 py-0.5 bg-gray-50 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{getFileChangeGroupSummaryEntries(entry.items).length} {m.files_count_label()}</span><ChevronDown size={14} class="text-gray-400 {isTurnItemGroupExpanded(turnId, entry) ? 'rotate-180' : ''} transition-transform" /></div></button>
         {#if entry.items.every((item) => item.detailState === "loaded")}
           <button
             class="shrink-0 rounded-md border border-gray-200 bg-white px-2.5 py-1 text-[10px] font-bold text-gray-700 transition-colors hover:bg-gray-50"
@@ -17759,7 +17768,7 @@
           </button>
         {/if}
       </div>
-      {#if isItemExpanded(turnId, entry.key)}
+      {#if isTurnItemGroupExpanded(turnId, entry)}
         <div class="turn-card-expand space-y-2 border-t border-gray-100 p-2" transition:slide|local={{ duration: 220 }}>
           {#each entry.items as item (item.id)}
             {@render renderTurnItem(turnId, item, stickyLevel + 1)}

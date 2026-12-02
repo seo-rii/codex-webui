@@ -1,6 +1,6 @@
 use super::*;
 
-const SESSION_DETAIL_ROLLOUT_TAIL_INITIAL_BYTES: u64 = 8 * 1024 * 1024;
+const SESSION_DETAIL_ROLLOUT_TAIL_INITIAL_BYTES: u64 = 512 * 1024;
 const SESSION_DETAIL_ROLLOUT_TAIL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SESSION_COMPLETION_ROLLOUT_TAIL_INITIAL_BYTES: u64 = 512 * 1024;
 const SESSION_DETAIL_GOAL_TIMEOUT_MS: u64 = 150;
@@ -110,38 +110,97 @@ async fn session_pending_requests_payload(
     requests
 }
 
+fn detail_item_type(item: &Value) -> &str {
+    normalize_session_item_type_name(
+        item.get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .trim(),
+    )
+}
+
 pub(crate) fn summarize_session_turn_for_detail_payload(
     turn: &Value,
     turn_index: usize,
     detail_mode: SessionTurnDetailMode,
 ) -> Value {
-    let mut summarized = turn.as_object().cloned().unwrap_or_default();
-    let turn_id = summarized
+    let mut summarized: serde_json::Map<_, _> = turn
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.as_str() != "items")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let turn_id = turn
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("turn-{turn_index}"));
-    let turn_status = value_text(summarized.get("status").unwrap_or(&Value::Null))
+    let turn_status = value_text(turn.get("status").unwrap_or(&Value::Null))
         .unwrap_or_else(|| "unknown".to_string());
-    let compact_non_running_turn = turn_status != "inProgress";
-    let mut hidden_item_count = 0usize;
-    let items = summarized
+    let items = turn
         .get("items")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let collapsed = detail_mode == SessionTurnDetailMode::Collapsed;
+    let final_index = collapsed
+        .then(|| {
+            let terminal = matches!(
+                turn_status.as_str(),
+                "completed"
+                    | "done"
+                    | "success"
+                    | "failed"
+                    | "error"
+                    | "systemError"
+                    | "interrupted"
+                    | "cancelled"
+                    | "canceled"
+                    | "aborted"
+            );
+            let mut legacy = None;
+            for (index, item) in items.iter().enumerate().rev() {
+                if detail_item_type(item) == "agentMessage" {
+                    match item.get("phase").and_then(Value::as_str) {
+                        Some("final_answer" | "finalAnswer") => return Some(index),
+                        None | Some("") if terminal && legacy.is_none() => legacy = Some(index),
+                        _ => {}
+                    }
+                }
+            }
+            legacy
+        })
+        .flatten();
+    let mut hidden_item_count = if collapsed {
+        turn.get("hiddenItemCount")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    } else {
+        0
+    };
+    let items = items
         .iter()
         .enumerate()
         .filter_map(|(item_index, item)| {
-            let mut normalized = normalize_session_item_payload(item, &turn_id, item_index);
-            let item_type = normalized
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            if is_internal_session_item_type(&item_type) {
+            let item_type = detail_item_type(item);
+            if is_internal_session_item_type(item_type) {
                 return None;
             }
+            if collapsed && item_type != "userMessage" && final_index != Some(item_index) {
+                hidden_item_count += 1;
+                return None;
+            }
+            if matches!(
+                item_type,
+                "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch"
+            ) {
+                return Some(prepare_session_deferred_item_payload(
+                    item, &turn_id, item_index,
+                ));
+            }
+            let mut normalized = normalize_session_item_payload(item, &turn_id, item_index);
             if item_type == "imageGeneration" {
                 if let Some(result_len) = normalized
                     .get("result")
@@ -166,21 +225,7 @@ pub(crate) fn summarize_session_turn_for_detail_payload(
                     }
                 }
             }
-            if detail_mode == SessionTurnDetailMode::Collapsed
-                && compact_non_running_turn
-                && !matches!(
-                    item_type.as_str(),
-                    "userMessage" | "agentMessage" | "plan" | "contextCompaction"
-                )
-            {
-                hidden_item_count = hidden_item_count.saturating_add(1);
-                return None;
-            }
-            Some(match item_type.as_str() {
-                "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"
-                | "webSearch" => prepare_session_deferred_item_payload(item, &turn_id, item_index),
-                _ => normalized,
-            })
+            Some(normalized)
         })
         .collect::<Vec<_>>();
     summarized.insert("id".to_string(), Value::String(turn_id));
@@ -222,71 +267,20 @@ fn summarize_completed_turn_tail_payload(turn: &Value, turn_index: usize) -> Val
         turn_index,
         SessionTurnDetailMode::Collapsed,
     );
-    let Some(turn_object) = summarized.as_object_mut() else {
-        return summarized;
-    };
-    let turn_id = turn_object
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("turn")
-        .to_string();
-    let items = turn_object
-        .remove("items")
-        .and_then(|items| items.as_array().cloned())
-        .unwrap_or_default();
-    let final_agent_index = items
-        .iter()
-        .rposition(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"));
-    let mut additionally_hidden = 0usize;
-    let visible_items = items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, mut item)| {
-            let item_type = item.get("type").and_then(Value::as_str);
-            if item_type == Some("userMessage")
-                || (item_type == Some("agentMessage") && final_agent_index == Some(index))
-            {
-                if item_type == Some("agentMessage") {
-                    let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
-                    let content_version = payload_cache_version(&json!({
-                        "turnId": turn_id,
-                        "type": "agentMessage",
-                        "text": text,
-                    }));
-                    if let Some(item_object) = item.as_object_mut() {
-                        item_object.insert(
-                            "completionLineage".to_string(),
-                            Value::String(format!("{turn_id}:final-agent:{content_version}")),
-                        );
-                    }
-                }
-                return Some(item);
+    let turn_id = summarized["id"].as_str().unwrap_or("turn").to_owned();
+    if let Some(items) = summarized["items"].as_array_mut() {
+        for item in items {
+            if item["type"] == "agentMessage" {
+                let content_version = payload_cache_version(&json!({
+                    "turnId": turn_id,
+                    "type": "agentMessage",
+                    "text": item["text"].as_str().unwrap_or_default(),
+                }));
+                item["completionLineage"] =
+                    Value::String(format!("{turn_id}:final-agent:{content_version}"));
             }
-            additionally_hidden = additionally_hidden.saturating_add(1);
-            None
-        })
-        .collect::<Vec<_>>();
-    let hidden_item_count = turn_object
-        .get("hiddenItemCount")
-        .and_then(Value::as_u64)
-        .unwrap_or_default()
-        .saturating_add(additionally_hidden as u64);
-    turn_object.insert("items".to_string(), Value::Array(visible_items));
-    turn_object.insert(
-        "hiddenItemCount".to_string(),
-        Value::from(hidden_item_count),
-    );
-    turn_object.insert(
-        "detailState".to_string(),
-        Value::String(
-            if hidden_item_count > 0 {
-                "summary"
-            } else {
-                "full"
-            }
-            .to_string(),
-        ),
-    );
+        }
+    }
     summarized
 }
 
@@ -770,10 +764,107 @@ fn review_mode_item_from_rollout_payload(
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RolloutTailPurpose {
+    Detail,
+    Summary,
+    Completion,
+    ExpandedTurn,
+}
+
+fn visit_rollout_lines(
+    reader: impl std::io::Read,
+    range: std::ops::Range<u64>,
+    skip_partial: bool,
+    mut visit: impl FnMut(&[u8], u64),
+) -> Result<(), String> {
+    let mut reader = std::io::BufReader::new(reader.take(range.end - range.start));
+    let mut line = Vec::new();
+    let mut offset = range.start;
+    while offset < range.end {
+        line.clear();
+        let size = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)
+            .map_err(|error| format!("failed to read rollout file: {error}"))?;
+        if size == 0 {
+            break;
+        }
+        if offset != range.start || !skip_partial {
+            visit(&line, offset);
+        }
+        offset += size as u64;
+    }
+    Ok(())
+}
+
+// Most completed turns occupy one contiguous range. Keep the full suffix for
+// rollbacks, late results or other references that can still modify this turn.
+fn requested_turn_range(
+    reader: impl std::io::Read,
+    range: std::ops::Range<u64>,
+    skip_partial: bool,
+    turn_id: &str,
+) -> Result<Option<std::ops::Range<u64>>, String> {
+    let mut start = None;
+    let mut end = None;
+    let mut completed = false;
+    let mut need_suffix = false;
+    let mut call_ids = HashSet::new();
+    visit_rollout_lines(reader, range.clone(), skip_partial, |line, offset| {
+        if need_suffix {
+            return;
+        }
+        if start.is_none()
+            && !std::str::from_utf8(line).is_ok_and(|text| text.contains("task_started"))
+        {
+            return;
+        }
+        let Ok(record) = serde_json::from_slice::<RolloutRecordHeader>(line) else {
+            need_suffix = start.is_some();
+            return;
+        };
+        let payload = record.payload;
+        let started = record.kind == "event_msg" && payload.kind == "task_started";
+        let selected = payload.turn_id.as_deref() == Some(turn_id);
+        if start.is_none() {
+            if started && selected {
+                start = Some(offset);
+            }
+            return;
+        }
+        if record.kind == "event_msg" && payload.kind == "thread_rolled_back" {
+            need_suffix = true;
+        } else if end.is_some() {
+            need_suffix = selected
+                || payload
+                    .call_id
+                    .as_ref()
+                    .is_some_and(|id| call_ids.contains(id));
+        } else if started && payload.turn_id.is_some() && !selected {
+            end = Some(offset);
+            need_suffix = !completed;
+        } else {
+            if selected && record.kind == "event_msg" && payload.kind == "task_complete" {
+                completed = true;
+            }
+            if let Some(id) = payload.call_id {
+                call_ids.insert(id);
+            }
+        }
+    })?;
+    Ok(start.map(|start| {
+        start..if need_suffix {
+            range.end
+        } else {
+            end.unwrap_or(range.end)
+        }
+    }))
+}
+
 fn rollout_tail_records(
     path: &Path,
     target_turns: usize,
     max_bytes: u64,
+    mode: SessionTurnDetailMode,
 ) -> Result<RolloutRecordWindow, String> {
     rollout_tail_records_with_filter(
         path,
@@ -781,8 +872,15 @@ fn rollout_tail_records(
         SESSION_DETAIL_ROLLOUT_TAIL_INITIAL_BYTES,
         max_bytes,
         None,
-        rollout_tail_line_may_affect_detail,
-        false,
+        match mode {
+            SessionTurnDetailMode::Collapsed => parse_rollout_summary_record,
+            SessionTurnDetailMode::Expanded => parse_rollout_detail_record,
+        },
+        if mode == SessionTurnDetailMode::Collapsed {
+            RolloutTailPurpose::Summary
+        } else {
+            RolloutTailPurpose::Detail
+        },
     )
 }
 
@@ -797,9 +895,41 @@ fn rollout_completion_tail_records(
         SESSION_COMPLETION_ROLLOUT_TAIL_INITIAL_BYTES,
         max_bytes,
         expected_turn_id,
-        rollout_tail_line_may_affect_completion,
-        true,
+        parse_rollout_summary_record,
+        RolloutTailPurpose::Completion,
     )
+}
+
+#[derive(Default)]
+struct ParsedRolloutLines {
+    records: Vec<RolloutRecord>,
+    corruption_detected: bool,
+    trailing_incomplete: bool,
+}
+
+impl ParsedRolloutLines {
+    fn push(
+        &mut self,
+        line: &[u8],
+        offset: u64,
+        parse_record: impl Fn(&str) -> serde_json::Result<Option<Value>>,
+    ) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        match std::str::from_utf8(line)
+            .ok()
+            .and_then(|line| parse_record(line.trim()).ok())
+        {
+            Some(Some(value)) => self.records.push(RolloutRecord {
+                value,
+                absolute_offset: offset,
+            }),
+            Some(None) => {}
+            None if !line.ends_with(b"\n") => self.trailing_incomplete = true,
+            None => self.corruption_detected = true,
+        }
+    }
 }
 
 fn rollout_tail_records_with_filter(
@@ -808,8 +938,8 @@ fn rollout_tail_records_with_filter(
     initial_bytes: u64,
     max_bytes: u64,
     expected_turn_id: Option<&str>,
-    line_filter: fn(&str) -> bool,
-    stop_at_target_turn_count: bool,
+    parse_record: impl Fn(&str) -> serde_json::Result<Option<Value>>,
+    purpose: RolloutTailPurpose,
 ) -> Result<RolloutRecordWindow, String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("failed to stat rollout file: {error}"))?;
@@ -819,11 +949,17 @@ fn rollout_tail_records_with_filter(
         .ok()
         .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-    let mut window = initial_bytes.min(file_len.max(1));
+    let mut window = initial_bytes.min(max_bytes).min(file_len.max(1));
     let target_turns = target_turns.max(1);
+    let mut stream_full_summary =
+        purpose == RolloutTailPurpose::Summary && target_turns == usize::MAX;
 
     loop {
-        let start = file_len.saturating_sub(window);
+        let start = if stream_full_summary {
+            0
+        } else {
+            file_len.saturating_sub(window)
+        };
         let mut file = fs::File::open(path)
             .map_err(|error| format!("failed to open rollout file: {error}"))?;
         let starts_at_line_boundary = if start == 0 {
@@ -838,70 +974,55 @@ fn rollout_tail_records_with_filter(
         };
         std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start))
             .map_err(|error| format!("failed to seek rollout file: {error}"))?;
-        let mut buffer = Vec::with_capacity(window.min(usize::MAX as u64) as usize);
-        std::io::Read::read_to_end(&mut file, &mut buffer)
-            .map_err(|error| format!("failed to read rollout file: {error}"))?;
-        let mut cursor = 0_usize;
-        if !starts_at_line_boundary {
-            cursor = buffer
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map(|index| index.saturating_add(1))
-                .unwrap_or(buffer.len());
-        }
-        let mut records = Vec::new();
-        let mut corruption_detected = false;
-        let mut trailing_incomplete = false;
-        while cursor < buffer.len() {
-            let line_start = cursor;
-            let next_newline = buffer[cursor..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map(|relative| cursor.saturating_add(relative));
-            let trailing_without_newline = next_newline.is_none();
-            let line_end = next_newline.unwrap_or(buffer.len());
-            cursor = if trailing_without_newline {
-                buffer.len()
-            } else {
-                line_end.saturating_add(1)
-            };
-            let mut line = &buffer[line_start..line_end];
-            if line.last() == Some(&b'\r') {
-                line = &line[..line.len().saturating_sub(1)];
-            }
-            if line.iter().all(u8::is_ascii_whitespace) {
+        let mut parsed = ParsedRolloutLines::default();
+        if purpose == RolloutTailPurpose::ExpandedTurn
+            && let Some(turn_id) = expected_turn_id
+        {
+            let range = requested_turn_range(
+                &mut file,
+                start..file_len,
+                !starts_at_line_boundary,
+                turn_id,
+            )?;
+            if range.is_none() && start > 0 {
+                // Older turns need a marker search from the beginning. Stream the
+                // bytes once instead of repeatedly growing a session-sized buffer.
+                window = file_len;
                 continue;
             }
-            let Ok(text) = std::str::from_utf8(line) else {
-                if trailing_without_newline {
-                    trailing_incomplete = true;
-                } else {
-                    corruption_detected = true;
-                }
-                continue;
-            };
-            let trimmed = text.trim();
-            // A filtered record can still be the line Codex is currently appending.
-            // Validate it before deciding whether it belongs in the compact view.
-            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-                // Codex may currently be appending this final record. Ignore an
-                // incomplete trailing line, but accept a complete JSON value even
-                // when the process exited before writing its final newline.
-                if trailing_without_newline {
-                    trailing_incomplete = true;
-                } else {
-                    corruption_detected = true;
-                }
-                continue;
-            };
-            let line_is_relevant = line_filter(trimmed);
-            if line_is_relevant {
-                records.push(RolloutRecord {
-                    value,
-                    absolute_offset: start.saturating_add(line_start as u64),
-                });
+            // Older files without explicit turn starts retain their replay-based ids.
+            let range = range.unwrap_or(0..file_len);
+            std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(range.start))
+                .map_err(|error| format!("failed to seek rollout file: {error}"))?;
+            visit_rollout_lines(&mut file, range, false, |line, offset| {
+                parsed.push(line, offset, &parse_record)
+            })?;
+        } else if stream_full_summary {
+            visit_rollout_lines(&mut file, 0..file_len, false, |line, offset| {
+                parsed.push(line, offset, &parse_record)
+            })?;
+        } else {
+            let mut buffer = Vec::with_capacity(window.min(usize::MAX as u64) as usize);
+            std::io::Read::read_to_end(&mut file, &mut buffer)
+                .map_err(|error| format!("failed to read rollout file: {error}"))?;
+            let mut cursor = 0_usize;
+            if !starts_at_line_boundary {
+                cursor = buffer
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map(|index| index.saturating_add(1))
+                    .unwrap_or(buffer.len());
+            }
+            for line in buffer[cursor..].split_inclusive(|byte| *byte == b'\n') {
+                parsed.push(line, start + cursor as u64, &parse_record);
+                cursor += line.len();
             }
         }
+        let ParsedRolloutLines {
+            mut records,
+            corruption_detected,
+            trailing_incomplete,
+        } = parsed;
         let started_turn_count = records
             .iter()
             .filter(|record| {
@@ -914,33 +1035,46 @@ fn rollout_tail_records_with_filter(
                         == Some("task_started")
             })
             .count();
-        let completed_turn_count = records
-            .iter()
-            .filter(|record| {
-                record.value.get("type").and_then(Value::as_str) == Some("event_msg")
+        let expected_turn_seen = expected_turn_id.is_some_and(|expected_turn_id| {
+            records.iter().any(|record| {
+                record.value["type"] == "event_msg"
+                    && record.value["payload"]["type"] == "task_started"
                     && record
                         .value
                         .get("payload")
-                        .and_then(|payload| payload.get("type"))
+                        .and_then(|payload| payload.get("turn_id"))
                         .and_then(Value::as_str)
-                        == Some("task_complete")
-            })
-            .count();
-        let expected_turn_seen = expected_turn_id.is_some_and(|expected_turn_id| {
-            records.iter().any(|record| {
-                record
-                    .value
-                    .get("payload")
-                    .and_then(|payload| payload.get("turn_id"))
-                    .and_then(Value::as_str)
-                    == Some(expected_turn_id)
+                        == Some(expected_turn_id)
             })
         });
-        let enough_turn_boundaries = if stop_at_target_turn_count {
-            started_turn_count >= target_turns || completed_turn_count >= target_turns
+        let enough_turn_boundaries = if purpose == RolloutTailPurpose::Completion {
+            started_turn_count >= target_turns
         } else {
             started_turn_count > target_turns
         };
+        if start > 0
+            && window >= max_bytes
+            && purpose == RolloutTailPurpose::Summary
+            && started_turn_count <= target_turns
+        {
+            // Keep only complete recent turns when the byte budget fills first.
+            // The client can request earlier history using the first real turn id.
+            let first_start = records.iter().position(|record| {
+                record.value["type"] == "event_msg"
+                    && record.value["payload"]["type"] == "task_started"
+            });
+            if let Some(first_start) = first_start
+                && !records[first_start..].iter().any(|record| {
+                    record.value["type"] == "event_msg"
+                        && record.value["payload"]["type"] == "thread_rolled_back"
+                })
+            {
+                records.drain(..first_start);
+            } else {
+                stream_full_summary = true;
+                continue;
+            }
+        }
         if start == 0
             || expected_turn_seen
             || (expected_turn_id.is_none() && enough_turn_boundaries)
@@ -968,51 +1102,219 @@ fn rollout_tail_records_with_filter(
     }
 }
 
-fn rollout_tail_line_may_affect_detail(line: &str) -> bool {
-    line.contains(r#""type":"event_msg""#)
-        || line.contains(r#""type": "event_msg""#)
-        || line.contains(r#""type":"function_call""#)
-        || line.contains(r#""type": "function_call""#)
-        || line.contains(r#""type":"custom_tool_call""#)
-        || line.contains(r#""type": "custom_tool_call""#)
-        || line.contains(r#""type":"function_call_output""#)
-        || line.contains(r#""type": "function_call_output""#)
-        || line.contains(r#""type":"custom_tool_call_output""#)
-        || line.contains(r#""type": "custom_tool_call_output""#)
-        || line.contains(r#""type":"mcp_tool_call_""#)
-        || line.contains(r#""type": "mcp_tool_call_""#)
-        || line.contains(r#""type":"reasoning""#)
-        || line.contains(r#""type": "reasoning""#)
-        || line.contains(r#""type":"context_compaction""#)
-        || line.contains(r#""type": "context_compaction""#)
-        || line.contains(r#""type":"contextCompaction""#)
-        || line.contains(r#""type": "contextCompaction""#)
-        || line.contains(r#""type":"web_search_"#)
-        || line.contains(r#""type": "web_search_"#)
-        || line.contains(r#""type":"image_generation_"#)
-        || line.contains(r#""type": "image_generation_"#)
-        || line.contains(r#""type":"view_image_tool_call""#)
-        || line.contains(r#""type": "view_image_tool_call""#)
-        || line.contains(r#""type":"entered_review_mode""#)
-        || line.contains(r#""type": "entered_review_mode""#)
-        || line.contains(r#""type":"exited_review_mode""#)
-        || line.contains(r#""type": "exited_review_mode""#)
-        || line.contains(r#""type":"thread_rolled_back""#)
-        || line.contains(r#""type": "thread_rolled_back""#)
+// Borrow raw JSON fields so unrelated command outputs can be skipped without
+// allocating their decoded strings, arrays, or nested tool-result objects.
+fn parse_requested_rollout_record(
+    line: &str,
+    item_id: Option<&str>,
+) -> serde_json::Result<Option<Value>> {
+    use serde_json::value::RawValue;
+    #[derive(serde::Deserialize)]
+    struct Record<'a> {
+        #[serde(rename = "type")]
+        kind: String,
+        timestamp: Option<Value>,
+        #[serde(borrow)]
+        payload: HashMap<String, &'a RawValue>,
+    }
+
+    let Ok(record) = serde_json::from_str::<Record>(line) else {
+        return parse_rollout_detail_record(line);
+    };
+    if !matches!(record.kind.as_str(), "event_msg" | "response_item") {
+        return Ok(None);
+    }
+    let string_field = |key| {
+        record
+            .payload
+            .get(key)
+            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+    };
+    let kind = string_field("type").unwrap_or_default();
+    let deferred_fields: &[&str] = match (record.kind.as_str(), kind.as_str()) {
+        ("event_msg", "exec_command_end") => {
+            &["aggregated_output", "formatted_output", "stdout", "stderr"]
+        }
+        ("response_item", "function_call_output" | "custom_tool_call_output") => {
+            &["output", "result"]
+        }
+        ("response_item", "function_call" | "custom_tool_call")
+            if !matches!(
+                string_field("name").as_deref(),
+                Some("exec" | "exec_command" | "write_stdin")
+            ) =>
+        {
+            &["arguments", "input"]
+        }
+        ("event_msg", "web_search_end") => &[
+            "results",
+            "search_results",
+            "searchResults",
+            "sources",
+            "source_results",
+            "sourceResults",
+            "citations",
+            "citation_results",
+            "citationResults",
+        ],
+        _ => return parse_rollout_detail_record(line),
+    };
+    if item_id.is_some_and(|wanted| {
+        string_field("call_id")
+            .or_else(|| string_field("id"))
+            .filter(|id| !id.trim().is_empty())
+            .is_none_or(|id| id == wanted)
+    }) {
+        return parse_rollout_detail_record(line);
+    }
+    let mut payload = serde_json::Map::new();
+    for (key, raw) in record.payload {
+        if !deferred_fields.contains(&key.as_str()) {
+            payload.insert(key, serde_json::from_str(raw.get())?);
+        }
+    }
+    Ok(Some(
+        json!({"type": record.kind, "timestamp": record.timestamp, "payload": payload}),
+    ))
 }
 
-fn rollout_tail_line_may_affect_completion(line: &str) -> bool {
-    (line.contains(r#""type":"event_msg""#) || line.contains(r#""type": "event_msg""#))
-        && [
-            "task_started",
-            "user_message",
-            "agent_message",
-            "task_complete",
-            r#""type":"error""#,
-            r#""type": "error""#,
-        ]
-        .iter()
-        .any(|marker| line.contains(marker))
+fn parse_rollout_detail_record(line: &str) -> serde_json::Result<Option<Value>> {
+    let record: Value = serde_json::from_str(line)?;
+    let relevant = record["type"] == "event_msg"
+        || (record["type"] == "response_item"
+            && matches!(
+                record["payload"]["type"].as_str(),
+                Some(
+                    "function_call"
+                        | "custom_tool_call"
+                        | "function_call_output"
+                        | "custom_tool_call_output"
+                        | "reasoning"
+                        | "context_compaction"
+                        | "contextCompaction"
+                )
+            ));
+    Ok(relevant.then_some(record))
+}
+
+#[derive(serde::Deserialize)]
+struct RolloutRecordHeader {
+    #[serde(rename = "type")]
+    kind: String,
+    timestamp: Option<Value>,
+    payload: RolloutPayloadHeader,
+}
+
+#[derive(serde::Deserialize)]
+struct RolloutPayloadHeader {
+    #[serde(rename = "type", default)]
+    kind: String,
+    call_id: Option<String>,
+    turn_id: Option<String>,
+    id: Option<String>,
+    item: Option<RolloutItemHeader>,
+}
+
+#[derive(serde::Deserialize)]
+struct RolloutItemHeader {
+    #[serde(rename = "type", default)]
+    kind: String,
+    id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RolloutReasoningRecord {
+    payload: RolloutReasoningText,
+}
+
+#[derive(serde::Deserialize)]
+struct RolloutReasoningText {
+    summary: Option<Value>,
+    content: Option<Value>,
+}
+
+fn parse_rollout_summary_record(line: &str) -> serde_json::Result<Option<Value>> {
+    // Serde skips unknown fields without allocating their contents. Tool output,
+    // image data and argument strings never enter the compact turn window.
+    let Ok(record) = serde_json::from_str::<RolloutRecordHeader>(line) else {
+        // Older and unrelated records can use other envelope shapes. Validate
+        // their JSON with the regular reader before classifying them as corrupt.
+        return parse_rollout_detail_record(line);
+    };
+    let payload = record.payload;
+    let (id, turn_id) = match (record.kind.as_str(), payload.kind.as_str()) {
+        ("response_item", "function_call" | "custom_tool_call") => (payload.call_id, None),
+        ("event_msg", "exec_command_begin" | "exec_command_end") => {
+            if payload.call_id.as_deref().unwrap_or_default().is_empty() {
+                return Ok(None);
+            }
+            (payload.call_id, payload.turn_id)
+        }
+        ("event_msg", "mcp_tool_call_begin" | "mcp_tool_call_end") => (
+            payload
+                .call_id
+                .or(payload.id)
+                .or_else(|| Some("mcp-tool".into())),
+            payload.turn_id,
+        ),
+        ("event_msg", "patch_apply_end") => (
+            payload.call_id.or_else(|| Some("patch".into())),
+            payload.turn_id,
+        ),
+        (
+            "event_msg",
+            "web_search_begin"
+            | "web_search_end"
+            | "image_generation_begin"
+            | "image_generation_end"
+            | "view_image_tool_call",
+        ) => (payload.call_id.or(payload.id), None),
+        ("event_msg", "entered_review_mode" | "exited_review_mode") => (None, None),
+        ("event_msg", "item_started" | "item_completed") => {
+            let Some(item) = payload.item.filter(|item| {
+                matches!(
+                    item.kind.as_str(),
+                    "context_compaction" | "contextCompaction"
+                )
+            }) else {
+                return Ok(None);
+            };
+            (item.id, payload.turn_id)
+        }
+        ("response_item", "context_compaction" | "contextCompaction") => (payload.id, None),
+        ("response_item", "reasoning") => {
+            // Historical reasoning may consist entirely of encrypted_content.
+            // Only visible text produces an item in the expanded transcript.
+            let reasoning = serde_json::from_str::<RolloutReasoningRecord>(line)?.payload;
+            let has_summary = reasoning
+                .summary
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|entries| entries.iter().any(|entry| value_text(entry).is_some()));
+            let has_content = reasoning
+                .content
+                .as_ref()
+                .and_then(value_text)
+                .is_some_and(|text| !text.trim().is_empty());
+            if !has_summary && !has_content {
+                return Ok(None);
+            }
+            (None, None)
+        }
+        (
+            "event_msg",
+            "task_started" | "task_complete" | "error" | "user_message" | "agent_message"
+            | "token_count" | "thread_rolled_back",
+        ) => {
+            return serde_json::from_str(line).map(Some);
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(json!({
+        "type": "summary_work",
+        "timestamp": record.timestamp,
+        "payload": { "id": id, "turn_id": turn_id },
+    })))
 }
 
 pub(crate) fn build_turn_window_from_rollout_records(
@@ -1031,6 +1333,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
     let mut turns = Vec::new();
     let mut turn_index = RolloutTurnIndex::default();
     let mut call_turn_indices: HashMap<String, usize> = HashMap::new();
+    let mut hidden_call_ids: HashMap<usize, HashSet<String>> = HashMap::new();
     let mut token_usage = Value::Null;
 
     for record in records {
@@ -1048,6 +1351,33 @@ pub(crate) fn build_turn_window_from_rollout_records(
             .unwrap_or_default();
 
         match (record_type, payload_type) {
+            ("summary_work", _) => {
+                let id = payload["id"].as_str().filter(|id| !id.is_empty());
+                let previous = turn_index.current;
+                let turn_id = payload["turn_id"].as_str();
+                let index = if turn_id.is_none()
+                    && let Some(index) = id.and_then(|id| call_turn_indices.get(id)).copied()
+                {
+                    index
+                } else {
+                    turn_index.ensure(&mut turns, turn_id, timestamp_ms)
+                };
+                if previous.is_some() && turn_id.is_some() {
+                    turn_index.current = previous;
+                }
+                if let Some(id) = id {
+                    call_turn_indices.insert(id.to_owned(), index);
+                }
+                if id.is_none_or(|id| {
+                    hidden_call_ids
+                        .entry(index)
+                        .or_default()
+                        .insert(id.to_owned())
+                }) {
+                    let count = turns[index]["hiddenItemCount"].as_u64().unwrap_or_default();
+                    turns[index]["hiddenItemCount"] = Value::from(count + 1);
+                }
+            }
             ("event_msg", "task_started") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
                 let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
@@ -1097,24 +1427,18 @@ pub(crate) fn build_turn_window_from_rollout_records(
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                     {
-                        let has_same_agent_message = turn
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .is_some_and(|items| {
-                                items.iter().any(|item| {
-                                    item.get("type").and_then(Value::as_str) == Some("agentMessage")
-                                        && item.get("text").and_then(Value::as_str)
-                                            == Some(last_agent_message)
-                                })
-                            });
-                        if !has_same_agent_message {
-                            let turn_item_prefix = turn
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("turn")
-                                .to_string();
-                            if let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut)
-                            {
+                        let turn_item_prefix = turn
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("turn")
+                            .to_owned();
+                        if let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) {
+                            if let Some(existing) = items.iter_mut().rev().find(|item| {
+                                item["type"] == "agentMessage"
+                                    && item["text"].as_str() == Some(last_agent_message)
+                            }) {
+                                existing["phase"] = json!("final_answer");
+                            } else {
                                 items.push(json!({
                                     "id": format!("{turn_item_prefix}:agent-complete:{record_identity}"),
                                     "type": "agentMessage",
@@ -1124,10 +1448,12 @@ pub(crate) fn build_turn_window_from_rollout_records(
                             }
                         }
                     }
-                    mark_turn_without_agent_output_failed(
-                        &mut turns[index],
-                        record_identity.to_string(),
-                    );
+                    if turns[index]["hiddenItemCount"].as_u64().unwrap_or_default() == 0 {
+                        mark_turn_without_agent_output_failed(
+                            &mut turns[index],
+                            record_identity.to_string(),
+                        );
+                    }
                 }
             }
             ("event_msg", "error") => {
@@ -1298,6 +1624,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .unwrap_or(0);
                 turn_index.rollback(&mut turns, rollback_turns);
                 call_turn_indices.retain(|_, index| *index < turns.len());
+                hidden_call_ids.retain(|index, _| *index < turns.len());
             }
             ("event_msg", "web_search_begin") => {
                 let index = turn_index.ensure(&mut turns, None, timestamp_ms);
@@ -1426,60 +1753,54 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     ),
                 );
             }
-            ("event_msg", "exec_command_end") => {
-                let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
-                let call_id = payload
+            ("event_msg", "exec_command_begin" | "exec_command_end") => {
+                let Some(call_id) = payload
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if !call_id.is_empty() {
-                    let updated = update_rollout_item(&mut turns[index], &call_id, |item| {
-                        if let Some(object) = item.as_object_mut() {
-                            object.insert(
-                                "type".to_string(),
-                                Value::String("commandExecution".to_string()),
-                            );
-                            object.insert(
-                                "command".to_string(),
-                                payload.get("command").cloned().unwrap_or(Value::Null),
-                            );
-                            object.insert(
-                                "cwd".to_string(),
-                                payload.get("cwd").cloned().unwrap_or(Value::Null),
-                            );
-                            object.insert(
-                                "parsed_cmd".to_string(),
-                                payload.get("parsed_cmd").cloned().unwrap_or(Value::Null),
-                            );
-                            object.insert(
-                                "exitCode".to_string(),
-                                payload.get("exit_code").cloned().unwrap_or(Value::Null),
-                            );
-                            object.insert(
-                                "status".to_string(),
-                                payload
-                                    .get("status")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!("completed")),
-                            );
-                        }
-                    });
-                    if !updated {
-                        push_rollout_item(
-                            &mut turns[index],
-                            json!({
-                                "id": call_id,
-                                "type": "commandExecution",
-                                "command": payload.get("command").cloned().unwrap_or(Value::Null),
-                                "cwd": payload.get("cwd").cloned().unwrap_or(Value::Null),
-                                "parsed_cmd": payload.get("parsed_cmd").cloned().unwrap_or(Value::Null),
-                                "exitCode": payload.get("exit_code").cloned().unwrap_or(Value::Null),
-                                "status": payload.get("status").cloned().unwrap_or_else(|| json!("completed"))
-                            }),
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let turn_id = payload.get("turn_id").and_then(Value::as_str);
+                let index = match (turn_id, call_turn_indices.get(call_id)) {
+                    (None, Some(&index)) => index,
+                    (Some(id), _) if turn_index.by_id.contains_key(id) => turn_index.by_id[id],
+                    _ => turn_index.ensure(&mut turns, turn_id, timestamp_ms),
+                };
+                call_turn_indices.insert(call_id.to_owned(), index);
+                let status = if payload_type == "exec_command_begin" {
+                    "running"
+                } else {
+                    "completed"
+                };
+                let mut command = json!({
+                    "id": call_id, "type": "commandExecution",
+                    "status": payload.get("status").and_then(Value::as_str).unwrap_or(status),
+                });
+                for (source, target) in [
+                    ("command", "command"),
+                    ("cwd", "cwd"),
+                    ("parsed_cmd", "parsed_cmd"),
+                    ("exit_code", "exitCode"),
+                    ("aggregated_output", "aggregatedOutput"),
+                ] {
+                    if let Some(value) = payload.get(source).filter(|value| !value.is_null()) {
+                        command[target] = value.clone();
+                    }
+                }
+                // End records sometimes carry just an exit status and output.
+                // Preserve the command and working directory supplied at begin.
+                if !update_rollout_item(&mut turns[index], call_id, |item| {
+                    if let Some(object) = item.as_object_mut() {
+                        object.extend(
+                            command
+                                .as_object_mut()
+                                .map(std::mem::take)
+                                .unwrap_or_default(),
                         );
                     }
+                }) {
+                    push_rollout_item(&mut turns[index], command);
                 }
             }
             ("event_msg", "patch_apply_end") => {
@@ -1609,9 +1930,11 @@ pub(crate) fn build_turn_window_from_rollout_records(
     }
 
     turns.retain(|turn| {
-        turn.get("items")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
+        turn["hiddenItemCount"].as_u64().unwrap_or_default() > 0
+            || turn
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
     });
     if turns.len() > 1 {
         let last_index = turns.len().saturating_sub(1);
@@ -1649,6 +1972,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn read_local_rollout_turn_window(
     rollout_path: PathBuf,
     limit: usize,
@@ -1657,6 +1981,7 @@ pub(crate) async fn read_local_rollout_turn_window(
         rollout_path,
         limit,
         SESSION_DETAIL_ROLLOUT_TAIL_MAX_BYTES,
+        SessionTurnDetailMode::Expanded,
     )
     .await
 }
@@ -1750,9 +2075,10 @@ async fn read_local_rollout_turn_window_with_max(
     rollout_path: PathBuf,
     limit: usize,
     max_bytes: u64,
+    mode: SessionTurnDetailMode,
 ) -> ApiResult<LocalRolloutTurnWindow> {
     tokio::task::spawn_blocking(move || {
-        let record_window = rollout_tail_records(&rollout_path, limit, max_bytes)?;
+        let record_window = rollout_tail_records(&rollout_path, limit, max_bytes, mode)?;
         let corruption_detected = record_window.corruption_detected;
         let mut turn_window = build_turn_window_from_rollout_records(record_window, limit);
         if corruption_detected {
@@ -1782,7 +2108,13 @@ async fn read_local_rollout_turn_window_with_max(
 pub(crate) async fn read_local_rollout_full_window(
     rollout_path: PathBuf,
 ) -> ApiResult<LocalRolloutTurnWindow> {
-    read_local_rollout_turn_window_with_max(rollout_path, usize::MAX, u64::MAX).await
+    read_local_rollout_turn_window_with_max(
+        rollout_path,
+        usize::MAX,
+        u64::MAX,
+        SessionTurnDetailMode::Expanded,
+    )
+    .await
 }
 
 async fn find_rollout_path_by_session_id(
@@ -1905,8 +2237,13 @@ async fn read_local_session_detail_source(
                     "turns": []
                 })
             });
-        let turns =
-            read_local_rollout_turn_window(rollout_path, limit.clamp(1, 200) as usize).await?;
+        let turns = read_local_rollout_turn_window_with_max(
+            rollout_path,
+            limit.clamp(1, 200) as usize,
+            SESSION_DETAIL_ROLLOUT_TAIL_MAX_BYTES,
+            SessionTurnDetailMode::Collapsed,
+        )
+        .await?;
         return Ok(Some((thread, turns)));
     }
 
@@ -1917,7 +2254,13 @@ async fn read_local_session_detail_source(
     let Some(rollout_path) = resolve_rollout_path(state, profile_id, session_id, &thread) else {
         return Ok(None);
     };
-    let turns = read_local_rollout_turn_window(rollout_path, limit.clamp(1, 200) as usize).await?;
+    let turns = read_local_rollout_turn_window_with_max(
+        rollout_path,
+        limit.clamp(1, 200) as usize,
+        SESSION_DETAIL_ROLLOUT_TAIL_MAX_BYTES,
+        SessionTurnDetailMode::Collapsed,
+    )
+    .await?;
     Ok(Some((thread, turns)))
 }
 
@@ -2121,18 +2464,7 @@ pub(crate) async fn session_detail_payload(
                         .or_insert(turn_window.token_usage);
                 }
             }
-            let visible_turns = turn_window
-                .turns
-                .iter()
-                .enumerate()
-                .map(|(visible_index, turn)| {
-                    summarize_session_turn_for_detail_payload(
-                        turn,
-                        turn_window.loaded_start + visible_index,
-                        SessionTurnDetailMode::Collapsed,
-                    )
-                })
-                .collect::<Vec<_>>();
+            let visible_turns = turn_window.turns;
             let start = turn_window
                 .loaded_start
                 .saturating_add(usize::from(turn_window.truncated));
@@ -2173,21 +2505,11 @@ pub(crate) async fn session_detail_payload(
         }
         None => match read_thread_payload(state, profile_id, session_id, true).await {
             Ok(mut thread) => {
-                let turns = take_thread_turns(&mut thread);
+                let mut turns = take_thread_turns(&mut thread);
                 let total_turns = turns.len();
                 let window_size = limit.clamp(1, 200) as usize;
                 let start = total_turns.saturating_sub(window_size);
-                let visible_turns = turns[start..]
-                    .iter()
-                    .enumerate()
-                    .map(|(visible_index, turn)| {
-                        summarize_session_turn_for_detail_payload(
-                            turn,
-                            start + visible_index,
-                            SessionTurnDetailMode::Collapsed,
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let visible_turns = turns.split_off(start);
                 (
                     thread,
                     visible_turns,
@@ -2252,21 +2574,11 @@ pub(crate) async fn session_detail_payload(
                         return Err(error);
                     }
 
-                    let turns = take_thread_turns(&mut thread);
+                    let mut turns = take_thread_turns(&mut thread);
                     let total_turns = turns.len();
                     let window_size = limit.clamp(1, 200) as usize;
                     let start = total_turns.saturating_sub(window_size);
-                    let visible_turns = turns[start..]
-                        .iter()
-                        .enumerate()
-                        .map(|(visible_index, turn)| {
-                            summarize_session_turn_for_detail_payload(
-                                turn,
-                                start + visible_index,
-                                SessionTurnDetailMode::Collapsed,
-                            )
-                        })
-                        .collect::<Vec<_>>();
+                    let visible_turns = turns.split_off(start);
                     (
                         thread,
                         visible_turns,
@@ -2403,6 +2715,17 @@ pub(crate) async fn session_detail_payload(
             }
         }
     }
+    let mut visible_turns = visible_turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| {
+            summarize_session_turn_for_detail_payload(
+                turn,
+                start + index,
+                SessionTurnDetailMode::Collapsed,
+            )
+        })
+        .collect::<Vec<_>>();
     if let Err(error) = apply_language_bridge_translations_to_turns(
         state,
         profile_id,
@@ -2802,7 +3125,13 @@ pub(crate) async fn session_older_turns_payload(
         // Older-page requests are explicit and infrequent. Parse the complete
         // rollout here so pagination can cross both the 200-turn and tail-byte
         // boundaries without pretending that missing history does not exist.
-        let turn_window = read_local_rollout_full_window(rollout_path).await?;
+        let turn_window = read_local_rollout_turn_window_with_max(
+            rollout_path,
+            usize::MAX,
+            u64::MAX,
+            SessionTurnDetailMode::Collapsed,
+        )
+        .await?;
         let turns = turn_window.turns;
         let Some(before_index) = turns
             .iter()
@@ -2906,36 +3235,70 @@ pub(crate) async fn session_rollback_targets_payload(
     ))
 }
 
+fn find_requested_item<'a>(
+    turn: &'a Value,
+    turn_id: &str,
+    item_id: &str,
+) -> Option<(usize, &'a Value)> {
+    turn.get("items")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .find(|(index, item)| {
+            match item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                Some(id) => id == item_id,
+                None => item_id == format!("{turn_id}:item:{index}"),
+            }
+        })
+}
+
 async fn session_raw_turn_payload(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
     turn_id: &str,
+    required_item_id: Option<&str>,
 ) -> ApiResult<Value> {
     if let Some(rollout_path) =
         find_rollout_path_by_session_id(state, profile_id, session_id).await?
     {
-        let turn_window = read_local_rollout_full_window(rollout_path).await?;
-        if let Some(turn) = turn_window
-            .turns
-            .iter()
-            .find(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
-            .cloned()
-        {
+        let requested = turn_id.to_owned();
+        let item_id = required_item_id.map(str::to_owned);
+        let turn = tokio::task::spawn_blocking(move || {
+            let records = rollout_tail_records_with_filter(
+                &rollout_path,
+                1,
+                SESSION_COMPLETION_ROLLOUT_TAIL_INITIAL_BYTES,
+                u64::MAX,
+                Some(&requested),
+                |line| parse_requested_rollout_record(line, item_id.as_deref()),
+                RolloutTailPurpose::ExpandedTurn,
+            )?;
+            Ok::<_, String>(
+                build_turn_window_from_rollout_records(records, usize::MAX)
+                    .turns
+                    .into_iter()
+                    .find(|turn| turn.get("id").and_then(Value::as_str) == Some(&requested)),
+            )
+        })
+        .await
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+        if let Some(turn) = turn.filter(|turn| {
+            required_item_id.is_none_or(|id| find_requested_item(turn, turn_id, id).is_some())
+        }) {
             return Ok(turn);
         }
     }
 
-    let thread = read_thread_payload(state, profile_id, session_id, true).await?;
-    thread
-        .get("turns")
-        .and_then(Value::as_array)
-        .and_then(|turns| {
-            turns
-                .iter()
-                .find(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
-        })
-        .cloned()
+    let mut thread = read_thread_payload(state, profile_id, session_id, true).await?;
+    take_thread_turns(&mut thread)
+        .into_iter()
+        .find(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Turn not found."))
 }
 
@@ -2945,7 +3308,7 @@ pub(crate) async fn session_turn_payload(
     session_id: &str,
     turn_id: &str,
 ) -> ApiResult<Value> {
-    let turn = session_raw_turn_payload(state, profile_id, session_id, turn_id).await?;
+    let turn = session_raw_turn_payload(state, profile_id, session_id, turn_id, None).await?;
     Ok(json!({
         "turn": summarize_session_turn_for_detail_payload(
             &turn,
@@ -3118,18 +3481,11 @@ pub(crate) async fn session_item_detail_payload(
     turn_id: &str,
     item_id: &str,
 ) -> ApiResult<Value> {
-    let turn = session_raw_turn_payload(state, profile_id, session_id, turn_id).await?;
-    let mut item = turn
-        .get("items")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .enumerate()
-                .map(|(item_index, item)| normalize_session_item_payload(item, turn_id, item_index))
-                .find(|item| item.get("id").and_then(Value::as_str) == Some(item_id))
-        })
+    let turn =
+        session_raw_turn_payload(state, profile_id, session_id, turn_id, Some(item_id)).await?;
+    let (item_index, item) = find_requested_item(&turn, turn_id, item_id)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Transcript item detail not found."))?;
+    let mut item = normalize_session_item_payload(item, turn_id, item_index);
     if let Some(item_object) = item.as_object_mut() {
         item_object.insert(
             "detailState".to_string(),
@@ -3259,4 +3615,219 @@ fn rollout_index_reuses_removed_ids_and_preserves_record_order() {
     assert_eq!(window.turns[1]["id"], "b");
     assert_eq!(window.turns[1]["items"].as_array().unwrap().len(), 1);
     assert_eq!(window.turns[1]["items"][0]["text"], "third");
+}
+
+#[test]
+fn compact_reasoning_counts_only_records_with_visible_text() {
+    let mut record = json!({"type":"response_item","payload":{
+        "type":"reasoning","encrypted_content":"x".repeat(32768),"content":null,"summary":[]
+    }});
+    assert!(
+        parse_rollout_summary_record(&record.to_string())
+            .unwrap()
+            .is_none()
+    );
+    record["payload"]["summary"] = json!([{"text":"reasoning summary"}]);
+    let compact = parse_rollout_summary_record(&record.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(compact["type"], "summary_work");
+    assert!(compact.to_string().len() < 150);
+    record["payload"]["summary"] = json!([]);
+    record["payload"]["content"] = json!("some reasoning");
+    assert!(
+        parse_rollout_summary_record(&record.to_string())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn compact_rollout_recovers_user_and_final_across_a_jumbo_tool_record() {
+    let path = std::env::temp_dir().join(format!("compact-turn-{}.jsonl", uuid::Uuid::new_v4()));
+    let command = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"one","arguments":"x".repeat(4096)}});
+    let compact_command = parse_rollout_summary_record(&command.to_string())
+        .unwrap()
+        .unwrap();
+    assert!(compact_command.to_string().len() < 150);
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"A"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"question"}}),
+        command,
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"one","output":"y".repeat(4096)}}),
+        json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"answer"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"B"}}),
+        json!({"type":"event_msg","payload":{"type":"exec_command_end","turn_id":"A","call_id":"one"}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"A","last_agent_message":"answer"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"one","output":"z".repeat(4096)}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"follow-up"}}),
+    ];
+    fs::write(
+        &path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let records = rollout_tail_records(&path, 2, 512, SessionTurnDetailMode::Collapsed).unwrap();
+    fs::remove_file(path).unwrap();
+    let window = build_turn_window_from_rollout_records(records, 2);
+    let first = summarize_session_turn_for_detail_payload(
+        &window.turns[0],
+        0,
+        SessionTurnDetailMode::Collapsed,
+    );
+    assert_eq!(first["id"], "A");
+    assert_eq!(first["hiddenItemCount"], 1);
+    assert_eq!(first["items"][0]["text"], "question");
+    assert_eq!(first["items"][1]["text"], "answer");
+    assert_eq!(first["items"][1]["phase"], "final_answer");
+    assert_eq!(window.turns[1]["items"][0]["text"], "follow-up");
+}
+
+#[test]
+fn compact_turn_prefers_explicit_final_and_defers_unphased_live_output() {
+    let mut turn = json!({"id":"t","status":"inProgress","items":[
+        {"type":"user_message","text":"first"},
+        {"type":"assistant_message","phase":"commentary","text":"working"},
+        {"type":"plan"},
+        {"type":"assistant_message","text":"legacy"},
+        {"type":"userMessage","text":"second"}
+    ]});
+    let summarize = |turn: &Value| {
+        summarize_session_turn_for_detail_payload(turn, 0, SessionTurnDetailMode::Collapsed)
+    };
+    let live = summarize(&turn);
+    assert_eq!(live["hiddenItemCount"], 3);
+    assert_eq!(live["items"].as_array().unwrap().len(), 2);
+    turn["status"] = json!("completed");
+    let legacy = summarize(&turn);
+    assert_eq!(legacy["items"][1]["text"], "legacy");
+    turn["items"].as_array_mut().unwrap().insert(
+        2,
+        json!({"type":"assistantMessage","phase":"finalAnswer","text":"explicit"}),
+    );
+    let explicit = summarize(&turn);
+    assert_eq!(explicit["items"][1]["text"], "explicit");
+    assert_eq!(explicit["hiddenItemCount"], 3);
+}
+
+#[test]
+fn compact_tail_pages_from_first_complete_turn_at_byte_limit() {
+    let path = std::env::temp_dir().join(format!("compact-page-{}.jsonl", uuid::Uuid::new_v4()));
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"older"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(2048)}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"older","last_agent_message":"earlier"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"recent"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"latest"}}),
+    ];
+    fs::write(
+        &path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let records = rollout_tail_records(&path, 20, 512, SessionTurnDetailMode::Collapsed).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(records.truncated);
+    let window = build_turn_window_from_rollout_records(records, 20);
+    assert_eq!(window.turns.len(), 1);
+    assert_eq!(window.turns[0]["id"], "recent");
+}
+
+#[cfg(test)]
+#[test]
+fn requested_turn_range_handles_late_results_and_rollbacks() {
+    let event = |kind: &str, id: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"event_msg","payload":{"type":kind,"turn_id":id}})
+        )
+    };
+    let before = event("task_started", "older");
+    let wanted = event("task_started", "wanted")
+        + "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"cmd\"}}\n"
+        + &event("task_complete", "wanted");
+    let log = format!("{before}{wanted}{}", event("task_started", "next"));
+    let locate = |log: &str, from: usize| {
+        requested_turn_range(
+            &log.as_bytes()[from..],
+            from as u64..log.len() as u64,
+            from != 0,
+            "wanted",
+        )
+        .unwrap()
+    };
+    let offset = before.len() as u64;
+    assert_eq!(locate(&log, 0), Some(offset..offset + wanted.len() as u64));
+    assert_eq!(locate(&log, 7), locate(&log, 0));
+    assert_eq!(locate(&log, before.len() + 1), None);
+    for late in [
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"cmd","output":"late"}}),
+        json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":2}}),
+    ] {
+        let log = format!("{log}{late}\n");
+        assert_eq!(locate(&log, 0), Some(offset..log.len() as u64));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn requested_item_decoding_skips_sibling_outputs_and_merges_commands() {
+    let output = "large result ".repeat(8192);
+    let result = json!({"content":[{"text":output}]});
+    let rows = [
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+        json!({"type":"event_msg","payload":{"type":"exec_command_begin","call_id":"cmd","command":["pwd"],"cwd":"/work"}}),
+        json!({"type":"event_msg","payload":{"type":"exec_command_end","call_id":"cmd","exit_code":7,"aggregated_output":output}}),
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"two","name":"tool","arguments":"{}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"two","output":result}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"three","name":"tool","input":"input"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"three","output":result}}),
+    ];
+    let read = |wanted: Option<&str>| {
+        let records = rows
+            .iter()
+            .enumerate()
+            .map(|(n, row)| RolloutRecord {
+                absolute_offset: n as u64,
+                value: parse_requested_rollout_record(&row.to_string(), wanted)
+                    .unwrap()
+                    .unwrap(),
+            })
+            .collect();
+        build_turn_window_from_rollout_records(
+            RolloutRecordWindow {
+                records,
+                truncated: false,
+                corruption_detected: false,
+                trailing_incomplete: false,
+                changed_during_read: false,
+                file_size: 0,
+                modified_at_ms: None,
+            },
+            1,
+        )
+        .turns
+        .pop()
+        .unwrap()
+    };
+    let summary = read(None);
+    assert_eq!(summary["items"][0]["command"], json!(["pwd"]));
+    assert_eq!(summary["items"][0]["cwd"], "/work");
+    assert_eq!(summary["items"][0]["exitCode"], 7);
+    assert!(summary.to_string().len() < 4096);
+    let cmd = read(Some("cmd"));
+    assert_eq!(cmd["items"][0]["aggregatedOutput"], output);
+    assert!(cmd["items"][1]["result"].is_null());
+    for (id, index, sibling) in [("two", 1, 2), ("three", 2, 1)] {
+        let turn = read(Some(id));
+        assert_eq!(turn["items"][index]["result"], result);
+        assert!(turn["items"][sibling]["result"].is_null());
+        assert!(turn["items"][0]["aggregatedOutput"].is_null());
+    }
 }

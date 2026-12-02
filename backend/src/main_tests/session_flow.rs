@@ -6386,22 +6386,15 @@ async fn local_session_detail_marks_failed_context_compaction_tail_terminal() {
         .and_then(|turns| turns.first())
         .expect("failed compaction turn should be visible");
     assert_eq!(turn.get("status").and_then(Value::as_str), Some("failed"));
-    assert_eq!(
-        turn.get("items")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("type"))
-            .and_then(Value::as_str),
-        Some("contextCompaction")
-    );
-    assert_eq!(
-        turn.get("items")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("status"))
-            .and_then(Value::as_str),
-        Some("failed")
-    );
+    assert_eq!(turn["hiddenItemCount"], 1);
+    assert_eq!(turn["items"], json!([]));
+    assert_eq!(turn["error"]["codexErrorInfo"], "usage_limit_exceeded");
+    let expanded = session_turn_payload(&state, "default", session_id, "turn-compacting")
+        .await
+        .unwrap();
+    let compaction = &expanded["turn"]["items"][0];
+    assert_eq!(compaction["type"], "contextCompaction");
+    assert_eq!(compaction["status"], "failed");
     assert!(detail.get("activeTurnId").is_some_and(Value::is_null));
 
     let _ = fs::remove_dir_all(sandbox);
@@ -6510,7 +6503,7 @@ async fn local_session_detail_does_not_resurrect_active_tail_behind_terminal_cac
     fs::write(
         rollout_dir.join(format!("rollout-2026-04-24T01-07-00-{session_id}.jsonl")),
         format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             json!({
                 "timestamp": "2026-04-24T01:07:00.000Z",
                 "type": "session_meta",
@@ -6544,6 +6537,10 @@ async fn local_session_detail_does_not_resurrect_active_tail_behind_terminal_cac
                     "message": "still working",
                     "phase": "commentary"
                 }
+            }),
+            json!({
+                "type": "event_msg",
+                "payload": { "type": "agent_message", "message": "legacy final reply" }
             })
         ),
     )
@@ -6586,6 +6583,9 @@ async fn local_session_detail_does_not_resurrect_active_tail_behind_terminal_cac
         Some("completed")
     );
     assert!(detail.get("activeTurnId").is_some_and(Value::is_null));
+    let turn = &detail["thread"]["turns"][0];
+    assert_eq!(turn["hiddenItemCount"], 1);
+    assert_eq!(turn["items"][1]["text"], "legacy final reply");
 
     let _ = fs::remove_dir_all(sandbox);
 }
@@ -7052,7 +7052,7 @@ async fn local_session_detail_defers_large_image_generation_results() {
             json!({
                 "timestamp": "2026-04-24T01:09:33.000Z",
                 "type": "event_msg",
-                "payload": { "type": "agent_message", "message": "image ready" }
+                "payload": { "type": "agent_message", "phase": "commentary", "message": "image ready" }
             })
         ),
     )
@@ -7063,19 +7063,19 @@ async fn local_session_detail_defers_large_image_generation_results() {
     let detail = session_detail_payload(&state, "default", session_id, 20)
         .await
         .unwrap();
-    let summarized_image = detail
-        .get("thread")
-        .and_then(|thread| thread.get("turns"))
-        .and_then(Value::as_array)
-        .and_then(|turns| turns.first())
-        .and_then(|turn| turn.get("items"))
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|item| item.get("type").and_then(Value::as_str) == Some("imageGeneration"))
-        })
-        .expect("active large image generation item should be summarized");
+    let summary = &detail["thread"]["turns"][0];
+    assert_eq!(summary["detailState"], "summary");
+    assert_eq!(summary["hiddenItemCount"], 2);
+    assert_eq!(summary["items"], json!([]));
+    let expanded = session_turn_payload(&state, "default", session_id, "turn-large-image")
+        .await
+        .unwrap();
+    let summarized_image = expanded["turn"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "imageGeneration")
+        .expect("expanded turn should offer the image result on demand");
     assert!(summarized_image.get("result").is_some_and(Value::is_null));
     assert_eq!(
         summarized_image.get("detailState").and_then(Value::as_str),

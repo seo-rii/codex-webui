@@ -114,7 +114,7 @@ pub(crate) fn thread_is_subagent(thread: &Value) -> bool {
         || thread_agent_role(thread).is_some()
 }
 
-fn normalize_session_item_type_name(item_type: &str) -> &str {
+pub(crate) fn normalize_session_item_type_name(item_type: &str) -> &str {
     match item_type {
         "agent_message" | "assistant_message" | "assistantMessage" => "agentMessage",
         "user_message" => "userMessage",

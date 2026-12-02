@@ -1,5 +1,99 @@
 use super::*;
 
+#[derive(Default)]
+struct GitStatus {
+    branch: Option<String>,
+    unborn: bool,
+    ahead: u64,
+    behind: u64,
+    files: Vec<Value>,
+}
+
+fn status_label(code: char) -> &'static str {
+    match code {
+        'M' | 'T' => "modified",
+        'A' => "added",
+        'D' => "deleted",
+        'R' => "renamed",
+        'C' => "copied",
+        'U' => "unmerged",
+        '?' => "untracked",
+        '!' => "ignored",
+        _ => "clean",
+    }
+}
+
+async fn read_git_status(
+    state: &AppState,
+    repo_root: &str,
+    selected_path: Option<&str>,
+) -> ApiResult<GitStatus> {
+    // A Git pathspec would hide the source of a staged rename to the selected path.
+    let mut args = vec!["status".into(), "--porcelain=v2".into(), "-z".into()];
+    if selected_path.is_none() {
+        args.push("--branch".into());
+    }
+    let output = run_git_text_payload(state, repo_root, args).await?;
+    let mut status = GitStatus::default();
+    let mut records = output.split_terminator('\0');
+    while let Some(record) = records.next() {
+        if record.starts_with("# ") {
+            if let Some(head) = record.strip_prefix("# branch.head ") {
+                status.branch = (head != "(detached)").then(|| head.to_string());
+            } else if record == "# branch.oid (initial)" {
+                status.unborn = true;
+            } else if let Some((ahead, behind)) = record
+                .strip_prefix("# branch.ab +")
+                .and_then(|counts| counts.split_once(" -"))
+            {
+                status.ahead = ahead.parse().unwrap_or_default();
+                status.behind = behind.parse().unwrap_or_default();
+            }
+            continue;
+        }
+
+        // Porcelain v2 has a fixed number of fields before each verbatim pathname.
+        let (xy, path, original_path) = match record.split_once(' ') {
+            Some(("?", path)) => ("??", path, None),
+            Some(("!", path)) => ("!!", path, None),
+            Some((kind @ ("1" | "2" | "u"), rest)) => {
+                let field_count = match kind {
+                    "1" => 8,
+                    "2" => 9,
+                    _ => 10,
+                };
+                let mut fields = rest.splitn(field_count, ' ');
+                let xy = fields.next().unwrap_or_default();
+                let path = fields.last().unwrap_or_default();
+                let original = if kind == "2" { records.next() } else { None };
+                (xy, path, original)
+            }
+            _ => continue,
+        };
+        if selected_path.is_some_and(|selected| selected != path) {
+            continue;
+        }
+        let mut codes = xy.chars().map(|code| if code == '.' { ' ' } else { code });
+        let staged = codes.next().unwrap_or(' ');
+        let unstaged = codes.next().unwrap_or(' ');
+        status.files.push(json!({
+            "path": path,
+            "originalPath": original_path,
+            "stagedCode": staged.to_string(),
+            "unstagedCode": unstaged.to_string(),
+            "stagedLabel": status_label(staged),
+            "unstagedLabel": status_label(unstaged),
+            "hasStagedChanges": staged != ' ' && staged != '?',
+            "hasUnstagedChanges": unstaged != ' ' && unstaged != '?',
+            "isUntracked": xy == "??"
+        }));
+        if selected_path.is_some() {
+            break;
+        }
+    }
+    Ok(status)
+}
+
 pub(crate) async fn get_git_status_payload(state: &AppState, repo_path: &str) -> ApiResult<Value> {
     let repo_root = resolve_git_repo_root(state, repo_path).await?;
     // GitHub checkout calls this while already holding the operation lock.
@@ -13,90 +107,13 @@ pub(crate) async fn get_git_status_payload_for_root(
     let allowed_roots = resolved_allowed_roots(&state.config).await;
     let repository =
         build_git_repository_payload(state, Path::new(repo_root), &allowed_roots).await?;
-    let output = run_git_text_payload(
-        state,
-        repo_root,
-        vec![
-            "status".to_string(),
-            "--porcelain=v1".to_string(),
-            "--branch".to_string(),
-        ],
-    )
-    .await?;
-    let lines = output
-        .lines()
-        .map(|line| line.trim_end_matches('\r').to_string())
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    let header = lines
-        .iter()
-        .find(|line| line.starts_with("## "))
-        .cloned()
-        .unwrap_or_else(|| "## HEAD".to_string());
-    let summary = header.trim_start_matches("## ").to_string();
-    let (branch_part, tracking_part) = summary
-        .split_once("...")
-        .map(|(left, right)| (left.trim().to_string(), right.to_string()))
-        .unwrap_or_else(|| (summary.trim().to_string(), String::new()));
-    let branch = if branch_part == "HEAD (no branch)" {
-        None
-    } else {
-        let trimmed = branch_part.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    };
-    let extract_count = |needle: &str| -> u64 {
-        tracking_part
-            .split(needle)
-            .nth(1)
-            .map(str::trim_start)
-            .and_then(|value| {
-                value
-                    .chars()
-                    .take_while(|ch| ch.is_ascii_digit())
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .unwrap_or(0)
-    };
-    let ahead = extract_count("ahead ");
-    let behind = extract_count("behind ");
-
-    let files = lines
-        .iter()
-        .filter(|line| !line.starts_with("## "))
-        .map(|line| {
-            let staged_code = line.chars().next().unwrap_or(' ');
-            let unstaged_code = line.chars().nth(1).unwrap_or(' ');
-            let raw_path = line.get(3..).unwrap_or_default();
-            let (original_path, file_path) = raw_path
-                .split_once(" -> ")
-                .map(|(left, right)| (Some(left.to_string()), right.to_string()))
-                .unwrap_or_else(|| (None, raw_path.to_string()));
-            let map_code = |code: char| match code {
-                'M' => "modified",
-                'A' => "added",
-                'D' => "deleted",
-                'R' => "renamed",
-                'C' => "copied",
-                'U' => "unmerged",
-                '?' => "untracked",
-                '!' => "ignored",
-                _ => "clean",
-            };
-            json!({
-                "path": file_path,
-                "originalPath": original_path,
-                "stagedCode": staged_code.to_string(),
-                "unstagedCode": unstaged_code.to_string(),
-                "stagedLabel": map_code(staged_code),
-                "unstagedLabel": map_code(unstaged_code),
-                "hasStagedChanges": staged_code != ' ' && staged_code != '?',
-                "hasUnstagedChanges": unstaged_code != ' ' && unstaged_code != '?',
-                "isUntracked": staged_code == '?' && unstaged_code == '?'
-            })
-        })
-        .collect::<Vec<_>>();
+    let GitStatus {
+        branch,
+        unborn,
+        ahead,
+        behind,
+        files,
+    } = read_git_status(state, repo_root, None).await?;
 
     let branches_output = run_git_text_payload(
         state,
@@ -125,16 +142,20 @@ pub(crate) async fn get_git_status_payload_for_root(
         })
         .collect::<Vec<_>>();
 
-    let commits_output = run_git_text_payload(
-        state,
-        repo_root,
-        vec![
-            "log".to_string(),
-            "--max-count=12".to_string(),
-            "--pretty=format:%H%x09%h%x09%an%x09%aI%x09%s".to_string(),
-        ],
-    )
-    .await?;
+    let commits_output = if unborn {
+        String::new()
+    } else {
+        run_git_text_payload(
+            state,
+            repo_root,
+            vec![
+                "log".into(),
+                "--max-count=12".into(),
+                "--pretty=format:%H%x09%h%x09%an%x09%aI%x09%s".into(),
+            ],
+        )
+        .await?
+    };
     let commits = commits_output
         .lines()
         .map(str::trim)
@@ -185,19 +206,13 @@ pub(crate) async fn get_git_file_payload_for_root(
     repo_root: &str,
     file_path: &str,
 ) -> ApiResult<Value> {
-    let status_payload = get_git_status_payload_for_root(state, repo_root).await?;
-    let status = status_payload
-        .get("files")
-        .and_then(Value::as_array)
-        .and_then(|files| {
-            files
-                .iter()
-                .find(|entry| entry.get("path").and_then(Value::as_str) == Some(file_path))
-        })
-        .cloned()
+    let candidate_path = resolve_git_repository_file_path(repo_root, file_path).await?;
+    let status = read_git_status(state, repo_root, Some(file_path))
+        .await?
+        .files
+        .pop()
         .unwrap_or(Value::Null);
 
-    let candidate_path = resolve_git_repository_file_path(repo_root, file_path).await?;
     let modified_bytes = match tokio_fs::File::open(&candidate_path).await {
         Ok(file) => {
             #[cfg(target_os = "linux")]
@@ -256,13 +271,15 @@ pub(crate) async fn get_git_file_payload_for_root(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .unwrap_or(file_path);
+    #[cfg(windows)]
+    let head_path = head_path.replace('\\', "/");
     let head_output = run_command_with_timeout(
         "git",
         vec![
             "-C".to_string(),
             repo_root.to_string(),
             "show".to_string(),
-            format!("HEAD:{}", head_path.replace('\\', "/")),
+            format!("HEAD:{head_path}"),
         ],
         Duration::from_secs(20),
     )

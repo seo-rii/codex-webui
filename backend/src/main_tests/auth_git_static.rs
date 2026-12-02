@@ -2993,6 +2993,84 @@ async fn git_read_payloads_use_rust_helpers() {
     let _ = fs::remove_dir_all(sandbox);
 }
 
+#[tokio::test]
+async fn git_read_preserves_verbatim_paths_and_rename_sources() {
+    let sandbox = unique_test_dir("git-read-rename");
+    let repo = sandbox.join("repo");
+    init_test_git_repo(&repo);
+    let repo_path = repo.to_str().unwrap();
+    let renamed = "한글 renamed.md";
+    assert!(
+        std::process::Command::new("git")
+            .args(["-C", repo_path, "mv", "README.md", renamed])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repo.join(renamed), "new content").unwrap();
+    #[cfg(unix)]
+    let untracked = "  literal -> arrow\nand newline  ";
+    #[cfg(not(unix))]
+    let untracked = "공백 포함.txt";
+    fs::write(repo.join(untracked), "todo").unwrap();
+
+    let state = test_state(
+        sandbox.clone(),
+        vec![sandbox.clone()],
+        sandbox.join("codex-home"),
+    );
+    let status = get_git_status_payload(&state, repo_path).await.unwrap();
+    let files = status["files"].as_array().unwrap();
+    let entry = files.iter().find(|entry| entry["path"] == renamed).unwrap();
+    assert_eq!(entry["originalPath"], "README.md");
+    assert_eq!(entry["stagedCode"], "R");
+    assert_eq!(entry["unstagedCode"], "M");
+    assert!(
+        files
+            .iter()
+            .any(|entry| entry["path"] == untracked && entry["originalPath"].is_null())
+    );
+
+    let preview = get_git_file_payload(&state, repo_path, renamed)
+        .await
+        .unwrap();
+    assert_eq!(&preview["status"], entry);
+    assert_eq!(preview["originalContent"], "init\n");
+    assert_eq!(preview["modifiedContent"], "new content");
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test]
+async fn git_read_supports_repositories_before_first_commit() {
+    let sandbox = unique_test_dir("git-read-unborn");
+    let repo = sandbox.join("repo");
+    let repo_path = repo.to_str().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main", repo_path])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repo.join("new.txt"), "first file").unwrap();
+    let state = test_state(
+        sandbox.clone(),
+        vec![sandbox.clone()],
+        sandbox.join("codex-home"),
+    );
+
+    let status = get_git_status_payload(&state, repo_path).await.unwrap();
+    assert_eq!(status["branch"], "main");
+    assert_eq!(status["commits"], json!([]));
+    assert_eq!(status["files"][0]["path"], "new.txt");
+    let preview = get_git_file_payload(&state, repo_path, "new.txt")
+        .await
+        .unwrap();
+    assert_eq!(preview["modifiedContent"], "first file");
+    assert_eq!(preview["originalContent"], "");
+    let _ = fs::remove_dir_all(sandbox);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn git_commit_diff_rejects_too_many_changed_files() {
     let sandbox = unique_test_dir("git-diff-file-limit");

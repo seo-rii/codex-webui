@@ -34,6 +34,25 @@ test("keeps mounted turns bounded in a long transcript", () => {
   assert.ok(window.bottomSpacer > 0);
 });
 
+test("reserves the mount budget for visible turns before overscan", () => {
+  const window = compute({ scrollOffset: 5_000, overscan: 1_000, maxItems: 8 });
+
+  assert.ok(window.topSpacer <= 5_000);
+  assert.ok(window.totalHeight - window.bottomSpacer >= 5_300);
+});
+
+test("mounts the turn beginning at an exact boundary when only one fits", () => {
+  const window = compute({ scrollOffset: 550, viewportHeight: 110, overscan: 0, maxItems: 1 });
+
+  assert.deepEqual([window.start, window.end], [5, 6]);
+});
+
+test("starts at the first visible turn when the viewport exceeds the budget", () => {
+  const window = compute({ scrollOffset: 555, viewportHeight: 1_000, overscan: 500, maxItems: 2 });
+
+  assert.deepEqual([window.start, window.end], [5, 7]);
+});
+
 test("uses measured heights when preserving virtual spacers", () => {
   const window = compute({
     measuredHeights: new Map([

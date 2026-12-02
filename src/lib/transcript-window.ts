@@ -94,6 +94,11 @@ function firstOffsetAtLeast(offsets: number[], target: number) {
   return lower;
 }
 
+function turnAtOffset(offsets: number[], target: number) {
+  const next = firstOffsetAtLeast(offsets, target);
+  return offsets[next] === target ? next : next - 1;
+}
+
 export function computeTranscriptWindowFromLayout(input: TranscriptViewportInput): TranscriptWindow {
   const { layout } = input;
   const count = layout.turnIds.length;
@@ -122,11 +127,14 @@ export function computeTranscriptWindowFromLayout(input: TranscriptViewportInput
 
   const rangeStart = Math.max(0, scrollOffset - Math.max(0, input.overscan));
   const rangeEnd = Math.min(totalHeight, scrollOffset + viewportHeight + Math.max(0, input.overscan));
-  let start = clamp(firstOffsetAtLeast(layout.offsets, rangeStart) - 1, 0, count - 1);
-  let end = Math.min(count, Math.max(start + 1, firstOffsetAtLeast(layout.offsets, rangeEnd)));
-  end = Math.min(end, start + maxItems);
-  if (end === start) {
-    end = Math.min(count, start + 1);
+  let start = turnAtOffset(layout.offsets, rangeStart);
+  let end = firstOffsetAtLeast(layout.offsets, rangeEnd);
+  if (end - start > maxItems) {
+    const visibleStart = turnAtOffset(layout.offsets, scrollOffset);
+    const visibleEnd = firstOffsetAtLeast(layout.offsets, Math.min(totalHeight, scrollOffset + viewportHeight));
+    const spareItems = Math.max(0, maxItems - (visibleEnd - visibleStart));
+    start = clamp(visibleStart - Math.floor(spareItems / 2), start, end - maxItems);
+    end = start + maxItems;
   }
 
   if (typeof input.anchorIndex === "number" && Number.isFinite(input.anchorIndex)) {

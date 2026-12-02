@@ -403,41 +403,57 @@ fn new_rollout_turn(turn_id: String, status: &str, started_at: Option<i64>) -> V
     })
 }
 
-fn find_rollout_turn_index(turns: &[Value], turn_id: &str) -> Option<usize> {
-    turns
-        .iter()
-        .position(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
+#[derive(Default)]
+struct RolloutTurnIndex {
+    current: Option<usize>,
+    by_id: HashMap<String, usize>,
 }
 
-fn ensure_rollout_turn_index(
-    turns: &mut Vec<Value>,
-    current_index: &mut Option<usize>,
-    turn_id: Option<&str>,
-    timestamp_ms: Option<i64>,
-) -> usize {
-    if let Some(turn_id) = turn_id.map(str::trim).filter(|value| !value.is_empty()) {
-        if let Some(index) = find_rollout_turn_index(turns, turn_id) {
-            *current_index = Some(index);
-            return index;
-        }
-        turns.push(new_rollout_turn(
-            turn_id.to_string(),
-            "inProgress",
-            timestamp_ms,
-        ));
-        let index = turns.len().saturating_sub(1);
-        *current_index = Some(index);
-        return index;
+impl RolloutTurnIndex {
+    fn ensure(
+        &mut self,
+        turns: &mut Vec<Value>,
+        turn_id: Option<&str>,
+        timestamp_ms: Option<i64>,
+    ) -> usize {
+        let (turn_id, status) = match turn_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if let Some(&index) = self.by_id.get(id) {
+                    self.current = Some(index);
+                    return index;
+                }
+                (id.to_owned(), "inProgress")
+            }
+            None => {
+                if let Some(index) = self.current {
+                    return index;
+                }
+                (format!("rollout-turn-{}", turns.len()), "completed")
+            }
+        };
+
+        let index = turns.len();
+        // A generated id can match an older explicit id. Preserve the first match.
+        self.by_id.entry(turn_id.clone()).or_insert(index);
+        turns.push(new_rollout_turn(turn_id, status, timestamp_ms));
+        self.current = Some(index);
+        index
     }
 
-    if let Some(index) = *current_index {
-        return index;
+    fn rollback(&mut self, turns: &mut Vec<Value>, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let keep = turns.len().saturating_sub(count);
+        for turn in turns.drain(keep..) {
+            if let Some(id) = turn.get("id").and_then(Value::as_str)
+                && self.by_id.get(id).is_some_and(|&index| index >= keep)
+            {
+                self.by_id.remove(id);
+            }
+        }
+        self.current = keep.checked_sub(1);
     }
-    let turn_id = format!("rollout-turn-{}", turns.len());
-    turns.push(new_rollout_turn(turn_id, "completed", timestamp_ms));
-    let index = turns.len().saturating_sub(1);
-    *current_index = Some(index);
-    index
 }
 
 fn push_rollout_item(turn: &mut Value, item: Value) {
@@ -1013,11 +1029,11 @@ pub(crate) fn build_turn_window_from_rollout_records(
         modified_at_ms,
     } = record_window;
     let mut turns = Vec::new();
-    let mut current_index = None;
+    let mut turn_index = RolloutTurnIndex::default();
     let mut call_turn_indices: HashMap<String, usize> = HashMap::new();
     let mut token_usage = Value::Null;
 
-    for record in &records {
+    for record in records {
         let record_identity = record.absolute_offset;
         let record = &record.value;
         let timestamp_ms = parse_rollout_timestamp_ms(record);
@@ -1034,12 +1050,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
         match (record_type, payload_type) {
             ("event_msg", "task_started") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 if let Some(turn) = turns.get_mut(index).and_then(Value::as_object_mut) {
                     turn.insert("status".to_string(), json!("inProgress"));
                     turn.insert(
@@ -1050,17 +1061,12 @@ pub(crate) fn build_turn_window_from_rollout_records(
             }
             ("event_msg", "task_complete") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let previous_current_index = current_index;
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let previous_current_index = turn_index.current;
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 // Completion for an older turn may arrive after a newer turn has
                 // started. Updating that turn must not redirect following unscoped
                 // records back to the completed turn.
-                current_index = previous_current_index;
+                turn_index.current = previous_current_index;
                 if let Some(turn) = turns.get_mut(index).and_then(Value::as_object_mut) {
                     turn.insert(
                         "completionRecordOffset".to_string(),
@@ -1136,7 +1142,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 if !affects_turn_status {
                     continue;
                 }
-                let Some(index) = current_index else {
+                let Some(index) = turn_index.current else {
                     continue;
                 };
                 if let Some(turn_object) = turns.get_mut(index).and_then(Value::as_object_mut) {
@@ -1172,8 +1178,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("event_msg", "user_message") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 if let Some(message) = payload
                     .get("message")
                     .and_then(Value::as_str)
@@ -1202,12 +1207,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     continue;
                 }
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1229,12 +1229,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     continue;
                 }
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1264,8 +1259,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("event_msg", "agent_message") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 if let Some(message) = payload
                     .get("message")
                     .and_then(Value::as_str)
@@ -1302,19 +1296,11 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_u64)
                     .and_then(|value| usize::try_from(value).ok())
                     .unwrap_or(0);
-                if rollback_turns >= turns.len() {
-                    turns.clear();
-                    current_index = None;
-                } else if rollback_turns > 0 {
-                    let next_len = turns.len().saturating_sub(rollback_turns);
-                    turns.truncate(next_len);
-                    current_index = next_len.checked_sub(1);
-                }
+                turn_index.rollback(&mut turns, rollback_turns);
                 call_turn_indices.retain(|_, index| *index < turns.len());
             }
             ("event_msg", "web_search_begin") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1330,8 +1316,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 );
             }
             ("event_msg", "web_search_end") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1357,8 +1342,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("event_msg", "image_generation_begin") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1374,8 +1358,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 );
             }
             ("event_msg", "image_generation_end") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1401,8 +1384,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("event_msg", "view_image_tool_call") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1424,8 +1406,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 );
             }
             ("event_msg", "entered_review_mode") | ("event_msg", "exited_review_mode") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1447,12 +1428,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
             }
             ("event_msg", "exec_command_end") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 let call_id = payload
                     .get("call_id")
                     .and_then(Value::as_str)
@@ -1508,12 +1484,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
             }
             ("event_msg", "patch_apply_end") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 push_rollout_item(
                     &mut turns[index],
                     file_change_item_from_patch_apply_payload(payload),
@@ -1521,12 +1492,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
             }
             ("event_msg", "mcp_tool_call_begin") | ("event_msg", "mcp_tool_call_end") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = ensure_rollout_turn_index(
-                    &mut turns,
-                    &mut current_index,
-                    turn_id,
-                    timestamp_ms,
-                );
+                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
                 let status = if payload_type == "mcp_tool_call_begin" {
                     "inProgress"
                 } else {
@@ -1557,8 +1523,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let item = command_item_from_rollout_function_call(payload);
                 if let Some(call_id) = item.get("id").and_then(Value::as_str) {
                     call_turn_indices.insert(call_id.to_string(), index);
@@ -1602,8 +1567,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 if summary.is_empty() && text.trim().is_empty() {
                     continue;
                 }
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1620,8 +1584,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 );
             }
             ("response_item", "context_compaction") | ("response_item", "contextCompaction") => {
-                let index =
-                    ensure_rollout_turn_index(&mut turns, &mut current_index, None, timestamp_ms);
+                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1667,7 +1630,11 @@ pub(crate) fn build_turn_window_from_rollout_records(
     let known_total_turns = (!truncated).then_some(turns.len());
     let window_size = limit.max(1);
     let loaded_start = turns.len().saturating_sub(window_size);
-    let turns = turns[loaded_start..].to_vec();
+    let turns = if loaded_start == 0 {
+        turns
+    } else {
+        turns.split_off(loaded_start)
+    };
     LocalRolloutTurnWindow {
         turns,
         loaded_start,
@@ -3287,4 +3254,49 @@ pub(crate) async fn search_session_turns_payload(
         "nextCursor": (end < matches.len()).then(|| end.to_string()),
         "totalMatches": matches.len()
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn rollout_index_reuses_removed_ids_and_preserves_record_order() {
+    let events = [
+        json!({"type": "task_started", "turn_id": "a"}),
+        json!({"type": "user_message", "message": "first"}),
+        json!({"type": "task_started", "turn_id": "b"}),
+        json!({"type": "user_message", "message": "discarded"}),
+        json!({"type": "thread_rolled_back", "num_turns": 1}),
+        json!({"type": "task_started", "turn_id": "c"}),
+        json!({"type": "user_message", "message": "second"}),
+        json!({"type": "task_started", "turn_id": "b"}),
+        json!({"type": "task_complete", "turn_id": "a", "last_agent_message": "late"}),
+        json!({"type": "user_message", "message": "third"}),
+    ];
+    let records = events
+        .into_iter()
+        .enumerate()
+        .map(|(offset, payload)| RolloutRecord {
+            value: json!({"type": "event_msg", "payload": payload}),
+            absolute_offset: offset as u64,
+        })
+        .collect();
+    let window = build_turn_window_from_rollout_records(
+        RolloutRecordWindow {
+            records,
+            truncated: false,
+            corruption_detected: false,
+            trailing_incomplete: false,
+            changed_during_read: false,
+            file_size: 0,
+            modified_at_ms: None,
+        },
+        2,
+    );
+    assert_eq!(window.loaded_start, 1);
+    assert_eq!(window.known_total_turns, Some(3));
+    assert_eq!(window.turns.len(), 2);
+    assert_eq!(window.turns[0]["id"], "c");
+    assert_eq!(window.turns[0]["items"][0]["text"], "second");
+    assert_eq!(window.turns[1]["id"], "b");
+    assert_eq!(window.turns[1]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(window.turns[1]["items"][0]["text"], "third");
 }

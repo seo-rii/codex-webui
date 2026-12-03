@@ -886,9 +886,14 @@ fn requested_turn_range(
     let mut completed = false;
     let mut need_suffix = false;
     let mut call_ids = HashSet::new();
+    let start_marker = memchr::memmem::Finder::new(b"task_started");
+    let unicode_escape = memchr::memmem::Finder::new(br"\u");
     visit_rollout_lines_while(reader, range.clone(), skip_partial, |line, offset| {
+        // Skip large output rows as bytes. JSON can spell the marker using
+        // Unicode escapes, so let the header parser resolve those candidates.
         if start.is_none()
-            && !std::str::from_utf8(line).is_ok_and(|text| text.contains("task_started"))
+            && ((start_marker.find(line).is_none() && unicode_escape.find(line).is_none())
+                || std::str::from_utf8(line).is_err())
         {
             return true;
         }
@@ -4272,6 +4277,22 @@ fn compact_tail_pages_from_first_complete_turn_at_byte_limit() {
     let window = build_turn_window_from_rollout_records(records, 20);
     assert_eq!(window.turns.len(), 1);
     assert_eq!(window.turns[0]["id"], "recent");
+}
+
+#[cfg(test)]
+#[test]
+fn turn_range_finds_an_escaped_start_before_a_reused_id() {
+    let rows = [
+        r#"{"type":"event_msg","payload":{"type":"task_\u0073tarted","turn_id":"a"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"a"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}"#,
+    ];
+    let log = rows.join("\n");
+    let located = requested_turn_range(log.as_bytes(), 0..log.len() as u64, false, "a")
+        .unwrap()
+        .unwrap();
+    assert_eq!(located.bytes, 0..log.len() as u64);
 }
 
 #[cfg(test)]

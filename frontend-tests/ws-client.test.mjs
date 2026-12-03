@@ -26,8 +26,9 @@ class MockWebSocket extends EventTarget {
   readyState = MockWebSocket.CONNECTING;
   sent = [];
 
-  constructor() {
+  constructor(url) {
     super();
+    this.url = url;
     MockWebSocket.instances.push(this);
   }
 
@@ -263,4 +264,26 @@ test("rejected session unsubscriptions remain pending and retry", async () => {
   socket.respond(retryRequests.at(-1));
   await settle();
   client.disconnect();
+});
+
+test("session list and detail reads finish after compressed frame decoding fails", async () => {
+  const client = createClient();
+  const reads = Promise.all([
+    client.request("sessions/list", {}),
+    client.request("session/get", { sessionId: "A" })
+  ]);
+  // Capture rejection even if the old client drops the pending reads on reconnect.
+  reads.catch(() => {});
+  const first = MockWebSocket.instances.at(-1);
+  first.open();
+  const corrupt = new Event("message");
+  Object.defineProperty(corrupt, "data", { value: new Uint8Array([1, 2]).buffer });
+  first.dispatchEvent(corrupt);
+  await settle();
+  const next = MockWebSocket.instances.at(-1);
+  assert.notEqual(next, first);
+  assert.equal(new URL(next.url).searchParams.has("compression"), false);
+  next.open();
+  for (const message of next.sent.filter((message) => message.kind === "request")) next.respond(message);
+  assert.deepEqual(await reads, [{}, {}]);
 });

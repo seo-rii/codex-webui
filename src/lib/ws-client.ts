@@ -203,6 +203,7 @@ function dedupeKeyForRequest(method: string, params: unknown) {
 }
 
 function requestCanReplayAfterReconnect(method: string, params: unknown) {
+  if (method === "sessions/list" || method === "session/get") return true;
   if (!params || typeof params !== "object") {
     return false;
   }
@@ -240,6 +241,7 @@ function profileIdFromSessionEvent(event: StreamEvent) {
 
 export class WebSocketRpcClient {
   private socket: WebSocket | null = null;
+  private compressionEnabled = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
@@ -662,6 +664,7 @@ export class WebSocketRpcClient {
           if (this.socket !== socket) {
             return;
           }
+          if (typeof event.data !== "string") this.compressionEnabled = false;
           for (const listener of this.resyncRequiredListeners) {
             listener("compressedMessageDecodeFailed");
           }
@@ -1221,7 +1224,7 @@ export class WebSocketRpcClient {
   private buildWebSocketUrl() {
     const url = new URL(appPath("/ws"), window.location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    if (typeof DecompressionStream === "function") {
+    if (this.compressionEnabled && typeof DecompressionStream === "function") {
       url.searchParams.set("compression", "gzip");
     }
     return url.toString();

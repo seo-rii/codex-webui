@@ -554,6 +554,10 @@ pub(crate) async fn resolve_session_profile_id(
     if requested_has_assignment {
         return requested_profile_id.to_string();
     }
+    let (_, profiles) = runtime_profiles_snapshot(&state.config);
+    if profiles.len() == 1 && profiles.contains_key(requested_profile_id) {
+        return requested_profile_id.to_owned();
+    }
     if let Some(thread) =
         read_local_thread_metadata_payload(state, requested_profile_id, session_id)
             .await
@@ -567,7 +571,7 @@ pub(crate) async fn resolve_session_profile_id(
         }
     }
 
-    for candidate_profile_id in runtime_profiles_snapshot(&state.config).1.keys() {
+    for candidate_profile_id in profiles.keys() {
         if candidate_profile_id == requested_profile_id {
             continue;
         }

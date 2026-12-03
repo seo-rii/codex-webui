@@ -2312,8 +2312,9 @@ async fn find_rollout_path_by_session_id(
     }
 
     for archived in [false, true] {
-        let candidates = list_rollout_candidates_payload(state, profile_id, archived).await?;
-        for candidate in candidates {
+        let candidates =
+            list_rollout_candidates_shared_payload(state, profile_id, archived).await?;
+        for candidate in candidates.iter() {
             if candidate.get("id").and_then(Value::as_str) != Some(session_id) {
                 continue;
             }

@@ -448,6 +448,68 @@ impl RolloutTurnIndex {
         }
         self.current = keep.checked_sub(1);
     }
+
+    fn message_target(
+        &mut self,
+        turns: &mut Vec<Value>,
+        turn_id: Option<&str>,
+        timestamp_ms: Option<i64>,
+    ) -> usize {
+        let current = self.current;
+        let index = self.ensure(turns, turn_id, timestamp_ms);
+        // An explicitly addressed message can arrive after the next task starts.
+        self.current = current.or(Some(index));
+        index
+    }
+}
+
+fn rollout_phase_can_confirm_final(phase: Option<&str>) -> bool {
+    matches!(phase, None | Some("" | "final_answer" | "finalAnswer"))
+}
+
+#[derive(Clone, Copy)]
+enum RolloutFinalSource {
+    ModelMessage,
+    TaskComplete,
+}
+
+struct PendingRolloutFinal {
+    index: usize,
+    source: RolloutFinalSource,
+}
+
+// The model response, agent event and task completion can report the same
+// answer in either order. Keep the first item's ID and its position in history.
+fn confirm_rollout_final(
+    turn: &mut serde_json::Map<String, Value>,
+    text: &str,
+    fallback_id: String,
+    source: RolloutFinalSource,
+    pending: &mut Vec<PendingRolloutFinal>,
+) {
+    let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(index) = items.iter().rposition(|item| {
+        item["type"] == "agentMessage"
+            && rollout_phase_can_confirm_final(item["phase"].as_str())
+            && item["text"].as_str() == Some(text)
+    }) {
+        items[index]["phase"] = json!("final_answer");
+        if matches!(source, RolloutFinalSource::ModelMessage)
+            && let Some(entry) = pending.iter_mut().find(|entry| entry.index == index)
+        {
+            entry.source = source;
+        }
+        return;
+    }
+    pending.push(PendingRolloutFinal {
+        index: items.len(),
+        source,
+    });
+    items.push(
+        json!({"id": fallback_id, "type": "agentMessage", "text": text, "phase": "final_answer"}),
+    );
 }
 
 fn push_rollout_item(turn: &mut Value, item: Value) {
@@ -1305,7 +1367,13 @@ fn parse_requested_rollout_record(
             .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
     };
     let kind = string_field("type").unwrap_or_default();
-    if !is_rollout_detail_record(&record.kind, Some(&kind)) {
+    let final_message = record.kind == "response_item"
+        && kind == "message"
+        && is_final_assistant_response(
+            string_field("role").as_deref(),
+            string_field("phase").as_deref(),
+        );
+    if !final_message && !is_rollout_detail_record(&record.kind, Some(&kind)) {
         return Ok(None);
     }
     let requested = item_id.is_some_and(|wanted| {
@@ -1390,6 +1458,10 @@ fn parse_requested_rollout_record(
     Ok(Some(value))
 }
 
+fn is_final_assistant_response(role: Option<&str>, phase: Option<&str>) -> bool {
+    role == Some("assistant") && matches!(phase, Some("final_answer" | "finalAnswer"))
+}
+
 fn is_rollout_detail_record(record_type: &str, payload_type: Option<&str>) -> bool {
     record_type == "event_msg"
         || (record_type == "response_item"
@@ -1412,7 +1484,12 @@ fn parse_rollout_detail_record(line: &str) -> serde_json::Result<Option<Value>> 
     let relevant = is_rollout_detail_record(
         record["type"].as_str().unwrap_or_default(),
         record["payload"]["type"].as_str(),
-    );
+    ) || (record["type"] == "response_item"
+        && record["payload"]["type"] == "message"
+        && is_final_assistant_response(
+            record["payload"]["role"].as_str(),
+            record["payload"]["phase"].as_str(),
+        ));
     Ok(relevant.then_some(record))
 }
 
@@ -1428,6 +1505,8 @@ struct RolloutRecordHeader {
 struct RolloutPayloadHeader {
     #[serde(rename = "type", default)]
     kind: String,
+    role: Option<String>,
+    phase: Option<String>,
     call_id: Option<String>,
     turn_id: Option<String>,
     id: Option<String>,
@@ -1462,6 +1541,11 @@ fn parse_rollout_summary_record(line: &str) -> serde_json::Result<Option<Value>>
     };
     let payload = record.payload;
     let (id, turn_id) = match (record.kind.as_str(), payload.kind.as_str()) {
+        ("response_item", "message")
+            if is_final_assistant_response(payload.role.as_deref(), payload.phase.as_deref()) =>
+        {
+            return serde_json::from_str(line).map(Some);
+        }
         ("response_item", "function_call" | "custom_tool_call") => (payload.call_id, None),
         ("event_msg", "exec_command_begin" | "exec_command_end") => {
             if payload.call_id.as_deref().unwrap_or_default().is_empty() {
@@ -1553,6 +1637,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
     let mut turn_index = RolloutTurnIndex::default();
     let mut call_turn_indices: HashMap<String, usize> = HashMap::new();
     let mut hidden_call_ids: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut pending_final_events: HashMap<usize, Vec<PendingRolloutFinal>> = HashMap::new();
     let mut token_usage = Value::Null;
 
     for record in records {
@@ -1651,21 +1736,14 @@ pub(crate) fn build_turn_window_from_rollout_records(
                             .and_then(Value::as_str)
                             .unwrap_or("turn")
                             .to_owned();
-                        if let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) {
-                            if let Some(existing) = items.iter_mut().rev().find(|item| {
-                                item["type"] == "agentMessage"
-                                    && item["text"].as_str() == Some(last_agent_message)
-                            }) {
-                                existing["phase"] = json!("final_answer");
-                            } else {
-                                items.push(json!({
-                                    "id": format!("{turn_item_prefix}:agent-complete:{record_identity}"),
-                                    "type": "agentMessage",
-                                    "text": last_agent_message,
-                                    "phase": "final_answer"
-                                }));
-                            }
-                        }
+                        let id = format!("{turn_item_prefix}:agent-complete:{record_identity}");
+                        confirm_rollout_final(
+                            turn,
+                            last_agent_message,
+                            id,
+                            RolloutFinalSource::TaskComplete,
+                            pending_final_events.entry(index).or_default(),
+                        );
                     }
                     if turns[index]["hiddenItemCount"].as_u64().unwrap_or_default() == 0 {
                         mark_turn_without_agent_output_failed(
@@ -1804,13 +1882,32 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("event_msg", "agent_message") => {
-                let index = turn_index.ensure(&mut turns, None, timestamp_ms);
+                let index = turn_index.message_target(
+                    &mut turns,
+                    payload["turn_id"].as_str(),
+                    timestamp_ms,
+                );
                 if let Some(message) = payload
                     .get("message")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                 {
+                    let citation = payload
+                        .get("memory_citation")
+                        .or_else(|| payload.get("memoryCitation"));
+                    if rollout_phase_can_confirm_final(payload["phase"].as_str())
+                        && let Some(pending) = pending_final_events.get_mut(&index)
+                        && let Some(slot) = pending.iter().rposition(|entry| {
+                            turns[index]["items"][entry.index]["text"].as_str() == Some(message)
+                        })
+                    {
+                        let item_index = pending.remove(slot).index;
+                        if let Some(citation) = citation {
+                            turns[index]["items"][item_index]["memoryCitation"] = citation.clone();
+                        }
+                        continue;
+                    }
                     let turn_item_prefix = turns[index]
                         .get("id")
                         .and_then(Value::as_str)
@@ -1823,11 +1920,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                             "type": "agentMessage",
                             "text": message,
                             "phase": payload.get("phase").cloned().unwrap_or(Value::Null),
-                            "memoryCitation": payload
-                                .get("memory_citation")
-                                .or_else(|| payload.get("memoryCitation"))
-                                .cloned()
-                                .unwrap_or(Value::Null)
+                            "memoryCitation": citation
                         }),
                     );
                 }
@@ -1844,6 +1937,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 turn_index.rollback(&mut turns, rollback_turns);
                 call_turn_indices.retain(|_, index| *index < turns.len());
                 hidden_call_ids.retain(|index, _| *index < turns.len());
+                pending_final_events.retain(|index, _| *index < turns.len());
             }
             ("event_msg", "web_search_begin") => {
                 let index = turn_index.ensure(&mut turns, None, timestamp_ms);
@@ -2143,11 +2237,73 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     ),
                 );
             }
-            ("response_item", "message") => {}
+            ("response_item", "message")
+                if is_final_assistant_response(
+                    payload["role"].as_str(),
+                    payload["phase"].as_str(),
+                ) =>
+            {
+                let text: String = payload["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "output_text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect();
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let index = turn_index.message_target(
+                    &mut turns,
+                    payload["turn_id"].as_str(),
+                    timestamp_ms,
+                );
+                let id = payload["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        format!(
+                            "{}:agent:{record_identity}",
+                            turns[index]["id"].as_str().unwrap_or("turn")
+                        )
+                    });
+                if let Some(turn) = turns[index].as_object_mut() {
+                    confirm_rollout_final(
+                        turn,
+                        text,
+                        id,
+                        RolloutFinalSource::ModelMessage,
+                        pending_final_events.entry(index).or_default(),
+                    );
+                }
+            }
             _ => {}
         }
     }
 
+    // Older rollouts sometimes label their sole final answer as commentary.
+    // Promote it only when no separate model message or agent event confirmed the answer.
+    for (turn_index, pending) in pending_final_events {
+        let Some(items) = turns[turn_index]["items"].as_array_mut() else {
+            continue;
+        };
+        // Consume in reverse insertion order so removing a synthetic completion
+        // keeps the remaining recorded indices valid.
+        for entry in pending.into_iter().rev() {
+            if matches!(entry.source, RolloutFinalSource::TaskComplete)
+                && let Some(legacy) = items[..entry.index].iter().rposition(|item| {
+                    item["type"] == "agentMessage"
+                        && item["phase"] == "commentary"
+                        && item["text"] == items[entry.index]["text"]
+                })
+            {
+                items[legacy]["phase"] = json!("final_answer");
+                items.remove(entry.index);
+            }
+        }
+    }
     turns.retain(|turn| {
         turn["hiddenItemCount"].as_u64().unwrap_or_default() > 0
             || turn
@@ -4126,6 +4282,7 @@ fn rollout_index_reuses_removed_ids_and_preserves_record_order() {
         json!({"type": "user_message", "message": "second"}),
         json!({"type": "task_started", "turn_id": "b"}),
         json!({"type": "task_complete", "turn_id": "a", "last_agent_message": "late"}),
+        json!({"type": "agent_message", "turn_id": "c", "phase":"final_answer", "message": "C finished"}),
         json!({"type": "user_message", "message": "third"}),
     ];
     let records = events
@@ -4153,6 +4310,7 @@ fn rollout_index_reuses_removed_ids_and_preserves_record_order() {
     assert_eq!(window.turns.len(), 2);
     assert_eq!(window.turns[0]["id"], "c");
     assert_eq!(window.turns[0]["items"][0]["text"], "second");
+    assert_eq!(window.turns[0]["items"][1]["text"], "C finished");
     assert_eq!(window.turns[1]["id"], "b");
     assert_eq!(window.turns[1]["items"].as_array().unwrap().len(), 1);
     assert_eq!(window.turns[1]["items"][0]["text"], "third");
@@ -4225,6 +4383,96 @@ fn compact_rollout_recovers_user_and_final_across_a_jumbo_tool_record() {
     assert_eq!(first["items"][1]["text"], "answer");
     assert_eq!(first["items"][1]["phase"], "final_answer");
     assert_eq!(window.turns[1]["items"][0]["text"], "follow-up");
+}
+
+#[test]
+fn rollout_final_response_survives_compact_and_expanded_replay_without_duplicate_work() {
+    fn parse_requested(line: &str) -> serde_json::Result<Option<Value>> {
+        parse_requested_rollout_record(line, None)
+    }
+    let response = json!({"type":"response_item","payload":{"type":"message","id":"model-item","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final "},{"type":"output_text","text":"answer"}]}});
+    let agent = json!({"type":"event_msg","payload":{"type":"agent_message","message":"Final answer","memory_citation":{"entries":[]}}});
+    let complete = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Final answer"}});
+    let silent_complete = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":null}});
+    let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}});
+    let work = json!({"type":"event_msg","payload":{"type":"agent_message","message":"Still working","phase":"commentary"}});
+    let repeated = json!({"type":"event_msg","payload":{"type":"agent_message","message":"Final answer","phase":"commentary"}});
+    for tail in [
+        vec![&work, &response], // Explicit model final is already visible before turn/completed.
+        vec![&work, &response, &silent_complete],
+        vec![&work, &agent, &response, &complete],
+        vec![&work, &response, &complete, &agent],
+        vec![&work, &complete, &agent, &response],
+        vec![&repeated, &response, &agent],
+        vec![&response, &repeated, &agent],
+        vec![&response, &repeated, &complete],
+        vec![&repeated, &response, &complete],
+        vec![&repeated, &complete, &response],
+    ] {
+        let rows: Vec<_> = [&start]
+            .into_iter()
+            .chain(tail)
+            .map(Value::to_string)
+            .collect();
+        for parse in [
+            parse_rollout_summary_record,
+            parse_rollout_detail_record,
+            parse_requested,
+        ] {
+            let mut parsed = ParsedRolloutLines::default();
+            for (index, row) in rows.iter().enumerate() {
+                parsed.push(row.as_bytes(), index as u64, parse);
+            }
+            let window = build_turn_window_from_rollout_records(
+                RolloutRecordWindow {
+                    records: parsed.records,
+                    truncated: false,
+                    corruption_detected: false,
+                    trailing_incomplete: false,
+                    changed_during_read: false,
+                    file_size: 0,
+                    modified_at_ms: None,
+                },
+                1,
+            );
+            let expanded = &window.turns[0];
+            assert_eq!(expanded["items"].as_array().unwrap().len(), 2);
+            assert!(
+                expanded["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["phase"] == "commentary")
+            );
+            let compact = summarize_session_turn_for_detail_payload(
+                expanded,
+                0,
+                SessionTurnDetailMode::Collapsed,
+            );
+            assert_eq!(compact["hiddenItemCount"], 1);
+            assert_eq!(compact["items"].as_array().unwrap().len(), 1);
+            assert_eq!(compact["items"][0]["phase"], "final_answer");
+            assert_eq!(compact["items"][0]["text"], "Final answer");
+        }
+    }
+    for phase in [Value::Null, json!("commentary")] {
+        let mut row = response.clone();
+        row["payload"]["phase"] = phase;
+        let line = row.to_string();
+        assert!(parse_rollout_summary_record(&line).unwrap().is_none());
+        assert!(
+            parse_requested_rollout_record(&line, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut spoofed = response;
+    spoofed["payload"]["role"] = json!("user");
+    assert!(
+        parse_rollout_detail_record(&spoofed.to_string())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

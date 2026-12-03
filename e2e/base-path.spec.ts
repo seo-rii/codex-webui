@@ -81,15 +81,17 @@ test("loads historical commands only when their rows are opened", async ({ page,
   const rollout = path.join(directory, `rollout-2026-05-03T00-00-00-${sessionId}.jsonl`);
   const prompt = "Inspect the historical request";
   const final = "Finished checking the historical request";
+  const progress = "Checking the recorded command";
   const command = "echo history-marker";
   const output = "recorded command output";
   const records = [
     ["session_meta", { id: sessionId, cwd: process.cwd(), timestamp: "2026-05-03T00:00:00Z" }],
     ["event_msg", { type: "task_started", turn_id: "history-turn" }],
     ["event_msg", { type: "user_message", message: prompt }],
+    ["event_msg", { type: "agent_message", phase: "commentary", message: progress }],
     ["response_item", { type: "function_call", name: "exec_command", call_id: "history-call", arguments: JSON.stringify({ cmd: command }) }],
     ["response_item", { type: "function_call_output", call_id: "history-call", output }],
-    ["event_msg", { type: "agent_message", phase: "final_answer", message: final }],
+    ["response_item", { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: final }] }],
     ["event_msg", { type: "task_complete", turn_id: "history-turn" }]
   ];
   fs.mkdirSync(directory, { recursive: true });
@@ -112,24 +114,29 @@ test("loads historical commands only when their rows are opened", async ({ page,
     await page.getByTestId("login-submit").click();
     await expect(page.getByTestId("workspace-shell")).toBeVisible();
     await page.goto(`${baseURL}/?session=${sessionId}`);
-    await expect(page.getByText(final, { exact: true })).toBeVisible();
-    await expect(page.getByText(prompt, { exact: true }).last()).toBeVisible();
-    const history = page.getByRole("button", { name: /1 work items/i });
-    const row = page.getByRole("button", { name: new RegExp(command) });
+    const turn = page.locator('[data-turn-id="history-turn"]');
+    await expect(turn.getByText(final, { exact: true })).toBeVisible();
+    await expect(turn.getByText(prompt, { exact: true })).toBeVisible();
+    const history = turn.getByRole("button", { name: /2 work items/i });
+    const row = turn.getByRole("button", { name: new RegExp(command) });
+    await expect(turn.getByText(progress, { exact: true })).toHaveCount(0);
     await expect(row).toHaveCount(0);
     expect(reads).toEqual([]);
     await history.click();
     await expect(row).toBeVisible();
-    await expect(page.getByText(output, { exact: true })).toHaveCount(0);
+    await expect(turn.getByText(progress, { exact: true })).toBeVisible();
+    await expect(turn.getByText(final, { exact: true })).toHaveCount(1);
+    await expect(turn.locator(".turn-card-expand").getByText(final, { exact: true })).toHaveCount(0);
+    await expect(turn.getByText(output, { exact: true })).toHaveCount(0);
     expect(reads).toEqual(["session/turn/get"]);
     await row.click();
-    await expect(page.getByText(output, { exact: true })).toBeVisible();
+    await expect(turn.getByText(output, { exact: true })).toBeVisible();
     await history.click();
     await history.click();
     await expect(row).toBeVisible();
     expect(reads).toEqual(["session/turn/get", "session/itemDetail/get"]);
     await page.reload();
-    await expect(page.getByText(final, { exact: true })).toBeVisible();
+    await expect(turn.getByText(final, { exact: true })).toBeVisible();
     await expect(history).toBeVisible();
     await expect(row).toHaveCount(0);
     expect(reads).toEqual(["session/turn/get", "session/itemDetail/get"]);

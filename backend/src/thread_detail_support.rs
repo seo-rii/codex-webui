@@ -778,6 +778,7 @@ fn visit_rollout_lines(
     skip_partial: bool,
     mut visit: impl FnMut(&[u8], u64),
 ) -> Result<u64, String> {
+    let reader = std::io::BufReader::new(reader.take(range.end - range.start));
     visit_rollout_lines_while(reader, range, skip_partial, |line, offset| {
         visit(line, offset);
         true
@@ -785,14 +786,11 @@ fn visit_rollout_lines(
 }
 
 fn visit_rollout_lines_while(
-    reader: impl std::io::Read,
+    mut reader: impl std::io::BufRead,
     range: std::ops::Range<u64>,
     skip_partial: bool,
     mut visit: impl FnMut(&[u8], u64) -> bool,
 ) -> Result<u64, String> {
-    let bytes = range.end - range.start;
-    let capacity = bytes.min(64 * 1024) as usize;
-    let mut reader = std::io::BufReader::with_capacity(capacity, reader.take(bytes));
     let mut line = Vec::new();
     let first_line = if skip_partial {
         range.start
@@ -888,6 +886,9 @@ fn requested_turn_range(
     let mut call_ids = HashSet::new();
     let start_marker = memchr::memmem::Finder::new(b"task_started");
     let unicode_escape = memchr::memmem::Finder::new(br"\u");
+    let bytes = range.end - range.start;
+    let reader =
+        std::io::BufReader::with_capacity(bytes.min(64 * 1024) as usize, reader.take(bytes));
     visit_rollout_lines_while(reader, range.clone(), skip_partial, |line, offset| {
         // Skip large output rows as bytes. JSON can spell the marker using
         // Unicode escapes, so let the header parser resolve those candidates.

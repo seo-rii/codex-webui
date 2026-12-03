@@ -6057,7 +6057,11 @@ async fn latest_completed_turn_recovers_a_final_reply_beyond_the_initial_tail_wi
         payload.get("turnId").and_then(Value::as_str),
         Some("turn-truncated-tail")
     );
-    assert!(payload.get("turnPosition").is_some_and(Value::is_null));
+    assert_eq!(
+        payload.get("turnPosition").and_then(Value::as_u64),
+        Some(0),
+        "reading back to the turn start reaches the beginning of this one-turn rollout"
+    );
     assert_eq!(
         payload
             .get("turn")

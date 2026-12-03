@@ -1685,6 +1685,17 @@ async fn resume_thread_before_app_server_turn(
             Ok(_) => return Ok(()),
             Err(error) => {
                 let message = format!("{context}: {error}");
+                let raw_message = error.to_string();
+                let rpc_message = structured_error_message(&raw_message);
+                let detail = rpc_message.as_deref().unwrap_or(&raw_message);
+                let writer_error = format!("thread {session_id} already has an active writer");
+                if detail.rsplit(": ").next() == Some(writer_error.as_str()) {
+                    recover_session_writer_assignment(state, profile_id, session_id, client).await;
+                    return Err(api_error(
+                        StatusCode::CONFLICT,
+                        json!({"code": "THREAD_WRITER_BUSY", "message": detail}).to_string(),
+                    ));
+                }
                 if message.contains("is closing; retry thread/resume") && attempts < 4 {
                     tokio::time::sleep(Duration::from_millis(250 * attempts as u64)).await;
                     continue;
@@ -1922,23 +1933,6 @@ pub(crate) async fn send_turn_payload(
             state.active_turns.lock().await.remove(&runtime_key);
         }
 
-        set_runtime_session_status(state, profile_id, session_id, "starting").await;
-        emit_session_status_summary_updated(state, profile_id, session_id, None, "starting").await;
-        emit_session_notification(
-            state,
-            profile_id,
-            session_id,
-            json!({
-                "kind": "notification",
-                "method": "thread/status/changed",
-                "params": {
-                    "threadId": session_id,
-                    "status": "starting"
-                }
-            }),
-        )
-        .await;
-
         cancel_scheduled_shutdown_for_activity(state, profile_id).await;
 
     let next_preferences =
@@ -2002,6 +1996,23 @@ pub(crate) async fn send_turn_payload(
         "Failed to resume the session before sending",
     )
     .await?;
+    set_runtime_session_status(state, profile_id, session_id, "starting").await;
+    emit_session_status_summary_updated(state, profile_id, session_id, None, "starting").await;
+    emit_session_notification(
+        state,
+        profile_id,
+        session_id,
+        json!({
+            "kind": "notification",
+            "method": "thread/status/changed",
+            "params": {
+                "threadId": session_id,
+                "status": "starting"
+            }
+        }),
+    )
+    .await;
+
     let mut effective_prompt = trimmed_prompt.to_string();
     let mut resolved_output_language = None;
     if language_bridge_enabled(&next_preferences) && !trimmed_prompt.is_empty() {
@@ -2316,23 +2327,6 @@ pub(crate) async fn start_session_compaction_payload(
             state.active_turns.lock().await.remove(&runtime_key);
         }
 
-        set_runtime_session_status(state, profile_id, session_id, "starting").await;
-        emit_session_summary_updated(state, profile_id, session_id, None, Some("starting")).await;
-        emit_session_notification(
-            state,
-            profile_id,
-            session_id,
-            json!({
-                "kind": "notification",
-                "method": "thread/status/changed",
-                "params": {
-                    "threadId": session_id,
-                    "status": "starting"
-                }
-            }),
-        )
-        .await;
-
         cancel_scheduled_shutdown_for_activity(state, profile_id).await;
 
         let client = app_server_client_for_session_turn(state, profile_id, session_id)
@@ -2351,6 +2345,23 @@ pub(crate) async fn start_session_compaction_payload(
             "Failed to resume the session before compacting",
         )
         .await?;
+        set_runtime_session_status(state, profile_id, session_id, "starting").await;
+        emit_session_summary_updated(state, profile_id, session_id, None, Some("starting")).await;
+        emit_session_notification(
+            state,
+            profile_id,
+            session_id,
+            json!({
+                "kind": "notification",
+                "method": "thread/status/changed",
+                "params": {
+                    "threadId": session_id,
+                    "status": "starting"
+                }
+            }),
+        )
+        .await;
+
         let response = match client
             .request("thread/compact/start", json!({ "threadId": session_id }))
             .await

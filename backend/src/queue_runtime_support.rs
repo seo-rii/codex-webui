@@ -121,6 +121,16 @@ pub(crate) fn schedule_queue_drain_retry(
 }
 
 fn queue_dispatch_error_is_transient(error: &ApiError) -> bool {
+    if error.status == StatusCode::CONFLICT
+        && structured_error_value(&error.message).is_some_and(|detail| {
+            matches!(
+                detail.get("code").and_then(Value::as_str),
+                Some("THREAD_WRITER_BUSY" | "TURN_ALREADY_STARTING" | "TURN_ALREADY_RUNNING")
+            )
+        })
+    {
+        return true;
+    }
     let message = error.message.to_ascii_lowercase();
     message.contains("process limit reached")
         || message.contains("app-server request timed out")
@@ -248,6 +258,7 @@ pub(crate) async fn release_session_queue_item_dispatch_claim(
     profile_id: &str,
     session_id: &str,
     queue_id: &str,
+    writer_busy: bool,
 ) {
     let _ = with_ui_state_write(state, profile_id, |ui_state| {
         let Some(item_object) = ui_state
@@ -268,6 +279,9 @@ pub(crate) async fn release_session_queue_item_dispatch_claim(
         if item_object.get("status").and_then(Value::as_str) == Some("dispatching") {
             item_object.remove("status");
             item_object.remove("dispatchingAt");
+            if writer_busy {
+                item_object.insert("waitingForWriter".to_owned(), json!(true));
+            }
         }
         Ok(())
     })
@@ -338,6 +352,15 @@ pub(crate) async fn dispatch_queue_item(
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "QUEUE_ITEM_NOT_FOUND"))?;
+    if mode == "message"
+        && queued_item.get("waitingForWriter").and_then(Value::as_bool) == Some(true)
+        && session_turn_activity(state, profile_id, session_id, true).await
+            != SessionTurnActivity::Idle
+    {
+        return Err(api_error(StatusCode::CONFLICT, json!({
+            "code": "THREAD_WRITER_BUSY", "message": "Waiting for the session writer to become idle."
+        }).to_string()));
+    }
     let claimed_item =
         claim_session_queue_item_for_dispatch(state, profile_id, session_id, queue_id).await?;
     let prompt = claimed_item
@@ -385,8 +408,19 @@ pub(crate) async fn dispatch_queue_item(
         .await
         .map(|_| ())
     };
-    if result.is_err() {
-        release_session_queue_item_dispatch_claim(state, profile_id, session_id, queue_id).await;
+    if let Err(error) = &result {
+        let writer_busy = error.status == StatusCode::CONFLICT
+            && structured_error_value(&error.message).is_some_and(|detail| {
+                detail.get("code").and_then(Value::as_str) == Some("THREAD_WRITER_BUSY")
+            });
+        release_session_queue_item_dispatch_claim(
+            state,
+            profile_id,
+            session_id,
+            queue_id,
+            writer_busy,
+        )
+        .await;
     }
     result
 }
@@ -395,6 +429,7 @@ async fn session_turn_activity(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
+    require_idle_writer: bool,
 ) -> SessionTurnActivity {
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let runtime_key = runtime_session_key(&resolved_profile_id, session_id);
@@ -435,12 +470,13 @@ async fn session_turn_activity(
         Ok(client) => client,
         Err(_) => return SessionTurnActivity::Unknown,
     };
+    let include_turns = !require_idle_writer && cached_active_turn_id.is_some();
     let response = match client
         .request_with_timeout(
             "thread/read",
             json!({
                 "threadId": session_id,
-                "includeTurns": true
+                "includeTurns": include_turns
             }),
             Duration::from_millis(500),
             false,
@@ -448,18 +484,30 @@ async fn session_turn_activity(
         .await
     {
         Ok(response) => response,
-        Err(_) if cached_active_turn_id.is_some() => return SessionTurnActivity::Unknown,
-        Err(_) => return SessionTurnActivity::Idle,
+        Err(error)
+            if cached_active_turn_id.is_none()
+                && crate::thread_read_support::is_unmaterialized_thread_error_message(
+                    &error.to_string(),
+                ) =>
+        {
+            return SessionTurnActivity::Idle;
+        }
+        Err(_) => return SessionTurnActivity::Unknown,
     };
-    let thread = response.get("thread").cloned().unwrap_or(Value::Null);
-    let Some(thread) = thread.as_object() else {
+    let Some(thread) = response.get("thread").and_then(Value::as_object) else {
         return SessionTurnActivity::Unknown;
     };
-    let status =
-        normalized_thread_status(thread.get("status")).unwrap_or_else(|| "unknown".to_string());
+    let Some(status) =
+        normalized_thread_status(thread.get("status")).filter(|status| status != "unknown")
+    else {
+        return SessionTurnActivity::Unknown;
+    };
     if !is_live_thread_status(&status) {
         state.active_turns.lock().await.remove(&runtime_key);
         return SessionTurnActivity::Idle;
+    }
+    if !include_turns {
+        return SessionTurnActivity::Active;
     }
 
     let active_turn_id = thread
@@ -472,38 +520,29 @@ async fn session_turn_activity(
         return SessionTurnActivity::Active;
     }
 
-    if local_has_active_turn && cached_active_turn_id.is_none() {
-        state.active_turns.lock().await.remove(&runtime_key);
-        state.pending_turn_starts.lock().await.remove(&runtime_key);
-        return SessionTurnActivity::Idle;
+    let runtime_status_is_fresh = with_ui_state_read(state, profile_id, |ui_state| {
+        Ok(ui_state
+            .get("runtimeStatusByThreadId")
+            .and_then(Value::as_object)
+            .and_then(|entries| entries.get(session_id))
+            .is_some_and(|entry| {
+                normalized_thread_status(Some(entry))
+                    .as_deref()
+                    .is_some_and(is_live_thread_status)
+                    && entry
+                        .get("updatedAt")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|updated_at| {
+                            now_unix_ms().saturating_sub(updated_at) < QUEUE_ACTIVE_STATUS_FRESH_MS
+                        })
+            }))
+    })
+    .await
+    .unwrap_or(false);
+    if runtime_status_is_fresh {
+        return SessionTurnActivity::Active;
     }
-
-    if cached_active_turn_id.is_some() {
-        let runtime_status_is_fresh = with_ui_state_read(state, profile_id, |ui_state| {
-            Ok(ui_state
-                .get("runtimeStatusByThreadId")
-                .and_then(Value::as_object)
-                .and_then(|entries| entries.get(session_id))
-                .is_some_and(|entry| {
-                    normalized_thread_status(Some(entry))
-                        .as_deref()
-                        .is_some_and(is_live_thread_status)
-                        && entry.get("updatedAt").and_then(Value::as_u64).is_some_and(
-                            |updated_at| {
-                                now_unix_ms().saturating_sub(updated_at)
-                                    < QUEUE_ACTIVE_STATUS_FRESH_MS
-                            },
-                        )
-                }))
-        })
-        .await
-        .unwrap_or(false);
-        if runtime_status_is_fresh {
-            return SessionTurnActivity::Active;
-        }
-        state.active_turns.lock().await.remove(&runtime_key);
-        return SessionTurnActivity::Unknown;
-    }
+    state.active_turns.lock().await.remove(&runtime_key);
     SessionTurnActivity::Unknown
 }
 
@@ -574,14 +613,14 @@ async fn maybe_drain_queue_with_attempt(
             Ok(queue) => queue,
             Err(_) => return,
         };
-        if queue
+        let Some(queued_item) = queue
             .get("items")
             .and_then(Value::as_array)
-            .is_none_or(|items| items.is_empty())
-        {
+            .and_then(|items| items.first())
+        else {
             maybe_schedule_global_shutdown(state, profile_id, None).await;
             return;
-        }
+        };
         if queue
             .get("resumeRequired")
             .and_then(Value::as_bool)
@@ -589,12 +628,19 @@ async fn maybe_drain_queue_with_attempt(
         {
             return;
         }
-        match session_turn_activity(state, profile_id, session_id).await {
-            SessionTurnActivity::Active => {
+        // A rejected writer needs a verified idle owner even on manual dispatch.
+        // dispatch_queue_item performs that check without the stale-status fallback below.
+        let activity = if queued_item["waitingForWriter"].as_bool() == Some(true) {
+            None
+        } else {
+            Some(session_turn_activity(state, profile_id, session_id, false).await)
+        };
+        match activity {
+            Some(SessionTurnActivity::Active) => {
                 schedule_queue_drain_retry(state, profile_id, session_id, attempt);
                 return;
             }
-            SessionTurnActivity::Unknown => {
+            Some(SessionTurnActivity::Unknown) => {
                 let cached_active_turn_exists =
                     state.active_turns.lock().await.contains_key(&runtime_key);
                 let live_status_age_ms = with_ui_state_read(state, profile_id, |ui_state| {
@@ -637,12 +683,7 @@ async fn maybe_drain_queue_with_attempt(
 
                 state.active_turns.lock().await.remove(&runtime_key);
                 state.pending_turn_starts.lock().await.remove(&runtime_key);
-                clear_app_server_assignments_for_sessions(
-                    state,
-                    profile_id,
-                    &[session_id.to_string()],
-                )
-                .await;
+                // An expired activity probe does not release the process's thread writer.
                 let _ = with_ui_state_write(state, profile_id, |ui_state| {
                     let Some(runtime_status_by_thread_id) = ui_state
                         .get_mut("runtimeStatusByThreadId")
@@ -665,25 +706,16 @@ async fn maybe_drain_queue_with_attempt(
                 })
                 .await;
             }
-            SessionTurnActivity::Idle => {}
+            Some(SessionTurnActivity::Idle) | None => {}
         }
 
-        let queued_item = queue
-            .get("items")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .cloned();
-        let Some(queued_item) = queued_item else {
-            return;
-        };
         let queue_id = queued_item
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
 
-        match dispatch_queue_item(state, profile_id, session_id, &queued_item, "message", None)
-            .await
+        match dispatch_queue_item(state, profile_id, session_id, queued_item, "message", None).await
         {
             Ok(()) => {
                 match remove_session_queue_item_after_dispatch(
@@ -706,7 +738,7 @@ async fn maybe_drain_queue_with_attempt(
                     }
                     Err(error) => {
                         release_session_queue_item_dispatch_claim(
-                            state, profile_id, session_id, &queue_id,
+                            state, profile_id, session_id, &queue_id, false,
                         )
                         .await;
                         warn!(

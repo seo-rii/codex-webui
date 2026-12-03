@@ -95,7 +95,7 @@ pub(crate) async fn dispatch_session_queue_item_payload(
                 Ok(queue) => queue,
                 Err(error) => {
                     release_session_queue_item_dispatch_claim(
-                        state, profile_id, session_id, queue_id,
+                        state, profile_id, session_id, queue_id, false,
                     )
                     .await;
                     return Err(error);

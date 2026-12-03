@@ -455,6 +455,49 @@ impl AppServerClient {
         self.inner.instance_id
     }
 
+    async fn has_loaded_thread_on_controller(
+        &self,
+        thread_id: &str,
+        deadline: TokioInstant,
+    ) -> Option<bool> {
+        let _lifecycle = timeout_at(deadline, self.inner.lifecycle.read())
+            .await
+            .ok()?;
+        // Probe only the current connection. Starting or recovering a process here
+        // could disturb the very writer we are trying to locate.
+        let mut cursor = None;
+        loop {
+            let remaining = deadline.checked_duration_since(TokioInstant::now())?;
+            let page = self
+                .request_started_with_timeout(
+                    "thread/loaded/list".into(),
+                    json!({"cursor": cursor, "limit": 200}),
+                    remaining,
+                    false,
+                )
+                .await
+                .ok()?;
+            if page
+                .get("data")?
+                .as_array()?
+                .iter()
+                .any(|id| id.as_str() == Some(thread_id))
+            {
+                return Some(true);
+            }
+            let next = page
+                .get("nextCursor")
+                .or_else(|| page.get("next_cursor"))
+                .and_then(Value::as_str);
+            let Some(next) =
+                next.filter(|next| !next.is_empty() && Some(*next) != cursor.as_deref())
+            else {
+                return Some(false);
+            };
+            cursor = Some(next.to_owned());
+        }
+    }
+
     pub fn request_timeout(&self) -> Duration {
         self.inner.config.request_timeout
     }
@@ -1634,6 +1677,45 @@ impl AppServerManager {
             .get(client_key)
             .filter(|client| client.inner.profile.id == profile_id)
             .map(AppServerClient::instance_id)
+    }
+
+    pub async fn other_client_with_loaded_thread(
+        &self,
+        profile_id: &str,
+        excluded_instance_id: u64,
+        thread_id: &str,
+    ) -> Option<(String, u64)> {
+        let clients = self
+            .clients
+            .lock()
+            .await
+            .values()
+            .filter(|client| {
+                client.inner.profile.id == profile_id
+                    && client.instance_id() != excluded_instance_id
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let thread_id = thread_id.to_owned();
+        self.controller
+            .handle
+            .spawn(async move {
+                let deadline = TokioInstant::now() + Duration::from_secs(1);
+                let probes = clients.iter().map(|client| async {
+                    let loaded = client
+                        .has_loaded_thread_on_controller(&thread_id, deadline)
+                        .await;
+                    (loaded == Some(true))
+                        .then(|| (client.inner.client_key.clone(), client.instance_id()))
+                });
+                let matches = futures_util::future::join_all(probes).await;
+                let mut owners = matches.into_iter().flatten();
+                let owner = owners.next()?;
+                owners.next().is_none().then_some(owner)
+            })
+            .await
+            .ok()
+            .flatten()
     }
 
     pub async fn pending_server_requests_for_client(

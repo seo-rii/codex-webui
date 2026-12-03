@@ -41,11 +41,16 @@ fn valid_persisted_assignment(runtime_key: &str, client_key: &str) -> bool {
     if profile_id.is_empty() || session_id.is_empty() {
         return false;
     }
+    // A fork can be loaded on its parent's session or goal client.
     client_key == profile_id
-        || client_key.strip_prefix(profile_id).is_some_and(|suffix| {
-            suffix.strip_prefix("::session::") == Some(session_id)
-                || suffix.strip_prefix("::goal::") == Some(session_id)
-        })
+        || client_key
+            .strip_prefix(profile_id)
+            .and_then(|suffix| {
+                suffix
+                    .strip_prefix("::session::")
+                    .or_else(|| suffix.strip_prefix("::goal::"))
+            })
+            .is_some_and(|owner| validate_session_id(owner).is_ok_and(|id| id == owner))
 }
 
 async fn ensure_app_server_assignments_loaded(state: &AppState) {
@@ -344,6 +349,55 @@ pub(crate) async fn session_assignment_fence_is_current(
         .unwrap_or(profile_id);
     current_client_key == fence.client_key
         && epochs.get(&fence.runtime_key).copied().unwrap_or_default() == fence.epoch
+}
+
+pub(crate) async fn recover_session_writer_assignment(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    rejected_client: &AppServerClient,
+) {
+    let profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
+    let fence = capture_session_assignment_fence(state, &profile_id, session_id).await;
+    if state
+        .app_servers
+        .client_instance_id(&profile_id, &fence.client_key)
+        .await
+        != Some(rejected_client.instance_id())
+    {
+        return;
+    }
+    let Some((owner_key, owner_instance)) = state
+        .app_servers
+        .other_client_with_loaded_thread(&profile_id, rejected_client.instance_id(), session_id)
+        .await
+    else {
+        // An external writer can only be retried once it releases the thread.
+        return;
+    };
+    if !valid_persisted_assignment(&fence.runtime_key, &owner_key)
+        || state
+            .app_servers
+            .client_instance_id(&profile_id, &owner_key)
+            .await
+            != Some(owner_instance)
+    {
+        return;
+    }
+    {
+        let mut assignments = state.session_app_server_assignments.lock().await;
+        let mut epochs = state.session_assignment_epochs.lock().await;
+        if assignments.get(&fence.runtime_key).unwrap_or(&profile_id) != &fence.client_key
+            || epochs.get(&fence.runtime_key).copied().unwrap_or_default() != fence.epoch
+        {
+            return;
+        }
+        assignments.insert(fence.runtime_key.clone(), owner_key);
+        epochs.insert(fence.runtime_key, fence.epoch.saturating_add(1));
+    }
+    if let Err(error) = persist_app_server_assignments(state).await {
+        warn!(profile_id, session_id, %error, "failed to persist recovered session writer assignment");
+    }
 }
 
 async fn app_server_client_with_key(

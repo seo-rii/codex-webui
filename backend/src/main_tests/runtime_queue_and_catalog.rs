@@ -7389,6 +7389,228 @@ async fn queued_message_retries_after_transient_thread_read_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_recovers_loaded_writer_and_waits_for_its_turn_without_restart() {
+    let sandbox = unique_test_dir("queue-recover-loaded-writer");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], codex_home);
+    let session_id = "forked-thread";
+    let owner_key = "default::session::parent-thread";
+    let owner = app_server_client_by_key(&state, "default", owner_key)
+        .await
+        .unwrap();
+    let mut active_thread = json!({
+        "id": session_id,
+        "status": "running",
+        "turns": [{"id": "existing-turn", "status": "inProgress", "items": []}],
+        "readError": "temporarily unavailable"
+    });
+    owner
+        .request("thread/seed", json!({"thread": active_thread}))
+        .await
+        .unwrap();
+    let rejected = app_server_client(&state, "default").await.unwrap();
+    rejected.request("debug/setError", json!({
+        "method": "thread/resume", "message": format!("thread {session_id} already has an active writer")
+    })).await.unwrap();
+    let fence = capture_session_assignment_fence(&state, "default", session_id).await;
+    with_ui_state_write(&state, "default", |ui_state| {
+        ui_state["queuesByThreadId"][session_id] = json!({
+            "items": [{"id": "queued-message", "prompt": "send once", "createdAt": 1}],
+            "resumePending": false, "updatedAt": 1
+        });
+        ui_state["runtimeStatusByThreadId"][session_id] = json!({
+            "status": "running", "updatedAt": now_unix_ms().saturating_sub(120_000)
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    maybe_drain_queue(&state, "default", session_id).await;
+    assert_eq!(
+        app_server_client_key_for_session(&state, "default", session_id).await,
+        owner_key
+    );
+    assert!(!session_assignment_fence_is_current(&state, &fence).await);
+    state.active_turns.lock().await.insert(
+        runtime_session_key("default", session_id),
+        "stale-turn".to_owned(),
+    );
+    maybe_drain_queue(&state, "default", session_id).await;
+    let count = owner
+        .request("debug/requestCount", json!({"target": "turn/start"}))
+        .await
+        .unwrap();
+    assert_eq!(count["count"], 0, "an unreadable owner can still be active");
+
+    active_thread.as_object_mut().unwrap().remove("readError");
+    owner
+        .request("thread/seed", json!({"thread": active_thread}))
+        .await
+        .unwrap();
+    maybe_drain_queue(&state, "default", session_id).await;
+    let waiting = get_session_queue_payload(&state, "default", session_id)
+        .await
+        .unwrap();
+    assert_eq!(waiting["resumeRequired"], false);
+    assert_eq!(waiting["items"][0]["id"], "queued-message");
+    assert_eq!(waiting["items"][0]["waitingForWriter"], true);
+    assert_ne!(waiting["items"][0]["status"], "failed");
+    for client in [&rejected, &owner] {
+        let count = client
+            .request("debug/requestCount", json!({"target": "turn/start"}))
+            .await
+            .unwrap();
+        assert_eq!(count["count"], 0);
+    }
+
+    owner
+        .request(
+            "thread/seed",
+            json!({"thread": {
+                "id": session_id, "status": "idle", "turns": []
+            }}),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let queue = get_session_queue_payload(&state, "default", session_id)
+                .await
+                .unwrap();
+            if queue["items"].as_array().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the queued turn should run automatically when the writer is idle");
+    for (client, expected) in [(&rejected, 0), (&owner, 1)] {
+        let count = client
+            .request("debug/requestCount", json!({"target": "turn/start"}))
+            .await
+            .unwrap();
+        assert_eq!(count["count"], expected);
+    }
+    let thread = owner
+        .request("thread/read", json!({"threadId": session_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        thread["thread"]["lastTurnStart"]["clientUserMessageId"],
+        "queued-message"
+    );
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_waits_for_external_writer_release_and_sends_once() {
+    let sandbox = unique_test_dir("queue-external-writer");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], codex_home);
+    let session_id = "external-writer-thread";
+    let client = app_server_client(&state, "default").await.unwrap();
+    client
+        .request(
+            "debug/setError",
+            json!({
+                "method": "thread/resume",
+                "message": format!("thread {session_id} already has an active writer")
+            }),
+        )
+        .await
+        .unwrap();
+
+    let accepted = enqueue_session_queue_payload(
+        &state,
+        "default",
+        session_id,
+        "wait for the external writer",
+        Some("queue-request"),
+        Some("user-message"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let queue_id = accepted["enqueueItemId"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let count = client
+                .request("debug/requestCount", json!({"target": "thread/resume"}))
+                .await
+                .unwrap();
+            let queue = get_session_queue_payload(&state, "default", session_id)
+                .await
+                .unwrap();
+            assert_eq!(queue["resumeRequired"], false);
+            assert_eq!(queue["items"].as_array().unwrap().len(), 1);
+            assert_eq!(queue["items"][0]["id"], queue_id);
+            if count["count"].as_u64().unwrap() >= 2
+                && queue["items"][0]["waitingForWriter"] == true
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the gateway should automatically retry a held external writer");
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(profile_ui_state_path(&state.config, "default")).unwrap())
+            .unwrap();
+    assert_eq!(
+        persisted["queuesByThreadId"][session_id]["items"][0]["waitingForWriter"],
+        true
+    );
+    let count = client
+        .request("debug/requestCount", json!({"target": "turn/start"}))
+        .await
+        .unwrap();
+    assert_eq!(count["count"], 0);
+
+    client
+        .request("debug/clearError", json!({"method": "thread/resume"}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let queue = get_session_queue_payload(&state, "default", session_id)
+                .await
+                .unwrap();
+            if queue["items"].as_array().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("releasing the writer should be sufficient to dispatch the pending item");
+    let count = client
+        .request("debug/requestCount", json!({"target": "turn/start"}))
+        .await
+        .unwrap();
+    assert_eq!(count["count"], 1);
+    let thread = client
+        .request("thread/read", json!({"threadId": session_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        thread["thread"]["lastTurnStart"]["clientUserMessageId"],
+        "user-message"
+    );
+    assert_eq!(state.app_servers.client_count().await, 1);
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_drain_persists_dispatch_failure_on_item() {
     let sandbox = unique_test_dir("queue-dispatch-failure-state");
     let workspace = sandbox.join("workspace");

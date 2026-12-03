@@ -246,10 +246,12 @@ for raw_line in sys.stdin:
             }
         })
         continue
-    if method == "debug/setError":
+    if method in ("debug/setError", "debug/clearError"):
         target = str(params.get("method") or "")
         message = str(params.get("message") or "debug forced error")
-        if target:
+        if method == "debug/clearError":
+            method_errors.pop(target, None)
+        elif target:
             method_errors[target] = message
         write({
             "id": request_id,

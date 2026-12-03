@@ -1020,7 +1020,7 @@ fn requested_turn_range(
         } else {
             if selected && record.kind == "event_msg" {
                 match payload.kind.as_str() {
-                    "task_complete" => completed = true,
+                    "task_complete" | "turn_aborted" => completed = true,
                     "task_started" => completed = false,
                     _ => {}
                 }
@@ -1639,8 +1639,8 @@ fn parse_rollout_summary_record(line: &str) -> serde_json::Result<Option<Value>>
         }
         (
             "event_msg",
-            "task_started" | "task_complete" | "error" | "user_message" | "agent_message"
-            | "token_count" | "thread_rolled_back",
+            "task_started" | "task_complete" | "turn_aborted" | "error" | "user_message"
+            | "agent_message" | "token_count" | "thread_rolled_back",
         ) => {
             return serde_json::from_str(line).map(Some);
         }
@@ -1726,6 +1726,20 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     );
                 }
             }
+            ("event_msg", "turn_aborted") => {
+                let index = match payload["turn_id"].as_str().filter(|id| !id.is_empty()) {
+                    Some(id) => turn_index.by_id.get(id).copied(),
+                    None => turn_index.current,
+                };
+                if let Some(index) = index {
+                    let turn = &mut turns[index];
+                    if turn["status"] == "inProgress" {
+                        turn["status"] = json!("interrupted");
+                        turn["completedAt"] = json!(timestamp_ms);
+                        turn["completionRecordOffset"] = json!(record_identity);
+                    }
+                }
+            }
             ("event_msg", "task_complete") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
                 let previous_current_index = turn_index.current;
@@ -1739,7 +1753,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                         "completionRecordOffset".to_string(),
                         Value::from(record_identity),
                     );
-                    if turn.get("status").and_then(Value::as_str) != Some("failed") {
+                    if !matches!(turn["status"].as_str(), Some("failed" | "interrupted")) {
                         turn.insert("status".to_string(), json!("completed"));
                     }
                     turn.insert(
@@ -1778,7 +1792,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                             pending_final_events.entry(index).or_default(),
                         );
                     }
-                    if turns[index]["hiddenItemCount"].as_u64().unwrap_or_default() == 0 {
+                    if turns[index]["status"] != "interrupted"
+                        && turns[index]["hiddenItemCount"].as_u64().unwrap_or_default() == 0
+                    {
                         mark_turn_without_agent_output_failed(
                             &mut turns[index],
                             record_identity.to_string(),
@@ -2463,7 +2479,8 @@ pub(crate) async fn read_local_rollout_runtime_evidence(
             }
             status = match payload.get("type").and_then(Value::as_str) {
                 Some("task_started") => Some("running"),
-                Some("task_complete") => Some("completed"),
+                Some("task_complete") if status != Some("interrupted") => Some("completed"),
+                Some("turn_aborted") => Some("interrupted"),
                 Some("error") => Some("failed"),
                 _ => status,
             };
@@ -4569,6 +4586,37 @@ fn rollout_final_response_survives_compact_and_expanded_replay_without_duplicate
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn compact_rollout_replays_a_stopped_turn_without_reviving_it() {
+    let events = [
+        json!({"type":"task_started","turn_id":"stopped"}),
+        json!({"type":"user_message","message":"first request"}),
+        json!({"type":"turn_aborted","turn_id":"stopped","reason":"interrupted"}),
+        json!({"type":"task_complete","turn_id":"stopped"}),
+    ];
+    let mut parsed = ParsedRolloutLines::default();
+    for (index, event) in events.iter().enumerate() {
+        let row = json!({"type":"event_msg","payload":event}).to_string();
+        parsed.push(row.as_bytes(), index as u64, parse_rollout_summary_record);
+    }
+    assert_eq!(parsed.records.len(), 4);
+    let window = build_turn_window_from_rollout_records(
+        RolloutRecordWindow {
+            records: parsed.records,
+            truncated: false,
+            corruption_detected: false,
+            trailing_incomplete: false,
+            changed_during_read: false,
+            file_size: 0,
+            modified_at_ms: None,
+        },
+        1,
+    );
+    assert_eq!(window.turns[0]["status"], "interrupted");
+    assert!(window.turns[0]["error"].is_null());
+    assert_eq!(active_turn_id_from_turns(&window.turns), None);
 }
 
 #[test]

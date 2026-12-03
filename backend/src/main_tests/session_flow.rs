@@ -3952,6 +3952,90 @@ async fn abort_turn_payload_uses_known_active_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_after_interrupt_waits_for_the_writer_to_become_idle() {
+    let sandbox = unique_test_dir("interrupt-then-send");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state =
+        test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], codex_home);
+    let session_id = "interrupt-then-send";
+    let runtime_key = runtime_session_key("default", session_id);
+    let client = app_server_client(&state, "default").await.unwrap();
+    client
+        .request(
+            "thread/seed",
+            json!({"thread": {
+                "id": session_id,
+                "cwd": workspace,
+                "status": "running",
+                "interruptSettleDelayMs": 500,
+                "turns": [{"id":"old-turn","status":"inProgress","items":[]}]
+            }}),
+        )
+        .await
+        .unwrap();
+    state
+        .active_turns
+        .lock()
+        .await
+        .insert(runtime_key, "old-turn".into());
+
+    let stopping_state = state.clone();
+    let stopping = tokio::spawn(async move {
+        abort_turn_payload(&stopping_state, "default", session_id)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let observed = client
+                .request("debug/requestCount", json!({"target":"turn/interrupt"}))
+                .await
+                .unwrap();
+            if observed["count"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sent = send_turn_payload(
+        &state,
+        "default",
+        session_id,
+        "Continue with something else.",
+        None,
+        None,
+        json!({"cwd":workspace, "model":"gpt-5"}),
+        Some("next-message"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopping.await.unwrap()["interrupted"], true);
+    assert_eq!(sent["ok"], true);
+    let count = client
+        .request("debug/requestCount", json!({"target":"turn/start"}))
+        .await
+        .unwrap();
+    assert_eq!(count["count"], 1);
+    let header = client
+        .request(
+            "thread/read",
+            json!({"threadId":session_id,"includeTurns":false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        header["thread"]["lastTurnStart"]["clientUserMessageId"],
+        "next-message"
+    );
+    fs::remove_dir_all(sandbox).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_detail_and_turn_search_payloads_use_rust_thread_reads() {
     let sandbox = unique_test_dir("session-detail-rust");
     let workspace = sandbox.join("workspace");

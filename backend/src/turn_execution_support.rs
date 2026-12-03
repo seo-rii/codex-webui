@@ -1914,7 +1914,10 @@ pub(crate) async fn send_turn_payload(
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .and_then(active_turn_id_from_turns);
-            if let Some(active_turn_id) = active_turn_id {
+            let status = normalized_thread_status(thread.get("status"));
+            if let Some(active_turn_id) = active_turn_id
+                && !matches!(status.as_deref(), Some("idle" | "completed" | "notLoaded"))
+            {
                 state
                     .active_turns
                     .lock()

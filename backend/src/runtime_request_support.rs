@@ -642,19 +642,24 @@ pub(crate) async fn abort_turn_payload(
     profile_id: &str,
     session_id: &str,
 ) -> ApiResult<Value> {
+    let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
+    // Serialize interrupt and send so a follow-up cannot overtake cancellation.
+    let lock = session_operation_lock(state, &resolved_profile_id, session_id).await;
+    let _guard = lock.lock().await;
     let active_turn_id = resolve_active_turn_id_payload(state, profile_id, session_id).await?;
     let Some(turn_id) = active_turn_id else {
         return Ok(json!({ "interrupted": false }));
     };
 
-    app_server_client_for_session(state, profile_id, session_id)
+    let client = app_server_client_for_session(state, profile_id, session_id)
         .await
         .map_err(|error| {
             api_error(
                 StatusCode::BAD_GATEWAY,
                 format!("Failed to connect to codex app-server: {error}"),
             )
-        })?
+        })?;
+    client
         .request(
             "turn/interrupt",
             json!({
@@ -670,6 +675,40 @@ pub(crate) async fn abort_turn_payload(
             )
         })?;
 
+    // The interrupt acknowledgement can precede the transition to idle.
+    // Probe headers only, with a shared deadline, while follow-up sends wait.
+    let idle = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let Ok(response) = client
+                .request_with_timeout(
+                    "thread/read",
+                    json!({"threadId": session_id, "includeTurns": false}),
+                    Duration::from_millis(400),
+                    false,
+                )
+                .await
+            else {
+                return false;
+            };
+            let status = normalized_thread_status(response.pointer("/thread/status"));
+            if matches!(status.as_deref(), Some("idle" | "completed" | "notLoaded")) {
+                return true;
+            }
+            if !status.as_deref().is_some_and(is_live_thread_status) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if idle {
+        let runtime_key = runtime_session_key(&resolved_profile_id, session_id);
+        let mut active = state.active_turns.lock().await;
+        if active.get(&runtime_key) == Some(&turn_id) {
+            active.remove(&runtime_key);
+        }
+    }
     Ok(json!({ "interrupted": true }))
 }
 

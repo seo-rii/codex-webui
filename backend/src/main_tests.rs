@@ -784,6 +784,9 @@ for raw_line in sys.stdin:
             }
             if thread_id:
                 threads[thread_id] = thread
+        if thread.get("interruptSettlesAt", float("inf")) <= time.monotonic():
+            thread["status"] = "idle"
+            thread.pop("interruptSettlesAt", None)
         read_error = thread.get("readError")
         read_delay_ms = int(thread.get("readDelayMs", 0) or 0)
         if read_delay_ms > 0:
@@ -1206,6 +1209,9 @@ for raw_line in sys.stdin:
             }
         })
     elif method == "turn/interrupt":
+        thread = threads.get(params.get("threadId"))
+        if thread and thread.get("interruptSettleDelayMs") is not None:
+            thread["interruptSettlesAt"] = time.monotonic() + thread["interruptSettleDelayMs"] / 1000
         write({
             "id": request_id,
             "result": {

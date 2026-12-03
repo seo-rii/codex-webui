@@ -3297,6 +3297,238 @@ pub(crate) fn cacheable_session_detail_response(
     next_payload
 }
 
+const OLDER_TURN_CACHE_BYTES_PER_SESSION: usize = 1024 * 1024;
+const OLDER_TURN_CACHE_SESSIONS: usize = 8;
+
+struct CachedOlderTurns {
+    path: PathBuf,
+    revision: TurnRangeRevision,
+    total: usize,
+    end: usize,
+    cursors: HashMap<String, usize>,
+    // Ranges follow reverse turn order, starting immediately before `end`.
+    ranges: Vec<std::ops::Range<usize>>,
+    bytes: Box<[u8]>,
+}
+
+static OLDER_TURNS: std::sync::Mutex<VecDeque<Arc<CachedOlderTurns>>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+fn older_turn_revision(path: &Path) -> Option<TurnRangeRevision> {
+    turn_range_revision(&fs::metadata(path).ok()?)
+}
+
+impl CachedOlderTurns {
+    fn from_turns(
+        path: &Path,
+        revision: TurnRangeRevision,
+        turns: &[Value],
+        before: usize,
+        before_id: &str,
+    ) -> Option<Self> {
+        if before == 0 || before_id.len() > OLDER_TURN_CACHE_BYTES_PER_SESSION {
+            return None;
+        }
+        // Keep the visible summaries near this cursor. The fixed output slice
+        // bounds retained bytes even for text that expands during JSON escaping.
+        let mut buffer = vec![0; OLDER_TURN_CACHE_BYTES_PER_SESSION];
+        let mut dest = buffer.as_mut_slice();
+        let mut cursors = HashMap::new();
+        let mut ranges = Vec::new();
+        let mut size = 0;
+        for (index, turn) in turns[..before].iter().enumerate().rev().take(512) {
+            // Normalization clones visible fields. Skip oversized inputs before
+            // prefetching them so a single large message cannot cause a large copy.
+            if rough_json_value_size(turn) > OLDER_TURN_CACHE_BYTES_PER_SESSION {
+                break;
+            }
+            let summary = summarize_session_turn_for_detail_payload(
+                turn,
+                index,
+                SessionTurnDetailMode::Collapsed,
+            );
+            if serde_json::to_writer(&mut dest, &summary).is_err() {
+                break;
+            }
+            let end = OLDER_TURN_CACHE_BYTES_PER_SESSION - dest.len();
+            ranges.push(size..end);
+            size = end;
+            if let Some(id) = turn.get("id").and_then(Value::as_str) {
+                cursors.insert(id.to_owned(), index);
+            }
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        // Older logs can reuse a generated id. Only cache cursors whose first
+        // occurrence in the complete replay is present in this range.
+        for turn in &turns[..before - ranges.len()] {
+            if let Some(id) = turn.get("id").and_then(Value::as_str) {
+                cursors.remove(id);
+            }
+        }
+        cursors.insert(before_id.to_owned(), before);
+        buffer.truncate(size);
+        Some(Self {
+            path: path.to_owned(),
+            revision,
+            total: turns.len(),
+            end: before,
+            cursors,
+            ranges,
+            bytes: buffer.into_boxed_slice(),
+        })
+    }
+
+    fn page(&self, before_id: &str, limit: usize) -> Option<Value> {
+        let before = *self.cursors.get(before_id)?;
+        let start = before.saturating_sub(limit);
+        if start < self.end - self.ranges.len() {
+            return None;
+        }
+        let mut turns = Vec::with_capacity(before - start);
+        for index in start..before {
+            let bytes = &self.bytes[self.ranges[self.end - 1 - index].clone()];
+            turns.push(serde_json::from_slice::<Value>(bytes).ok()?);
+        }
+        Some(json!({
+            "turns": turns, "loadedTurns": before, "totalTurns": self.total, "remainingTurns": start
+        }))
+    }
+}
+
+fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<Value, String> {
+    let revision = older_turn_revision(path);
+    if let Some(revision) = &revision {
+        let cached = OLDER_TURNS.lock().ok().and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path && &entry.revision == revision)
+                .cloned()
+        });
+        if let Some(page) = cached.and_then(|entry| entry.page(before_id, limit)) {
+            return Ok(page);
+        }
+    }
+
+    let records =
+        rollout_tail_records(path, usize::MAX, u64::MAX, SessionTurnDetailMode::Collapsed)?;
+    let stable = !records.corruption_detected
+        && !records.trailing_incomplete
+        && !records.changed_during_read;
+    let window = build_turn_window_from_rollout_records(records, usize::MAX);
+    let turns = window.turns;
+    let Some(before) = turns
+        .iter()
+        .position(|turn| turn.get("id").and_then(Value::as_str) == Some(before_id))
+    else {
+        return Ok(json!({
+            "turns": [], "loadedTurns": 0, "totalTurns": turns.len(), "remainingTurns": 0
+        }));
+    };
+    let start = before.saturating_sub(limit);
+    let page = turns[start..before]
+        .iter()
+        .enumerate()
+        .map(|(offset, turn)| {
+            summarize_session_turn_for_detail_payload(
+                turn,
+                start + offset,
+                SessionTurnDetailMode::Collapsed,
+            )
+        })
+        .collect::<Vec<_>>();
+
+    if stable
+        && let Some(revision) = revision
+        && older_turn_revision(path).as_ref() == Some(&revision)
+        && let Some(entry) = CachedOlderTurns::from_turns(path, revision, &turns, before, before_id)
+        && let Ok(mut entries) = OLDER_TURNS.lock()
+    {
+        entries.retain(|old| old.path != path);
+        entries.push_front(Arc::new(entry));
+        entries.truncate(OLDER_TURN_CACHE_SESSIONS);
+    }
+    Ok(json!({
+        "turns": page, "loadedTurns": before, "totalTurns": turns.len(), "remainingTurns": start
+    }))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn older_turn_cache_respects_page_bounds_and_duplicate_cursors() {
+    let path = std::env::temp_dir().join(format!("older-turns-{}.jsonl", uuid::Uuid::new_v4()));
+    fs::write(&path, b"").unwrap();
+    let turns = vec![
+        json!({"id": "duplicate", "items": []}),
+        json!({"id": "large", "items": [{"type":"userMessage","text": "x".repeat(OLDER_TURN_CACHE_BYTES_PER_SESSION)}]}),
+        json!({"id": "first-cached", "items": [
+            {"type":"agentMessage","phase":"commentary","text":"x".repeat(64 * 1024)},
+            {"type":"agentMessage","phase":"final_answer","text":"done"}
+        ]}),
+        json!({"id": "duplicate", "items": []}),
+        json!({"id": "anchor", "items": []}),
+    ];
+    let cache = CachedOlderTurns::from_turns(
+        &path,
+        older_turn_revision(&path).unwrap(),
+        &turns,
+        4,
+        "anchor",
+    )
+    .unwrap();
+    let hit = cache.page("anchor", 2).unwrap();
+    assert_eq!(hit["turns"][0]["id"], "first-cached");
+    assert_eq!(hit["turns"][0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(hit["turns"][0]["items"][0]["text"], "done");
+    assert_eq!(hit["turns"][0]["hiddenItemCount"], 1);
+    assert_eq!(hit["turns"][1]["id"], "duplicate");
+    assert_eq!(hit["loadedTurns"], 4);
+    assert_eq!(hit["remainingTurns"], 2);
+    assert_eq!(hit["totalTurns"], 5);
+    assert!(cache.page("anchor", 3).is_none());
+    assert!(cache.page("duplicate", 1).is_none());
+    assert!(cache.bytes.len() < 1024);
+    fs::remove_file(&path).unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn older_turn_pages_follow_rollback_and_atomic_replacement() {
+    let path = std::env::temp_dir().join(format!("older-turns-{}.jsonl", uuid::Uuid::new_v4()));
+    let mut rows = Vec::new();
+    for id in ["a", "b", "c", "d"] {
+        rows.push(json!({"type":"event_msg", "payload":{"type":"task_started", "turn_id":id}}));
+        rows.push(json!({"type":"event_msg", "payload":{"type":"user_message", "message":id}}));
+    }
+    let encode = |rows: &[Value]| {
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    fs::write(&path, encode(&rows)).unwrap();
+    let read = |id, limit| local_older_turns_page(&path, id, limit).unwrap();
+    let first = read("d", 1);
+    assert_eq!(first["turns"][0]["id"], "c");
+    let next = read("c", 2);
+    assert_eq!(next["turns"][0]["items"][0]["text"], "a");
+    assert_eq!(next["turns"][1]["id"], "b");
+    assert_eq!(next["remainingTurns"], 0);
+    assert_eq!(next["totalTurns"], 4);
+    let replaced = path.with_extension("replacement");
+    rows[1]["payload"]["message"] = json!("A");
+    fs::write(&replaced, encode(&rows)).unwrap();
+    fs::rename(replaced, &path).unwrap();
+    assert_eq!(read("c", 2)["turns"][0]["items"][0]["text"], "A");
+    rows.push(json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":2}}));
+    fs::write(&path, encode(&rows)).unwrap();
+    let missing = read("d", 1);
+    assert_eq!(missing["turns"], json!([]));
+    assert_eq!(missing["totalTurns"], 2);
+    fs::remove_file(&path).unwrap();
+}
+
 pub(crate) async fn session_older_turns_payload(
     state: &AppState,
     profile_id: &str,
@@ -3304,58 +3536,29 @@ pub(crate) async fn session_older_turns_payload(
     before_turn_id: &str,
     limit: u64,
 ) -> ApiResult<Value> {
+    let window_size = limit.clamp(1, 200) as usize;
     if let Some(rollout_path) =
         find_rollout_path_by_session_id(state, profile_id, session_id).await?
     {
-        // Older-page requests are explicit and infrequent. Parse the complete
-        // rollout here so pagination can cross both the 200-turn and tail-byte
-        // boundaries without pretending that missing history does not exist.
-        let turn_window = read_local_rollout_turn_window_with_max(
-            rollout_path,
-            usize::MAX,
-            u64::MAX,
-            SessionTurnDetailMode::Collapsed,
-        )
-        .await?;
-        let turns = turn_window.turns;
-        let Some(before_index) = turns
-            .iter()
-            .position(|turn| turn.get("id").and_then(Value::as_str) == Some(before_turn_id))
-        else {
-            return Ok(json!({
-                "turns": [],
-                "loadedTurns": turn_window.loaded_start,
-                "totalTurns": turn_window.loaded_start.saturating_add(turns.len()),
-                "remainingTurns": usize::from(turn_window.truncated)
-            }));
-        };
-        let window_size = limit.clamp(1, 200) as usize;
-        let start = before_index.saturating_sub(window_size);
-        let visible_turns = turns[start..before_index]
-            .iter()
-            .enumerate()
-            .map(|(visible_index, turn)| {
-                summarize_session_turn_for_detail_payload(
-                    turn,
-                    turn_window.loaded_start + start + visible_index,
-                    SessionTurnDetailMode::Collapsed,
-                )
-            })
-            .collect::<Vec<_>>();
-        let remaining_turns = turn_window.loaded_start.saturating_add(start);
-        return Ok(json!({
-            "turns": visible_turns,
-            "loadedTurns": turn_window.loaded_start.saturating_add(before_index),
-            "totalTurns": turn_window.known_total_turns.unwrap_or_else(|| turn_window.loaded_start.saturating_add(turns.len())),
-            "remainingTurns": remaining_turns
-        }));
+        let before_turn_id = before_turn_id.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            local_older_turns_page(&rollout_path, &before_turn_id, window_size)
+        })
+        .await
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to load the local session rollout: {error}"),
+            )
+        });
     }
 
     let thread = read_thread_payload(state, profile_id, session_id, true).await?;
     let turns = thread
         .get("turns")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let Some(before_index) = turns
         .iter()
@@ -3368,7 +3571,6 @@ pub(crate) async fn session_older_turns_payload(
             "remainingTurns": 0
         }));
     };
-    let window_size = limit.clamp(1, 200) as usize;
     let start = before_index.saturating_sub(window_size);
     let visible_turns = turns[start..before_index]
         .iter()

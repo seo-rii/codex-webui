@@ -22,7 +22,7 @@ struct SlowWebSocketLogState {
 static SLOW_WS_LOG_STATE: std::sync::OnceLock<std::sync::Mutex<SlowWebSocketLogState>> =
     std::sync::OnceLock::new();
 
-fn rough_json_value_size(value: &Value) -> usize {
+pub(crate) fn rough_json_value_size(value: &Value) -> usize {
     match value {
         Value::Null => 4,
         Value::Bool(true) => 4,

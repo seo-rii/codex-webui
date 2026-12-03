@@ -1111,9 +1111,25 @@ fn rollout_tail_records_with_filter(
             let range = if cached.is_some() {
                 cached
             } else {
+                // Preserve the recent-tail lookup's precedence for reused turn ids.
+                // Only the fallback scan can skip the prefix indexed by a full read.
+                let indexed_start = revision
+                    .as_ref()
+                    .filter(|_| start == 0)
+                    .and_then(|revision| {
+                        cached_older_turns(path, revision)?
+                            .starts
+                            .get(turn_id)
+                            .copied()
+                    });
+                let search_start = indexed_start.unwrap_or(start);
+                if search_start != start {
+                    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(search_start))
+                        .map_err(|error| format!("failed to seek rollout file: {error}"))?;
+                }
                 requested_turn_range(
                     &mut file,
-                    start..file_len,
+                    search_start..file_len,
                     !starts_at_line_boundary,
                     turn_id,
                 )?
@@ -3312,6 +3328,43 @@ pub(crate) fn cacheable_session_detail_response(
 
 const OLDER_TURN_CACHE_BYTES_PER_SESSION: usize = 1024 * 1024;
 const OLDER_TURN_CACHE_SESSIONS: usize = 8;
+const OLDER_TURN_CACHE_TURNS: usize = 512;
+
+fn rollout_turn_start(record: &RolloutRecord) -> Option<(&str, u64)> {
+    let payload = &record.value["payload"];
+    if record.value["type"] == "event_msg" && payload["type"] == "task_started" {
+        Some((payload["turn_id"].as_str()?, record.absolute_offset))
+    } else {
+        None
+    }
+}
+
+fn older_page_turn_starts(records: &[RolloutRecord], before_id: &str) -> HashMap<String, u64> {
+    let Some(before) = records
+        .iter()
+        .position(|record| rollout_turn_start(record).is_some_and(|(id, _)| id == before_id))
+    else {
+        return HashMap::new();
+    };
+    let mut markers = records[..=before]
+        .iter()
+        .rev()
+        .filter_map(rollout_turn_start);
+    let mut starts: HashMap<String, u64> = markers
+        .by_ref()
+        .take(OLDER_TURN_CACHE_TURNS + 1)
+        .filter(|(id, _)| id.len() <= 256)
+        .map(|(id, offset)| (id.to_owned(), offset))
+        .collect();
+    // A rollback or a resumed session can reuse an id. Start at the same
+    // first marker the forward search would encounter for that id.
+    for (id, offset) in markers {
+        if let Some(start) = starts.get_mut(id) {
+            *start = offset;
+        }
+    }
+    starts
+}
 
 struct CachedOlderTurns {
     path: PathBuf,
@@ -3319,6 +3372,7 @@ struct CachedOlderTurns {
     total: usize,
     end: usize,
     cursors: HashMap<String, usize>,
+    starts: HashMap<String, u64>,
     // Ranges follow reverse turn order, starting immediately before `end`.
     ranges: Vec<std::ops::Range<usize>>,
     bytes: Box<[u8]>,
@@ -3326,6 +3380,15 @@ struct CachedOlderTurns {
 
 static OLDER_TURNS: std::sync::Mutex<VecDeque<Arc<CachedOlderTurns>>> =
     std::sync::Mutex::new(VecDeque::new());
+
+fn cached_older_turns(path: &Path, revision: &TurnRangeRevision) -> Option<Arc<CachedOlderTurns>> {
+    OLDER_TURNS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.path == path && &entry.revision == revision)
+        .cloned()
+}
 
 fn older_turn_revision(path: &Path) -> Option<TurnRangeRevision> {
     turn_range_revision(&fs::metadata(path).ok()?)
@@ -3338,6 +3401,7 @@ impl CachedOlderTurns {
         turns: &[Value],
         before: usize,
         before_id: &str,
+        starts: HashMap<String, u64>,
     ) -> Option<Self> {
         if before == 0 || before_id.len() > OLDER_TURN_CACHE_BYTES_PER_SESSION {
             return None;
@@ -3349,7 +3413,12 @@ impl CachedOlderTurns {
         let mut cursors = HashMap::new();
         let mut ranges = Vec::new();
         let mut size = 0;
-        for (index, turn) in turns[..before].iter().enumerate().rev().take(512) {
+        for (index, turn) in turns[..before]
+            .iter()
+            .enumerate()
+            .rev()
+            .take(OLDER_TURN_CACHE_TURNS)
+        {
             // Normalization clones visible fields. Skip oversized inputs before
             // prefetching them so a single large message cannot cause a large copy.
             if rough_json_value_size(turn) > OLDER_TURN_CACHE_BYTES_PER_SESSION {
@@ -3388,6 +3457,7 @@ impl CachedOlderTurns {
             total: turns.len(),
             end: before,
             cursors,
+            starts,
             ranges,
             bytes: buffer.into_boxed_slice(),
         })
@@ -3412,16 +3482,12 @@ impl CachedOlderTurns {
 
 fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<Value, String> {
     let revision = older_turn_revision(path);
-    if let Some(revision) = &revision {
-        let cached = OLDER_TURNS.lock().ok().and_then(|entries| {
-            entries
-                .iter()
-                .find(|entry| entry.path == path && &entry.revision == revision)
-                .cloned()
-        });
-        if let Some(page) = cached.and_then(|entry| entry.page(before_id, limit)) {
-            return Ok(page);
-        }
+    if let Some(page) = revision
+        .as_ref()
+        .and_then(|revision| cached_older_turns(path, revision))
+        .and_then(|entry| entry.page(before_id, limit))
+    {
+        return Ok(page);
     }
 
     let records =
@@ -3429,6 +3495,11 @@ fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<
     let stable = !records.corruption_detected
         && !records.trailing_incomplete
         && !records.changed_during_read;
+    let starts = if stable && revision.is_some() {
+        older_page_turn_starts(&records.records, before_id)
+    } else {
+        HashMap::new()
+    };
     let window = build_turn_window_from_rollout_records(records, usize::MAX);
     let turns = window.turns;
     let Some(before) = turns
@@ -3455,7 +3526,8 @@ fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<
     if stable
         && let Some(revision) = revision
         && older_turn_revision(path).as_ref() == Some(&revision)
-        && let Some(entry) = CachedOlderTurns::from_turns(path, revision, &turns, before, before_id)
+        && let Some(entry) =
+            CachedOlderTurns::from_turns(path, revision, &turns, before, before_id, starts)
         && let Ok(mut entries) = OLDER_TURNS.lock()
     {
         entries.retain(|old| old.path != path);
@@ -3465,6 +3537,68 @@ fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<
     Ok(json!({
         "turns": page, "loadedTurns": before, "totalTurns": turns.len(), "remainingTurns": start
     }))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn expanding_a_paged_turn_keeps_earlier_duplicate_starts_and_late_output() {
+    let path = std::env::temp_dir().join(format!("page-starts-{}.jsonl", uuid::Uuid::new_v4()));
+    let event = |kind: &str, id: &str| json!({"type":"event_msg", "payload":{"type":kind, "turn_id":id, "last_agent_message":"done"}});
+    let mut rows = vec![
+        event("task_started", "first"),
+        event("task_complete", "first"),
+        event("task_started", "target"),
+        json!({"type":"event_msg","payload":{"type":"exec_command_begin","call_id":"cmd","command":["pwd"]}}),
+        event("task_complete", "target"),
+    ];
+    let first_offset = (rows[0].to_string().len() + rows[1].to_string().len() + 2) as u64;
+    for index in 0..OLDER_TURN_CACHE_TURNS {
+        let id = format!("turn-{index}");
+        rows.extend([event("task_started", &id), event("task_complete", &id)]);
+    }
+    rows.extend([
+        event("task_started", "target"),
+        event("task_complete", "target"),
+        event("task_started", "cursor"),
+        event("task_complete", "cursor"),
+        json!({"type":"event_msg","payload":{"type":"exec_command_end","turn_id":"target","call_id":"cmd","aggregated_output":"late output","exit_code":0}}),
+    ]);
+    fs::write(
+        &path,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let read = || {
+        let records = rollout_tail_records_with_filter(
+            &path,
+            1,
+            32,
+            u64::MAX,
+            Some("target"),
+            parse_rollout_detail_record,
+            RolloutTailPurpose::ExpandedTurn,
+        )
+        .unwrap();
+        build_turn_window_from_rollout_records(records, usize::MAX)
+            .turns
+            .into_iter()
+            .find(|turn| turn["id"] == "target")
+            .unwrap()
+    };
+    let expected = read();
+    assert!(expected.to_string().contains("late output"));
+    local_older_turns_page(&path, "cursor", 20).unwrap();
+    let revision = older_turn_revision(&path).unwrap();
+    let hints = cached_older_turns(&path, &revision).unwrap();
+    assert_eq!(hints.starts["target"], first_offset);
+    assert!(!hints.starts.contains_key("first"));
+    assert_eq!(read(), expected);
+    fs::write(&path, b"").unwrap();
+    assert!(cached_older_turns(&path, &older_turn_revision(&path).unwrap()).is_none());
+    fs::remove_file(path).unwrap();
 }
 
 #[cfg(all(test, unix))]
@@ -3488,6 +3622,7 @@ fn older_turn_cache_respects_page_bounds_and_duplicate_cursors() {
         &turns,
         4,
         "anchor",
+        HashMap::new(),
     )
     .unwrap();
     let hit = cache.page("anchor", 2).unwrap();

@@ -777,10 +777,18 @@ fn visit_rollout_lines(
     range: std::ops::Range<u64>,
     skip_partial: bool,
     mut visit: impl FnMut(&[u8], u64),
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let mut reader = std::io::BufReader::new(reader.take(range.end - range.start));
     let mut line = Vec::new();
-    let mut offset = range.start;
+    let first_line = if skip_partial {
+        range.start
+            + std::io::BufRead::skip_until(&mut reader, b'\n')
+                .map_err(|error| format!("failed to read rollout boundary: {error}"))?
+                as u64
+    } else {
+        range.start
+    };
+    let mut offset = first_line;
     while offset < range.end {
         line.clear();
         let size = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)
@@ -788,12 +796,10 @@ fn visit_rollout_lines(
         if size == 0 {
             break;
         }
-        if offset != range.start || !skip_partial {
-            visit(&line, offset);
-        }
+        visit(&line, offset);
         offset += size as u64;
     }
-    Ok(())
+    Ok(first_line)
 }
 
 struct LocatedTurnRange {
@@ -995,6 +1001,47 @@ impl ParsedRolloutLines {
     }
 }
 
+#[test]
+fn growing_rollout_window_decodes_each_complete_line_once() {
+    let path = std::env::temp_dir().join(format!("growing-{}.jsonl", uuid::Uuid::new_v4()));
+    let rows = [
+        json!({"index": 0}).to_string(),
+        json!({"index": 1, "text": "가".repeat(2000)}).to_string(),
+        "invalid".to_string(),
+        String::new(),
+        json!({"index": 2}).to_string(),
+        "{".to_string(),
+    ];
+    let contents = rows.join("\n");
+    fs::write(&path, &contents).unwrap();
+    for initial_bytes in [1, 16, 32, 128] {
+        let calls = std::cell::Cell::new(0);
+        let result = rollout_tail_records_with_filter(
+            &path,
+            1,
+            initial_bytes,
+            256,
+            None,
+            |line| {
+                calls.set(calls.get() + 1);
+                serde_json::from_str(line).map(Some)
+            },
+            RolloutTailPurpose::Summary,
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 5);
+        assert!(!result.truncated);
+        assert!(result.corruption_detected && result.trailing_incomplete);
+        assert_eq!(result.records.len(), 3);
+        for (index, record) in result.records.iter().enumerate() {
+            let offset = record.absolute_offset as usize;
+            assert_eq!(record.value["index"], index);
+            assert!(contents[offset..].starts_with(&record.value.to_string()));
+        }
+    }
+    fs::remove_file(path).unwrap();
+}
+
 fn rollout_tail_records_with_filter(
     path: &Path,
     target_turns: usize,
@@ -1019,6 +1066,8 @@ fn rollout_tail_records_with_filter(
     let target_turns = target_turns.max(1);
     let mut stream_full_summary =
         purpose == RolloutTailPurpose::Summary && target_turns == usize::MAX;
+    let mut suffix = ParsedRolloutLines::default();
+    let mut prefix_end = file_len;
 
     loop {
         let start = if stream_full_summary {
@@ -1083,33 +1132,21 @@ fn rollout_tail_records_with_filter(
             visit_rollout_lines(&mut file, range, false, |line, offset| {
                 parsed.push(line, offset, &parse_record)
             })?;
-        } else if stream_full_summary {
-            visit_rollout_lines(&mut file, 0..file_len, false, |line, offset| {
-                parsed.push(line, offset, &parse_record)
-            })?;
         } else {
-            let mut buffer = Vec::with_capacity(window.min(usize::MAX as u64) as usize);
-            std::io::Read::read_to_end(&mut file, &mut buffer)
-                .map_err(|error| format!("failed to read rollout file: {error}"))?;
-            let mut cursor = 0_usize;
-            if !starts_at_line_boundary {
-                cursor = buffer
-                    .iter()
-                    .position(|byte| *byte == b'\n')
-                    .map(|index| index.saturating_add(1))
-                    .unwrap_or(buffer.len());
-            }
-            for line in buffer[cursor..].split_inclusive(|byte| *byte == b'\n') {
-                parsed.push(line, start + cursor as u64, &parse_record);
-                cursor += line.len();
-            }
+            // A wider read ends at the first full line of the previous window.
+            // The row that crossed its boundary is now parsed in full.
+            prefix_end = visit_rollout_lines(
+                &mut file,
+                start..prefix_end,
+                !starts_at_line_boundary,
+                |line, offset| parsed.push(line, offset, &parse_record),
+            )?;
+            parsed.records.append(&mut suffix.records);
+            parsed.corruption_detected |= suffix.corruption_detected;
+            parsed.trailing_incomplete |= suffix.trailing_incomplete;
         }
-        let ParsedRolloutLines {
-            mut records,
-            corruption_detected,
-            trailing_incomplete,
-        } = parsed;
-        let started_turn_count = records
+        let started_turn_count = parsed
+            .records
             .iter()
             .filter(|record| {
                 record.value.get("type").and_then(Value::as_str) == Some("event_msg")
@@ -1122,7 +1159,7 @@ fn rollout_tail_records_with_filter(
             })
             .count();
         let expected_turn_seen = expected_turn_id.is_some_and(|expected_turn_id| {
-            records.iter().any(|record| {
+            parsed.records.iter().any(|record| {
                 record.value["type"] == "event_msg"
                     && record.value["payload"]["type"] == "task_started"
                     && record
@@ -1145,18 +1182,19 @@ fn rollout_tail_records_with_filter(
         {
             // Keep only complete recent turns when the byte budget fills first.
             // The client can request earlier history using the first real turn id.
-            let first_start = records.iter().position(|record| {
+            let first_start = parsed.records.iter().position(|record| {
                 record.value["type"] == "event_msg"
                     && record.value["payload"]["type"] == "task_started"
             });
             if let Some(first_start) = first_start
-                && !records[first_start..].iter().any(|record| {
+                && !parsed.records[first_start..].iter().any(|record| {
                     record.value["type"] == "event_msg"
                         && record.value["payload"]["type"] == "thread_rolled_back"
                 })
             {
-                records.drain(..first_start);
+                parsed.records.drain(..first_start);
             } else {
+                suffix = parsed;
                 stream_full_summary = true;
                 continue;
             }
@@ -1166,6 +1204,11 @@ fn rollout_tail_records_with_filter(
             || (expected_turn_id.is_none() && enough_turn_boundaries)
             || window >= max_bytes.min(file_len)
         {
+            let ParsedRolloutLines {
+                records,
+                corruption_detected,
+                trailing_incomplete,
+            } = parsed;
             let metadata_after = fs::metadata(path)
                 .map_err(|error| format!("failed to restat rollout file: {error}"))?;
             if !corruption_detected
@@ -1194,6 +1237,7 @@ fn rollout_tail_records_with_filter(
                 modified_at_ms,
             });
         }
+        suffix = parsed;
         window = window.saturating_mul(2).min(max_bytes).min(file_len);
     }
 }

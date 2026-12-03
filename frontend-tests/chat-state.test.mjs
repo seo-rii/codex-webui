@@ -489,6 +489,59 @@ test("collapsed history exposes prompts and the final response across current an
   assert.deepEqual(getTurnHistoryItems({ ...old, items: [prompt, commentary], status: "interrupted" }).collapsedItems, [commentary]);
 });
 
+test("history refreshes merge a streamed final and its rollout row without swallowing equal commentary", () => {
+  const commentary = { id: "update", type: "agentMessage", phase: "commentary", text: "answer" };
+  const streamed = { id: "native", type: "agentMessage", phase: "final_answer", text: "ans" };
+  const current = createConversationState(detailWithItems([commentary, streamed]));
+  const replay = { id: "turn-1:agent:42", type: "agentMessage", phase: "final_answer", text: "answer" };
+  const merged = mergeConversationState(current, detailWithItems([replay], "completed"));
+  const view = getTurnHistoryItems(merged.thread.turns[0]);
+
+  assert.equal(view.finalAgentItem.text, "answer");
+  assert.deepEqual(view.collapsedItems.map((item) => item.id), ["update"]);
+
+  const expanded = mergeConversationTurnState(merged.thread.turns[0], {
+    ...merged.thread.turns[0], detailState: "full", items: [commentary, { ...replay, phase: null }]
+  });
+  assert.equal(getTurnHistoryItems(expanded).finalAgentItem.phase, "final_answer");
+  assert.deepEqual(getTurnHistoryItems(expanded).collapsedItems.map((item) => item.id), ["update"]);
+});
+
+test("late native completion reconciles a cached rollout answer even after its native placeholder arrived", () => {
+  const replay = { id: "turn-1:agent-complete:100", type: "agentMessage", phase: "final_answer", text: "answer" };
+  let current = createConversationState(detailWithItems([replay], "completed"));
+  for (const [method, text] of [["item/started", ""], ["item/completed", "answer"]]) {
+    current = applyStreamEvent(current, { kind: "notification", method, params: {
+      turnId: "turn-1", item: { id: "native", type: "agentMessage", phase: "final_answer", text }
+    }});
+  }
+  assert.deepEqual(current.thread.turns[0].items.map((item) => item.id), ["native"]);
+  assert.equal(getTurnHistoryItems(current.thread.turns[0]).finalAgentItem.text, "answer");
+});
+
+test("a distinct final from the completion tail stays outside history and replaces only a proven alias", () => {
+  const old = { id: "native-1", type: "agentMessage", phase: "final_answer", text: "first answer" };
+  const final = { id: "turn-1:agent:42", type: "agentMessage", text: "corrected answer", completionLineage: "turn-1:final-agent:hash" };
+  const current = detailWithItems([old], "completed").thread.turns[0];
+  const merged = mergeConversationTurnState(current, { ...current, items: [final] });
+  assert.equal(getTurnHistoryItems(merged).finalAgentItem.text, "corrected answer");
+  assert.deepEqual(getTurnHistoryItems(merged).collapsedItems.map((item) => item.text), ["first answer"]);
+});
+
+test("completion lineage identifies a legacy final while equal authored messages retain their own ids", () => {
+  const legacy = { id: "turn-1:agent:42", type: "agentMessage", text: "answer", completionLineage: "turn-1:final-agent:hash" };
+  const commentary = { id: "commentary", type: "agentMessage", phase: "commentary", text: "answer" };
+  const current = detailWithItems([commentary], "completed").thread.turns[0];
+  const merged = mergeConversationTurnState(current, { ...current, items: [legacy] });
+  const view = getTurnHistoryItems(merged);
+  assert.equal(view.finalAgentItem.id, legacy.id);
+  assert.deepEqual(view.collapsedItems.map((item) => item.id), ["commentary"]);
+
+  const another = { id: "native-other", type: "agentMessage", text: "answer" };
+  const both = mergeConversationTurnState(merged, { ...merged, items: [another, legacy] });
+  assert.deepEqual(getTurnHistoryItems(both).collapsedItems.map((item) => item.id), ["native-other", "commentary"]);
+});
+
 test("collapsed refreshes retain pending live history and reuse previously expanded rows", () => {
   const turn = detailWithItems([]).thread.turns[0];
   const summary = { ...turn, detailState: "summary", hiddenItemCount: 2 };

@@ -5520,46 +5520,7 @@
         activeTurnIsRealtime &&
         !payloadPredatesActiveTurn &&
         (positionedInsertionIndex === null || positionedInsertionIndex >= activeTurnIndex);
-      const mergeTargetIndex = existingTurnIndex !== -1 ? existingTurnIndex : replaceRealtimeTurn ? activeTurnIndex : -1;
-      let incomingTurn = payload.turn;
-      if (mergeTargetIndex !== -1) {
-        const existingTurn = nextConversation.thread.turns[mergeTargetIndex];
-        incomingTurn = {
-          ...incomingTurn,
-          items: incomingTurn.items.map((incomingItem) => {
-            if (String(incomingItem.type ?? "") !== "agentMessage") {
-              return incomingItem;
-            }
-            const incomingLineage = String(incomingItem.completionLineage ?? "").trim();
-            const incomingText = String(incomingItem.text ?? "").replace(/\s+/gu, " ").trim();
-            const matchingExistingItem = existingTurn.items.find((existingItem) => {
-              if (String(existingItem.type ?? "") !== "agentMessage") {
-                return false;
-              }
-              const existingLineage = String(existingItem.completionLineage ?? "").trim();
-              if (incomingLineage && existingLineage === incomingLineage) {
-                return true;
-              }
-              return (
-                Boolean(incomingText) &&
-                String(existingItem.text ?? "").replace(/\s+/gu, " ").trim() === incomingText
-              );
-            }) ??
-              (String(incomingItem.phase ?? "") !== "commentary"
-                ? [...existingTurn.items]
-                    .reverse()
-                    .find(
-                      (existingItem) =>
-                        String(existingItem.type ?? "") === "agentMessage" &&
-                        String(existingItem.phase ?? "") !== "commentary"
-                    )
-                : undefined);
-            return matchingExistingItem && matchingExistingItem.id !== incomingItem.id
-              ? { ...incomingItem, id: matchingExistingItem.id }
-              : incomingItem;
-          })
-        };
-      }
+      const incomingTurn = payload.turn;
       let turns: CodexTurn[];
       if (existingTurnIndex !== -1) {
         turns = nextConversation.thread.turns.map((turn, index) =>

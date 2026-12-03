@@ -147,6 +147,46 @@ fn normalize_rollout_preview_text(text: &str) -> Option<String> {
     (!without_attachments.is_empty()).then_some(without_attachments.to_string())
 }
 
+fn parse_rollout_metadata_record(line: &str, needs_preview: bool) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    struct Header<'a> {
+        #[serde(rename = "type", default)]
+        kind: &'a str,
+        #[serde(default)]
+        method: &'a str,
+        #[serde(borrow, default)]
+        payload: Payload<'a>,
+    }
+
+    #[derive(Default, serde::Deserialize)]
+    struct Payload<'a> {
+        #[serde(rename = "type", default)]
+        kind: &'a str,
+        #[serde(default)]
+        role: &'a str,
+    }
+
+    // Ignore tool output and other work bodies while scanning for a late title.
+    // Nonstandard legacy envelopes still go through the permissive Value reader.
+    if let Ok(header) = serde_json::from_str::<Header>(line) {
+        let relevant = match header.kind {
+            "session_meta" => true,
+            "event_msg" => {
+                header.payload.kind == "thread_name_updated"
+                    || (needs_preview && header.payload.kind == "user_message")
+            }
+            "response_item" if needs_preview => {
+                header.payload.kind == "message" && header.payload.role == "user"
+            }
+            _ => header.method == "thread/name/updated",
+        };
+        if !relevant {
+            return None;
+        }
+    }
+    serde_json::from_str(line).ok()
+}
+
 fn rollout_preview_from_response_item(payload: &Value) -> Option<String> {
     payload
         .get("content")
@@ -370,7 +410,9 @@ fn read_rollout_thread_metadata_from_path(
         }
         preview_scan_count += 1;
         title_scan_count += 1;
-        let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        let needs_preview =
+            preview.is_none() && preview_scan_count <= SESSION_ROLLOUT_PREVIEW_SCAN_LIMIT;
+        let Some(parsed) = parse_rollout_metadata_record(trimmed, needs_preview) else {
             continue;
         };
         let record_type = parsed
@@ -434,8 +476,7 @@ fn read_rollout_thread_metadata_from_path(
                 {
                     name = Some(thread_name.to_string());
                 }
-            } else if preview.is_none()
-                && preview_scan_count <= SESSION_ROLLOUT_PREVIEW_SCAN_LIMIT
+            } else if needs_preview
                 && payload.get("type").and_then(Value::as_str) == Some("user_message")
             {
                 preview = payload
@@ -443,10 +484,7 @@ fn read_rollout_thread_metadata_from_path(
                     .and_then(Value::as_str)
                     .and_then(normalize_rollout_preview_text);
             }
-        } else if preview.is_none()
-            && preview_scan_count <= SESSION_ROLLOUT_PREVIEW_SCAN_LIMIT
-            && record_type == "response_item"
-        {
+        } else if needs_preview && record_type == "response_item" {
             let payload = parsed.get("payload").unwrap_or(&Value::Null);
             if payload.get("type").and_then(Value::as_str) == Some("message")
                 && payload.get("role").and_then(Value::as_str) == Some("user")
@@ -601,6 +639,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rollout_metadata_scan_keeps_first_preview_and_legacy_title() {
+        let path = std::env::temp_dir().join(format!("rollout-{}.jsonl", Uuid::new_v4()));
+        let tool = json!({"type":"response_item","payload":{
+            "type":"function_call_output","output":"tool data".repeat(8192)
+        }})
+        .to_string();
+        assert!(parse_rollout_metadata_record(&tool, true).is_none());
+        let rows = [
+            r#"{"type":"session_meta","payload":{"id":"session-id","cwd":"/workspace","agent_nickname":"Scout"}}"#,
+            &tool,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"input_text","text":"ignored"}]}}"#,
+            r##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions"},{"type":"input_text","text":"first question"}]}}"##,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"second question"}}"#,
+            r#"{"method":"thread/name/updated","payload":[],"params":{"title":"Legacy title"}}"#,
+        ];
+        fs::write(&path, rows.join("\n")).unwrap();
+        let session = read_rollout_thread_metadata_from_path(&path, false, 42).unwrap();
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(session["id"], "session-id");
+        assert_eq!(session["cwd"], "/workspace");
+        assert_eq!(session["agentNickname"], "Scout");
+        assert_eq!(session["isSubagent"], true);
+        assert_eq!(session["preview"], "first question");
+        assert_eq!(session["name"], "Legacy title");
+    }
+
+    #[test]
     fn rollout_activity_time_wins_over_older_title_index_time() {
         let candidate = json!({
             "indexedUpdatedAt": 100,
@@ -719,7 +785,6 @@ pub(crate) async fn read_rollout_thread_metadata_from_candidate(
         .and_then(Value::as_i64)
         .unwrap_or_default();
     let path_buf = PathBuf::from(path);
-    let candidate = candidate.clone();
     let thread = tokio::task::spawn_blocking(move || {
         read_rollout_thread_metadata_from_path(&path_buf, archived, modified_at)
     })
@@ -731,7 +796,7 @@ pub(crate) async fn read_rollout_thread_metadata_from_candidate(
         )
     })?;
     Ok(thread.map(|mut thread| {
-        merge_candidate_metadata_into_thread(&mut thread, &candidate, archived);
+        merge_candidate_metadata_into_thread(&mut thread, candidate, archived);
         thread
     }))
 }
@@ -761,13 +826,14 @@ pub(crate) async fn read_rollout_thread_metadata_by_session_id(
     session_id: &str,
 ) -> ApiResult<Option<Value>> {
     for archived in [false, true] {
-        let candidates = list_rollout_candidates_payload(state, profile_id, archived).await?;
-        for candidate in candidates {
+        let candidates =
+            list_rollout_candidates_shared_payload(state, profile_id, archived).await?;
+        for candidate in candidates.iter() {
             if candidate.get("id").and_then(Value::as_str) != Some(session_id) {
                 continue;
             }
             if let Some(thread) =
-                read_rollout_thread_metadata_from_candidate(&candidate, archived).await?
+                read_rollout_thread_metadata_from_candidate(candidate, archived).await?
             {
                 return Ok(Some(thread));
             }

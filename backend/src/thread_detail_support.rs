@@ -1271,7 +1271,17 @@ fn parse_requested_rollout_record(
             .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
     };
     let kind = string_field("type").unwrap_or_default();
-    let deferred_fields: &[&str] = match (record.kind.as_str(), kind.as_str()) {
+    if !is_rollout_detail_record(&record.kind, Some(&kind)) {
+        return Ok(None);
+    }
+    let requested = item_id.is_some_and(|wanted| {
+        string_field("call_id")
+            .or_else(|| string_field("id"))
+            .filter(|id| !id.trim().is_empty())
+            .is_none_or(|id| id == wanted)
+    });
+    let record_type = (record.kind.as_str(), kind.as_str());
+    let deferred_fields: &[&str] = match record_type {
         ("event_msg", "exec_command_end") => {
             &["aggregated_output", "formatted_output", "stdout", "stderr"]
         }
@@ -1297,33 +1307,60 @@ fn parse_requested_rollout_record(
             "citation_results",
             "citationResults",
         ],
-        _ => return parse_rollout_detail_record(line),
+        _ => &[],
     };
-    if item_id.is_some_and(|wanted| {
-        string_field("call_id")
-            .or_else(|| string_field("id"))
-            .filter(|id| !id.trim().is_empty())
-            .is_none_or(|id| id == wanted)
-    }) {
-        return parse_rollout_detail_record(line);
-    }
+
     let mut payload = serde_json::Map::new();
     for (key, raw) in record.payload {
-        if !deferred_fields.contains(&key.as_str()) {
-            payload.insert(key, serde_json::from_str(raw.get())?);
+        if !requested && deferred_fields.contains(&key.as_str()) {
+            continue;
         }
+        let value = match (record_type, key.as_str()) {
+            (("response_item", "reasoning"), "encrypted_content") => continue,
+            (
+                ("response_item", "context_compaction" | "contextCompaction"),
+                "encrypted_content",
+            ) => {
+                // Replay uses field presence to mark the compaction complete.
+                Value::Null
+            }
+            (
+                ("event_msg", "mcp_tool_call_begin" | "mcp_tool_call_end"),
+                "result" | "invocation",
+            ) if !requested => {
+                if !raw.get().starts_with('{') {
+                    continue;
+                }
+                // Deferred MCP calls retain the error and tool name for their row.
+                // Success output and invocation arguments belong to the item detail.
+                let fields: HashMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+                let mut summary = serde_json::Map::new();
+                for (name, field) in fields {
+                    if (key == "result" && name == "Err")
+                        || (key == "invocation" && name != "arguments")
+                    {
+                        summary.insert(name, serde_json::from_str(field.get())?);
+                    }
+                }
+                if key == "result" && summary.is_empty() {
+                    continue;
+                }
+                Value::Object(summary)
+            }
+            _ => serde_json::from_str(raw.get())?,
+        };
+        payload.insert(key, value);
     }
-    Ok(Some(
-        json!({"type": record.kind, "timestamp": record.timestamp, "payload": payload}),
-    ))
+    let mut value = json!({"type": record.kind, "timestamp": record.timestamp});
+    value["payload"] = Value::Object(payload);
+    Ok(Some(value))
 }
 
-fn parse_rollout_detail_record(line: &str) -> serde_json::Result<Option<Value>> {
-    let record: Value = serde_json::from_str(line)?;
-    let relevant = record["type"] == "event_msg"
-        || (record["type"] == "response_item"
+fn is_rollout_detail_record(record_type: &str, payload_type: Option<&str>) -> bool {
+    record_type == "event_msg"
+        || (record_type == "response_item"
             && matches!(
-                record["payload"]["type"].as_str(),
+                payload_type,
                 Some(
                     "function_call"
                         | "custom_tool_call"
@@ -1333,7 +1370,15 @@ fn parse_rollout_detail_record(line: &str) -> serde_json::Result<Option<Value>> 
                         | "context_compaction"
                         | "contextCompaction"
                 )
-            ));
+            ))
+}
+
+fn parse_rollout_detail_record(line: &str) -> serde_json::Result<Option<Value>> {
+    let record: Value = serde_json::from_str(line)?;
+    let relevant = is_rollout_detail_record(
+        record["type"].as_str().unwrap_or_default(),
+        record["payload"]["type"].as_str(),
+    );
     Ok(relevant.then_some(record))
 }
 
@@ -3971,6 +4016,65 @@ fn requested_item_decoding_skips_sibling_outputs_and_merges_commands() {
         assert!(turn["items"][sibling]["result"].is_null());
         assert!(turn["items"][0]["aggregatedOutput"].is_null());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn requested_turn_projects_mcp_bodies_and_opaque_model_records() {
+    let body = "model or tool data".repeat(4096);
+    let invocation = json!({"server":"tools","tool":"lookup","arguments":{"input":body}});
+    let result = json!({"Ok":{"content":[{"text":body}]}});
+    let event = |result: &Value| {
+        json!({
+            "type":"event_msg",
+            "payload":{"type":"mcp_tool_call_end","call_id":"mcp","invocation":invocation,"result":result}
+        })
+        .to_string()
+    };
+    let parse = |row: &str, wanted: Option<&str>| {
+        parse_requested_rollout_record(row, wanted)
+            .unwrap()
+            .unwrap()["payload"]
+            .take()
+    };
+    let row = event(&result);
+    let requested = parse(&row, Some("mcp"));
+    assert_eq!(requested["result"], result);
+    assert_eq!(requested["invocation"], invocation);
+    for wanted in [None, Some("another-command")] {
+        let sibling = parse(&row, wanted);
+        assert!(sibling.get("result").is_none());
+        assert_eq!(
+            sibling["invocation"],
+            json!({"server":"tools","tool":"lookup"})
+        );
+        let item = mcp_tool_call_item_from_rollout_payload(&sibling, "completed");
+        assert_eq!(item["status"], "completed");
+        for error in [Value::Null, json!({"message":"failed"})] {
+            let failed = parse(&event(&json!({"Err":error})), wanted);
+            let item = mcp_tool_call_item_from_rollout_payload(&failed, "completed");
+            assert_eq!(item["status"], "failed");
+            assert_eq!(item["error"], error);
+        }
+    }
+
+    let model_row = |kind: &str| {
+        json!({
+            "type":"response_item",
+            "payload":{"type":kind,"summary":[{"text":"summary"}],"encrypted_content":body}
+        })
+        .to_string()
+    };
+    let reasoning = parse(&model_row("reasoning"), None);
+    assert_eq!(reasoning["summary"], json!([{"text":"summary"}]));
+    assert!(reasoning.get("encrypted_content").is_none());
+    let compaction = parse(&model_row("context_compaction"), None);
+    assert_eq!(compaction.get("encrypted_content"), Some(&Value::Null));
+    assert!(
+        parse_requested_rollout_record(&model_row("message"), None)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(all(unix, test))]

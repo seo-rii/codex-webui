@@ -778,7 +778,21 @@ fn visit_rollout_lines(
     skip_partial: bool,
     mut visit: impl FnMut(&[u8], u64),
 ) -> Result<u64, String> {
-    let mut reader = std::io::BufReader::new(reader.take(range.end - range.start));
+    visit_rollout_lines_while(reader, range, skip_partial, |line, offset| {
+        visit(line, offset);
+        true
+    })
+}
+
+fn visit_rollout_lines_while(
+    reader: impl std::io::Read,
+    range: std::ops::Range<u64>,
+    skip_partial: bool,
+    mut visit: impl FnMut(&[u8], u64) -> bool,
+) -> Result<u64, String> {
+    let bytes = range.end - range.start;
+    let capacity = bytes.min(64 * 1024) as usize;
+    let mut reader = std::io::BufReader::with_capacity(capacity, reader.take(bytes));
     let mut line = Vec::new();
     let first_line = if skip_partial {
         range.start
@@ -793,10 +807,9 @@ fn visit_rollout_lines(
         line.clear();
         let size = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)
             .map_err(|error| format!("failed to read rollout file: {error}"))?;
-        if size == 0 {
+        if size == 0 || !visit(&line, offset) {
             break;
         }
-        visit(&line, offset);
         offset += size as u64;
     }
     Ok(first_line)
@@ -873,18 +886,15 @@ fn requested_turn_range(
     let mut completed = false;
     let mut need_suffix = false;
     let mut call_ids = HashSet::new();
-    visit_rollout_lines(reader, range.clone(), skip_partial, |line, offset| {
-        if need_suffix {
-            return;
-        }
+    visit_rollout_lines_while(reader, range.clone(), skip_partial, |line, offset| {
         if start.is_none()
             && !std::str::from_utf8(line).is_ok_and(|text| text.contains("task_started"))
         {
-            return;
+            return true;
         }
         let Ok(record) = serde_json::from_slice::<RolloutRecordHeader>(line) else {
             need_suffix = start.is_some();
-            return;
+            return !need_suffix;
         };
         let payload = record.payload;
         let started = record.kind == "event_msg" && payload.kind == "task_started";
@@ -893,7 +903,7 @@ fn requested_turn_range(
             if started && selected {
                 start = Some(offset);
             }
-            return;
+            return true;
         }
         if record.kind == "event_msg" && payload.kind == "thread_rolled_back" {
             need_suffix = true;
@@ -918,6 +928,8 @@ fn requested_turn_range(
                 call_ids.insert(id);
             }
         }
+        // The caller replays start..EOF once a later record can modify this turn.
+        !need_suffix
     })?;
     Ok(start.map(|start| LocatedTurnRange {
         bytes: start..if need_suffix {
@@ -4161,6 +4173,27 @@ fn requested_turn_range_handles_late_results_and_rollbacks() {
     ] {
         let log = format!("{log}{late}\n");
         assert_eq!(locate(&log, 0), Some(offset..log.len() as u64));
+    }
+}
+
+#[test]
+fn requested_turn_range_stops_reading_when_full_suffix_is_required() {
+    let start = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#;
+    let before = "not-json\n";
+    let tail = "x".repeat(256 * 1024);
+    for trigger in [
+        r#"{"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}"#,
+        r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"other"}}"#,
+        "malformed",
+    ] {
+        let log = format!("{before}{start}\n{trigger}\n{tail}\n");
+        let mut reader = std::io::Cursor::new(log.as_bytes());
+        let range = requested_turn_range(&mut reader, 0..log.len() as u64, false, "t")
+            .unwrap()
+            .unwrap();
+        assert_eq!(range.bytes, before.len() as u64..log.len() as u64);
+        assert!(!range.independent_and_complete);
+        assert!(reader.position() < log.len() as u64);
     }
 }
 

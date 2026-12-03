@@ -883,7 +883,7 @@ struct LocatedTurnRange {
 // Logical offsets are reusable only for the exact physical file revision. A
 // fresh snapshot is cheap on Unix, including for atomically replaced rollouts.
 #[derive(Clone, PartialEq, Eq)]
-struct TurnRangeRevision {
+pub(crate) struct TurnRangeRevision {
     device: u64,
     inode: u64,
     length: u64,
@@ -891,7 +891,7 @@ struct TurnRangeRevision {
     changed: (i64, i64),
 }
 
-fn turn_range_revision(metadata: &fs::Metadata) -> Option<TurnRangeRevision> {
+pub(crate) fn turn_range_revision(metadata: &fs::Metadata) -> Option<TurnRangeRevision> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2454,7 +2454,8 @@ async fn read_local_rollout_turn_window_with_max(
 ) -> ApiResult<LocalRolloutTurnWindow> {
     tokio::task::spawn_blocking(move || {
         let record_window = rollout_tail_records(&rollout_path, limit, max_bytes, mode)?;
-        let corruption_detected = record_window.corruption_detected;
+        let corruption_detected =
+            record_window.corruption_detected && !record_window.changed_during_read;
         let mut turn_window = build_turn_window_from_rollout_records(record_window, limit);
         if corruption_detected {
             let recovery = inspect_rollout_recovery_file(&rollout_path)

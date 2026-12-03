@@ -1,4 +1,5 @@
 use super::*;
+use crate::thread_detail_support::{TurnRangeRevision, turn_range_revision};
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -264,6 +265,19 @@ fn process_rollout_recovery_reader(
         if decoded.is_some_and(rollout_line_is_semantically_empty) {
             continue;
         }
+        // Diagnosis only needs counts. Avoid allocating or serializing intact records.
+        if recovered.is_none()
+            && decoded.is_some_and(|line| {
+                serde_json::from_str::<serde::de::IgnoredAny>(
+                    line.trim_start_matches('\u{feff}').trim(),
+                )
+                .is_ok()
+            })
+        {
+            total_lines += 1;
+            recoverable_lines += 1;
+            continue;
+        }
         let lossy_decoded;
         let decoded_for_recovery = if let Some(decoded) = decoded {
             decoded
@@ -272,7 +286,9 @@ fn process_rollout_recovery_reader(
             &lossy_decoded
         };
         let normalized = normalize_rollout_line(decoded_for_recovery);
-        if normalized.is_none() && !terminated_with_newline && defer_unterminated_tail {
+        if (!terminated_with_newline && defer_unterminated_tail)
+            && (decoded.is_none() || normalized.is_none())
+        {
             deferred_unterminated_tail = true;
             continue;
         }
@@ -309,14 +325,27 @@ fn process_rollout_recovery_reader(
     ))
 }
 
+#[derive(PartialEq, Eq)]
+struct RolloutRecoveryRevision {
+    length: u64,
+    modified_at: Option<SystemTime>,
+    identity: Option<TurnRangeRevision>,
+}
+
+impl RolloutRecoveryRevision {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            length: metadata.len(),
+            modified_at: metadata.modified().ok(),
+            identity: turn_range_revision(metadata),
+        }
+    }
+}
+
 pub(crate) fn inspect_rollout_recovery_file(
     path: &Path,
 ) -> std::io::Result<RolloutRecoveryInfoPayload> {
-    type RecoveryCacheEntry = (
-        u64,
-        Option<std::time::SystemTime>,
-        RolloutRecoveryInfoPayload,
-    );
+    type RecoveryCacheEntry = (RolloutRecoveryRevision, RolloutRecoveryInfoPayload);
     static RECOVERY_CACHE: std::sync::OnceLock<
         std::sync::Mutex<HashMap<PathBuf, RecoveryCacheEntry>>,
     > = std::sync::OnceLock::new();
@@ -343,28 +372,35 @@ pub(crate) fn inspect_rollout_recovery_file(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let metadata = fs::metadata(path)?;
-    let file_len = metadata.len();
-    let modified_at = metadata.modified().ok();
-    let defer_unterminated_tail = modified_at
+    let revision = RolloutRecoveryRevision::from_metadata(&metadata);
+    let defer_unterminated_tail = revision
+        .modified_at
         .and_then(|modified| modified.elapsed().ok())
         .is_none_or(|age| age < std::time::Duration::from_secs(3));
-    if let Some((_, _, info)) = RECOVERY_CACHE
+    if let Some(info) = RECOVERY_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&cache_key)
-        .filter(|(cached_len, cached_modified, _)| {
-            *cached_len == file_len && *cached_modified == modified_at
-        })
-        .cloned()
+        .filter(|(cached_revision, _)| cached_revision == &revision)
+        .map(|(_, info)| info.clone())
     {
         return Ok(info);
     }
 
     let file = fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
-    let (info, deferred_tail) =
+    let (mut info, deferred_tail) =
         process_rollout_recovery_reader(&mut reader, None, defer_unterminated_tail)?;
+    // A partial read of a changing or replaced file is not evidence of damage.
+    if fs::metadata(path)
+        .ok()
+        .is_none_or(|metadata| RolloutRecoveryRevision::from_metadata(&metadata) != revision)
+    {
+        info.available = false;
+        info.issue = None;
+        return Ok(info);
+    }
     if deferred_tail {
         return Ok(info);
     }
@@ -375,7 +411,7 @@ pub(crate) fn inspect_rollout_recovery_file(
     if cache.len() >= 128 && !cache.contains_key(&cache_key) {
         cache.clear();
     }
-    cache.insert(cache_key, (file_len, modified_at, info.clone()));
+    cache.insert(cache_key, (revision, info.clone()));
     Ok(info)
 }
 
@@ -625,6 +661,46 @@ mod tests {
         assert!(info.available);
         assert_eq!(info.issue.as_deref(), Some("invalidJson"));
         assert_eq!(info.skipped_lines, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_does_not_reuse_corruption_after_an_atomic_replacement() {
+        let directory = std::env::temp_dir().join(format!("rollout-inspection-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("rollout.jsonl");
+        let replacement = directory.join("replacement");
+        let valid = valid_rollout_line();
+        let broken = "x".repeat(valid.len());
+        fs::write(&path, format!("{valid}\n{broken}\n")).unwrap();
+        let first = inspect_rollout_recovery_file(&path).unwrap();
+        assert!(first.available);
+
+        fs::write(&replacement, format!("{valid}\n{valid}\n")).unwrap();
+        fs::File::open(&replacement)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(fs::metadata(&path).unwrap().modified().unwrap()),
+            )
+            .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let changed = inspect_rollout_recovery_file(&path).unwrap();
+        assert!(!changed.available);
+        assert_eq!(changed.issue, None);
+        assert_eq!(changed.recoverable_lines, 2);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovery_defers_a_salvageable_utf8_tail_while_the_writer_is_appending() {
+        let input = format!("{}\n{}", valid_rollout_line(), valid_rollout_line());
+        let mut input = input.into_bytes();
+        input.push(0xe3);
+        let (info, deferred) =
+            process_rollout_recovery_reader(&mut std::io::Cursor::new(input), None, true).unwrap();
+        assert!(deferred);
+        assert!(!info.available);
+        assert_eq!(info.total_lines, 1);
     }
 
     #[test]

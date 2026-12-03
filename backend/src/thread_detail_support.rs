@@ -401,6 +401,29 @@ fn new_rollout_turn(turn_id: String, status: &str, started_at: Option<i64>) -> V
 struct RolloutTurnIndex {
     current: Option<usize>,
     by_id: HashMap<String, usize>,
+    item_indices: Vec<Option<Box<RolloutItemIndex>>>,
+}
+
+#[derive(Default)]
+struct RolloutItemIndex {
+    indexed_len: usize,
+    by_id: HashMap<String, usize>,
+}
+
+impl RolloutItemIndex {
+    fn find(&mut self, items: &[Value], id: &str) -> Option<usize> {
+        // Final-answer and error synthesis can append directly. Index any newly
+        // appended rows before looking up the first occurrence of an ID.
+        for (offset, item) in items[self.indexed_len..].iter().enumerate() {
+            if let Some(id) = item["id"].as_str()
+                && !self.by_id.contains_key(id)
+            {
+                self.by_id.insert(id.to_owned(), self.indexed_len + offset);
+            }
+        }
+        self.indexed_len = items.len();
+        self.by_id.get(id).copied()
+    }
 }
 
 impl RolloutTurnIndex {
@@ -430,6 +453,7 @@ impl RolloutTurnIndex {
         // A generated id can match an older explicit id. Preserve the first match.
         self.by_id.entry(turn_id.clone()).or_insert(index);
         turns.push(new_rollout_turn(turn_id, status, timestamp_ms));
+        self.item_indices.push(None);
         self.current = Some(index);
         index
     }
@@ -446,7 +470,44 @@ impl RolloutTurnIndex {
                 self.by_id.remove(id);
             }
         }
+        self.item_indices.truncate(keep);
         self.current = keep.checked_sub(1);
+    }
+
+    fn item_position(&mut self, turn: usize, items: &[Value], id: &str) -> Option<usize> {
+        if items.len() < 16 {
+            return items
+                .iter()
+                .position(|item| item["id"].as_str() == Some(id));
+        }
+        self.item_indices[turn]
+            .get_or_insert_with(Default::default)
+            .find(items, id)
+    }
+
+    fn push_item(&mut self, turns: &mut [Value], turn: usize, item: Value) {
+        let items = turns[turn]["items"].as_array_mut().unwrap();
+        if let Some(id) = item["id"].as_str().filter(|id| !id.is_empty())
+            && self.item_position(turn, items, id).is_some()
+        {
+            return;
+        }
+        items.push(item);
+    }
+
+    fn update_item(
+        &mut self,
+        turns: &mut [Value],
+        turn: usize,
+        id: &str,
+        update: impl FnOnce(&mut Value),
+    ) -> bool {
+        let items = turns[turn]["items"].as_array_mut().unwrap();
+        let Some(position) = self.item_position(turn, items, id) else {
+            return false;
+        };
+        update(&mut items[position]);
+        true
     }
 
     fn message_target(
@@ -510,34 +571,6 @@ fn confirm_rollout_final(
     items.push(
         json!({"id": fallback_id, "type": "agentMessage", "text": text, "phase": "final_answer"}),
     );
-}
-
-fn push_rollout_item(turn: &mut Value, item: Value) {
-    if let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) {
-        let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-        if !item_id.is_empty()
-            && items
-                .iter()
-                .any(|candidate| candidate.get("id").and_then(Value::as_str) == Some(item_id))
-        {
-            return;
-        }
-        items.push(item);
-    }
-}
-
-fn update_rollout_item(turn: &mut Value, item_id: &str, update: impl FnOnce(&mut Value)) -> bool {
-    let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    let Some(item) = items
-        .iter_mut()
-        .find(|item| item.get("id").and_then(Value::as_str) == Some(item_id))
-    else {
-        return false;
-    };
-    update(item);
-    true
 }
 
 fn parse_function_call_arguments(payload: &Value) -> Value {
@@ -1813,8 +1846,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                         .and_then(Value::as_str)
                         .unwrap_or("turn")
                         .to_string();
-                    push_rollout_item(
-                        &mut turns[index],
+                    turn_index.push_item(
+                        &mut turns,
+                        index,
                         json!({
                             "id": format!("{turn_item_prefix}:user:{record_identity}"),
                             "type": "userMessage",
@@ -1836,8 +1870,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_str)
                     .unwrap_or("turn")
                     .to_string();
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     context_compaction_item_from_rollout_payload(
                         item,
                         format!("{turn_item_prefix}:context-compaction:{record_identity}"),
@@ -1865,14 +1900,16 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .unwrap_or_else(|| {
                         format!("{turn_item_prefix}:context-compaction:{record_identity}")
                     });
-                let updated = update_rollout_item(&mut turns[index], &compaction_id, |existing| {
-                    if let Some(object) = existing.as_object_mut() {
-                        object.insert("status".to_string(), json!("completed"));
-                    }
-                });
+                let updated =
+                    turn_index.update_item(&mut turns, index, &compaction_id, |existing| {
+                        if let Some(object) = existing.as_object_mut() {
+                            object.insert("status".to_string(), json!("completed"));
+                        }
+                    });
                 if !updated {
-                    push_rollout_item(
-                        &mut turns[index],
+                    turn_index.push_item(
+                        &mut turns,
+                        index,
                         context_compaction_item_from_rollout_payload(
                             item,
                             compaction_id,
@@ -1913,8 +1950,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                         .and_then(Value::as_str)
                         .unwrap_or("turn")
                         .to_string();
-                    push_rollout_item(
-                        &mut turns[index],
+                    turn_index.push_item(
+                        &mut turns,
+                        index,
                         json!({
                             "id": format!("{turn_item_prefix}:agent:{record_identity}"),
                             "type": "agentMessage",
@@ -1946,8 +1984,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_str)
                     .unwrap_or("turn")
                     .to_string();
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     web_search_item_from_rollout_payload(
                         payload,
                         format!("{turn_item_prefix}:web-search:{record_identity}"),
@@ -1973,11 +2012,11 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .unwrap_or_default()
                     .to_string();
                 if !item_id.is_empty() {
-                    let updated = update_rollout_item(&mut turns[index], &item_id, |existing| {
+                    let updated = turn_index.update_item(&mut turns, index, &item_id, |existing| {
                         *existing = item.clone();
                     });
                     if !updated {
-                        push_rollout_item(&mut turns[index], item);
+                        turn_index.push_item(&mut turns, index, item);
                     }
                 }
             }
@@ -1988,8 +2027,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_str)
                     .unwrap_or("turn")
                     .to_string();
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     image_generation_item_from_rollout_payload(
                         payload,
                         format!("{turn_item_prefix}:image-generation:{record_identity}"),
@@ -2015,11 +2055,11 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .unwrap_or_default()
                     .to_string();
                 if !item_id.is_empty() {
-                    let updated = update_rollout_item(&mut turns[index], &item_id, |existing| {
+                    let updated = turn_index.update_item(&mut turns, index, &item_id, |existing| {
                         *existing = item.clone();
                     });
                     if !updated {
-                        push_rollout_item(&mut turns[index], item);
+                        turn_index.push_item(&mut turns, index, item);
                     }
                 }
             }
@@ -2030,9 +2070,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_str)
                     .unwrap_or("turn")
                     .to_string();
-                push_rollout_item(
-                    &mut turns[index],
-                    json!({
+                turn_index.push_item(&mut turns, index, json!({
                         "id": payload
                             .get("call_id")
                             .or_else(|| payload.get("id"))
@@ -2057,8 +2095,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 } else {
                     "exitedReviewMode"
                 };
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     review_mode_item_from_rollout_payload(
                         payload,
                         format!("{turn_item_prefix}:{payload_type}:{record_identity}"),
@@ -2103,7 +2142,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
                 // End records sometimes carry just an exit status and output.
                 // Preserve the command and working directory supplied at begin.
-                if !update_rollout_item(&mut turns[index], call_id, |item| {
+                if !turn_index.update_item(&mut turns, index, call_id, |item| {
                     if let Some(object) = item.as_object_mut() {
                         object.extend(
                             command
@@ -2113,14 +2152,15 @@ pub(crate) fn build_turn_window_from_rollout_records(
                         );
                     }
                 }) {
-                    push_rollout_item(&mut turns[index], command);
+                    turn_index.push_item(&mut turns, index, command);
                 }
             }
             ("event_msg", "patch_apply_end") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
                 let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     file_change_item_from_patch_apply_payload(payload),
                 );
             }
@@ -2141,7 +2181,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 if item_id.is_empty() {
                     continue;
                 }
-                let updated = update_rollout_item(&mut turns[index], &item_id, |existing| {
+                let updated = turn_index.update_item(&mut turns, index, &item_id, |existing| {
                     if let (Some(existing), Some(incoming)) =
                         (existing.as_object_mut(), item.as_object())
                     {
@@ -2153,7 +2193,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     }
                 });
                 if !updated {
-                    push_rollout_item(&mut turns[index], item);
+                    turn_index.push_item(&mut turns, index, item);
                 }
             }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
@@ -2162,7 +2202,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 if let Some(call_id) = item.get("id").and_then(Value::as_str) {
                     call_turn_indices.insert(call_id.to_string(), index);
                 }
-                push_rollout_item(&mut turns[index], item);
+                turn_index.push_item(&mut turns, index, item);
             }
             ("response_item", "function_call_output")
             | ("response_item", "custom_tool_call_output") => {
@@ -2170,7 +2210,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     continue;
                 };
                 if let Some(index) = call_turn_indices.get(call_id).copied() {
-                    update_rollout_item(&mut turns[index], call_id, |item| {
+                    turn_index.update_item(&mut turns, index, call_id, |item| {
                         if let Some(object) = item.as_object_mut() {
                             object.insert("status".to_string(), json!("completed"));
                             if let Some(result) = payload
@@ -2207,8 +2247,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_str)
                     .unwrap_or("turn")
                     .to_string();
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     json!({
                         "id": format!("{turn_item_prefix}:reasoning:{record_identity}"),
                         "type": "reasoning",
@@ -2224,8 +2265,9 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     .and_then(Value::as_str)
                     .unwrap_or("turn")
                     .to_string();
-                push_rollout_item(
-                    &mut turns[index],
+                turn_index.push_item(
+                    &mut turns,
+                    index,
                     context_compaction_item_from_rollout_payload(
                         payload,
                         format!("{turn_item_prefix}:context-compaction:{record_identity}"),
@@ -4315,6 +4357,59 @@ fn rollout_index_reuses_removed_ids_and_preserves_record_order() {
     assert_eq!(window.turns[1]["id"], "b");
     assert_eq!(window.turns[1]["items"].as_array().unwrap().len(), 1);
     assert_eq!(window.turns[1]["items"][0]["text"], "third");
+}
+
+#[test]
+fn rollout_item_index_preserves_order_late_results_and_rollback() {
+    let mut records = Vec::new();
+    let mut add = |kind, payload| {
+        records.push(RolloutRecord {
+            absolute_offset: records.len() as u64,
+            value: json!({"type": kind, "payload": payload}),
+        });
+    };
+    let start = |turn| json!({"type":"task_started","turn_id":turn});
+    let command = |id| json!({"type":"function_call","call_id":id,"name":"exec_command","arguments":{"cmd":"pwd"}});
+    let output = |id, text| json!({"type":"function_call_output","call_id":id,"output":text});
+    add("event_msg", start("first"));
+    for id in 0..32 {
+        add("response_item", command(format!("call-{id}")));
+    }
+    add("response_item", command("call-0".into()));
+    add("event_msg", start("discarded"));
+    add("response_item", output("call-0", "late"));
+    for id in 0..32 {
+        add("response_item", command(format!("discarded-{id}")));
+    }
+    add(
+        "event_msg",
+        json!({"type":"thread_rolled_back","num_turns":1}),
+    );
+    add("event_msg", start("discarded"));
+    add("response_item", command("discarded-0".into()));
+    add("response_item", output("discarded-0", "reused"));
+
+    let window = build_turn_window_from_rollout_records(
+        RolloutRecordWindow {
+            records,
+            truncated: false,
+            corruption_detected: false,
+            trailing_incomplete: false,
+            changed_during_read: false,
+            file_size: 0,
+            modified_at_ms: None,
+        },
+        2,
+    );
+    let first = window.turns[0]["items"].as_array().unwrap();
+    assert_eq!(first.len(), 32);
+    assert_eq!(first[0]["id"], "call-0");
+    assert_eq!(first[0]["result"], "late");
+    assert_eq!(first[31]["id"], "call-31");
+    let second = window.turns[1]["items"].as_array().unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["id"], "discarded-0");
+    assert_eq!(second[0]["result"], "reused");
 }
 
 #[test]

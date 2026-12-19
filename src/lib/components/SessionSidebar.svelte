@@ -37,10 +37,12 @@
 
   import { describeUiError } from "$lib/ui-errors";
   import { portal } from "$lib/actions/portal";
+  import { stripAttachmentPreamble } from "$lib/attachments";
   import { activeLocale, localeOptions, localeSignal, updateLocale } from "$lib/i18n";
   import { m } from "$lib/paraglide/messages.js";
   import { getLocale } from "$lib/paraglide/runtime.js";
   import { anchoredPopoverStyle } from "$lib/popover-position";
+  import { getDisplayThreadTitle } from "$lib/session-pages";
   import type { ResolvedTheme, ThemeMode } from "$lib/theme";
   import type {
     AppNotification,
@@ -422,34 +424,8 @@
   }
 
   function displaySessionTitle(session: SessionSummary) {
-    const normalizedName = (session.name ?? "").trim();
-    if (normalizedName && normalizedName !== "New thread" && normalizedName !== m.new_thread()) {
-      return normalizedName;
-    }
-
-    const preview = session.preview.replace(/\s+/g, " ").trim();
-    if (!preview) {
-      return m.new_thread();
-    }
-
-    let candidate =
-      preview.split(/\r?\n/u, 1)[0]?.split(/(?<=[.?!])\s+/u, 1)[0]?.split(/\s[-:|]\s/u, 1)[0]?.trim() ?? preview;
-
-    candidate = candidate
-      .replace(/^[#>*`\-.\d()\[\]\s]+/u, "")
-      .replace(/\s+/g, " ")
-      .replace(
-        /(해줘|해주세요|해 줘|고쳐줘|고쳐 줘|수정해줘|수정해 줘|추가해줘|추가해 줘|구현해줘|구현해 줘|만들어줘|만들어 줘|계속 작업해|계속 진행해|계속해|부탁해|please|can you|could you|help me)\s*$/iu,
-        ""
-      )
-      .replace(/[.?!…。]+$/u, "")
-      .trim();
-
-    if (!candidate) {
-      return preview.length > 60 ? `${preview.slice(0, 60).trimEnd()}...` : preview;
-    }
-
-    return candidate.length > 60 ? `${candidate.slice(0, 60).trimEnd()}...` : candidate;
+    const defaultTitle = m.new_thread();
+    return getDisplayThreadTitle(session.name, () => stripAttachmentPreamble(session.preview ?? ""), defaultTitle) ?? defaultTitle;
   }
 
   function sessionAccountBadgeLabel(session: SessionSummary) {

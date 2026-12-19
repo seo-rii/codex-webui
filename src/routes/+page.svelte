@@ -78,7 +78,15 @@
     sessionCachePersistDelay,
     type SessionCachePersistMode
   } from "$lib/session-cache-policy";
-  import { mergePageByKey, rememberPageProfiles, resolveSessionListPatch } from "$lib/session-pages";
+  import {
+    getDisplayThreadTitle,
+    isHiddenSessionSummary,
+    isPlaceholderThreadTitle,
+    isSubagentSessionSummary,
+    mergePageByKey,
+    rememberPageProfiles,
+    resolveSessionListPatch
+  } from "$lib/session-pages";
   import {
     observeSessionStreamEvent,
     reconcileSessionStreamBoundary,
@@ -329,6 +337,8 @@
   let selectedSessionId = $state<string | null>(null);
   let selectedSessionProfileId = $state<string | null>(null);
   let sessionProfileIdsBySessionId = $state.raw<Record<string, string>>({});
+  // Later live summaries can omit lineage, but a child never becomes a root.
+  const hiddenSessionKeys = new Set<string>();
   let profileMoveDialogSession = $state<SessionSummary | null>(null);
   let profileMoveDialogTargetId = $state("");
   let activeProfileId = $state<string | null>(null);
@@ -1050,58 +1060,6 @@
     return m.new_thread();
   }
 
-  function isPlaceholderThreadTitle(value: string | null | undefined) {
-    const normalized = formatValue(value).trim();
-    return !normalized || normalized === "New thread" || normalized === getDefaultThreadTitle();
-  }
-
-  function inferDisplayThreadTitle(text: string) {
-    const normalized = stripAttachmentPreamble(text).replace(/\s+/g, " ").trim();
-    if (!normalized) {
-      return null;
-    }
-
-    let titleSource = normalized;
-    while (true) {
-      const nextWhitespace = titleSource.search(/\s/u);
-      if (nextWhitespace <= 0) {
-        break;
-      }
-      const token = titleSource.slice(0, nextWhitespace).trim();
-      const commandLike = token.match(/^[$/]([A-Za-z0-9_-]+)$/u);
-      if (!commandLike) {
-        break;
-      }
-      titleSource = titleSource.slice(nextWhitespace).trimStart();
-    }
-
-    let candidate =
-      titleSource.split(/\r?\n/u, 1)[0]?.split(/(?<=[.?!])\s+/u, 1)[0]?.split(/\s[-:|]\s/u, 1)[0]?.trim() ?? titleSource;
-
-    candidate = candidate
-      .replace(/^[#>*`\-.\d()\[\]\s]+/u, "")
-      .replace(/\s+/g, " ")
-      .replace(
-        /(해줘|해주세요|해 줘|고쳐줘|고쳐 줘|수정해줘|수정해 줘|추가해줘|추가해 줘|구현해줘|구현해 줘|만들어줘|만들어 줘|계속 작업해|계속 진행해|계속해|부탁해|please|can you|could you|help me)\s*$/iu,
-        ""
-      )
-      .replace(/[.?!…。]+$/u, "")
-      .trim();
-
-    if (!candidate) {
-      candidate = titleSource;
-    }
-
-    return candidate.length > 60 ? `${candidate.slice(0, 60).trimEnd()}...` : candidate;
-  }
-
-  function getDisplayThreadTitle(name: string | null | undefined, preview: string | null | undefined) {
-    if (!isPlaceholderThreadTitle(name)) {
-      return formatValue(name);
-    }
-    return inferDisplayThreadTitle(formatValue(preview));
-  }
-
   function normalizeSessionSummaryPreviewText(value: unknown) {
     return stripAttachmentPreamble(formatValue(value)).replace(/\s+/g, " ").trim();
   }
@@ -1211,10 +1169,11 @@
     if (!state) {
       return null;
     }
-    if (!isPlaceholderThreadTitle(state.thread.name)) {
-      return formatValue(state.thread.name);
-    }
-    return inferDisplayThreadTitle(deriveConversationSummaryPreview(state.thread.preview, state.thread.turns));
+    return getDisplayThreadTitle(
+      state.thread.name,
+      () => deriveConversationSummaryPreview(state.thread.preview, state.thread.turns),
+      getDefaultThreadTitle()
+    );
   }
 
   function readLocalSendOnEnterPreference() {
@@ -1601,7 +1560,7 @@
     const draftAttachmentSnapshot = [...draftAttachments];
     const draftTitleSnapshot = titleDraft.trim();
     const draftSelectedSkillsSnapshot = [...draftSelectedSkills];
-    const nextTitle = draftTitleSnapshot && !isPlaceholderThreadTitle(draftTitleSnapshot) ? draftTitleSnapshot : null;
+    const nextTitle = draftTitleSnapshot && !isPlaceholderThreadTitle(draftTitleSnapshot, getDefaultThreadTitle()) ? draftTitleSnapshot : null;
 
     const created = await api.createSession(draftState.preferences, nextTitle, draftSelectedSkillsSnapshot);
     upsertSessionSummary(created);
@@ -5099,11 +5058,12 @@
 
   function mergeSessionPage(payload: SessionListPayload, pinnedSession: SessionSummary | null, append = false) {
     const visiblePayloadSessions = reuseUnchangedSessionSummaries(
-      payload.sessions.filter((session) => !isSubagentSessionSummary(session)),
+      payload.sessions.filter((session) => !isHiddenSession(session)),
       payload.summaryVersions
     );
     sessionProfileIdsBySessionId = rememberPageProfiles(sessionProfileIdsBySessionId, visiblePayloadSessions);
-    const deduped = mergePageByKey(append ? sessions : [], visiblePayloadSessions, sessionSummaryKey);
+    const previous = append ? sessions.filter((session) => !isHiddenSession(session)) : [];
+    const deduped = mergePageByKey(previous, visiblePayloadSessions, sessionSummaryKey);
 
     if (
       shouldPinSession(pinnedSession) &&
@@ -5134,7 +5094,7 @@
 
   function applySessionListPatch(payload: SessionListPatchPayload, pinnedSession: SessionSummary | null) {
     const patch = payload.patch;
-    const pageSessions = resolveSessionListPatch(sessions, patch, isSubagentSessionSummary);
+    const pageSessions = resolveSessionListPatch(sessions, patch, isHiddenSession);
     if (!pageSessions) return false;
 
     const computedHash = buildSessionListStateHash(patch.sessionIds, patch.nextCursor, patch.summaryVersions);
@@ -5165,10 +5125,16 @@
     return true;
   }
 
+  function isHiddenSession(session: SessionSummary) {
+    const key = sessionStateKey(session.id, session.profileId ?? sessionProfileIdsBySessionId[session.id] ?? activeProfileId);
+    if (isHiddenSessionSummary(session)) hiddenSessionKeys.add(key);
+    return hiddenSessionKeys.has(key);
+  }
+
   function shouldPinSession(session: SessionSummary | null) {
     return Boolean(
       session &&
-        !isSubagentSessionSummary(session) &&
+        !isHiddenSession(session) &&
         !sessionSearchQuery.trim() &&
         session.archived === showArchivedSessions &&
         matchesSessionSummaryFilter(session, sessionFilter)
@@ -5178,7 +5144,7 @@
   function upsertSessionSummary(summary: SessionSummary, cacheDirty = true) {
     const enrichedSummary = enrichSessionSummaryContext(summary);
     rememberSessionProfile(enrichedSummary);
-    if (isSubagentSessionSummary(enrichedSummary)) {
+    if (isHiddenSession(enrichedSummary)) {
       setSessionsStable(sessions.filter((session) => sessionSummaryKey(session) !== sessionSummaryKey(enrichedSummary)));
       if (cacheDirty) {
         sessionListCacheVersion = null;
@@ -5203,7 +5169,7 @@
   function applySessionSummaryUpdate(summary: SessionSummary) {
     const enrichedSummary = enrichSessionSummaryContext(summary);
     rememberSessionProfile(enrichedSummary);
-    if (isSubagentSessionSummary(enrichedSummary)) {
+    if (isHiddenSession(enrichedSummary)) {
       const nextSessions = sessions.filter((session) => sessionSummaryKey(session) !== sessionSummaryKey(enrichedSummary));
       if (nextSessions.length !== sessions.length) {
         setSessionsStable(nextSessions);
@@ -5281,7 +5247,7 @@
       profileCodexHome: selectedSessionSummary?.profileCodexHome ?? existingSummary?.profileCodexHome ?? summaryProfile?.codexHome ?? null,
       accountEmail: selectedSessionSummary?.accountEmail ?? existingSummary?.accountEmail ?? null,
       accountType: selectedSessionSummary?.accountType ?? existingSummary?.accountType ?? null,
-      name: getDisplayThreadTitle(state.thread.name, preview),
+      name: getDisplayThreadTitle(state.thread.name, preview, getDefaultThreadTitle()),
       preview,
       queueCount: state.queue.items.length,
       highlight: selectedSessionSummary?.highlight ?? null,
@@ -5300,12 +5266,6 @@
       agentRole: state.thread.agentRole,
       preferences: state.preferences
     };
-  }
-
-  function isSubagentSessionSummary(
-    session: Pick<SessionSummary, "isSubagent" | "agentNickname" | "agentRole"> | null | undefined
-  ) {
-    return Boolean(session?.isSubagent || (session?.agentNickname ?? "").trim() || (session?.agentRole ?? "").trim());
   }
 
   function applyAccountState(payload: { account: Record<string, unknown>; requiresOpenaiAuth: boolean }) {
@@ -5778,6 +5738,7 @@
     selectedSessionId = null;
     selectedSessionProfileId = null;
     sessionProfileIdsBySessionId = {};
+    hiddenSessionKeys.clear();
     sessionDetailCacheVersion = null;
     sessionDetailStateHash = null;
     sessionDetailMetadataVersion = null;
@@ -6992,6 +6953,7 @@
     replaceTranscriptWindow = false
   ) {
     const scopeKey = sessionStateKey(sessionId, profileId);
+    if (isHiddenSessionSummary(detail.thread)) hiddenSessionKeys.add(scopeKey);
     const pendingEventsBeforeFlush = pendingSessionEvents[scopeKey] ?? [];
     const hadPendingQueueUpdate = flushPendingEvents && pendingEventsBeforeFlush.some(isQueueUpdatedEvent);
     const currentConversation = conversation;
@@ -7633,11 +7595,18 @@
             ...statusReconciledConversation,
             thread: {
               ...statusReconciledConversation.thread,
-              name: summary.name ?? statusReconciledConversation.thread.name,
-              preview: summary.preview ?? statusReconciledConversation.thread.preview,
+              name: summary.name?.trim() ? summary.name : statusReconciledConversation.thread.name,
+              preview: summary.preview?.trim() ? summary.preview : statusReconciledConversation.thread.preview,
+              isSubagent: statusReconciledConversation.thread.isSubagent || isSubagentSessionSummary(summary),
               updatedAt: summaryIsNewer ? summary.updatedAt : statusReconciledConversation.thread.updatedAt,
               status: nextStatus
             }
+          };
+          summaryForList = {
+            ...summaryForList,
+            name: conversation.thread.name,
+            preview: conversation.thread.preview,
+            isSubagent: conversation.thread.isSubagent
           };
           markConversationCacheDirty();
           if (summaryIsNewer || !isLiveConversationStatus(nextStatus)) {

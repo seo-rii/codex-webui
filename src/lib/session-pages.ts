@@ -1,5 +1,73 @@
 import type { SessionListPatchPayload, SessionSummary } from "./types";
 
+type SessionLineage = Partial<Pick<SessionSummary, "isSubagent" | "agentNickname" | "agentRole">> & {
+  parentThreadId?: string | null;
+  parent_thread_id?: string | null;
+  attachedToThreadId?: string | null;
+  attached_to_thread_id?: string | null;
+  ephemeral?: boolean;
+  source?: unknown;
+};
+
+export function isSubagentSessionSummary(session: SessionLineage | null | undefined) {
+  if (!session) return false;
+  const { source } = session;
+  return Boolean(
+    session.isSubagent === true ||
+    session.agentNickname?.trim() ||
+    session.agentRole?.trim() ||
+    session.parentThreadId?.trim() ||
+    session.parent_thread_id?.trim() ||
+    (source && typeof source === "object" && "subAgent" in source && source.subAgent) ||
+    (source && typeof source === "object" && "subagent" in source && source.subagent) ||
+    (typeof source === "string" && /^subAgent(?:Review|Compact|ThreadSpawn|Other|_.*)?$/i.test(source))
+  );
+}
+
+// Attached threads have an owner independent of fork or subagent lineage.
+export function isHiddenSessionSummary(session: SessionLineage | null | undefined) {
+  const source = session?.source;
+  return isSubagentSessionSummary(session) || session?.ephemeral === true || Boolean(
+    session?.attachedToThreadId?.trim() || session?.attached_to_thread_id?.trim() ||
+    (source && typeof source === "object" && "internal" in source && source.internal) ||
+    (typeof source === "string" && /^(?:exec|internal_.*|memory_consolidation)$/i.test(source))
+  );
+}
+
+export function isPlaceholderThreadTitle(value: string | null | undefined, defaultTitle: string) {
+  const name = value?.trim();
+  return !name || name === "New thread" || name === defaultTitle;
+}
+
+export function inferDisplayThreadTitle(text: string) {
+  let source = text.replace(/\s+/g, " ").trim();
+  if (!source) return null;
+
+  // Ignore leading slash commands and skill names if a prompt follows them.
+  source = source.replace(/^(?:[$/][A-Za-z0-9_-]+ )+/u, "");
+  const candidate = source.split(/(?<=[.?!])\s+|\s[-:|]\s/u, 1)[0]
+    .replace(/^[#>*`\-.\d()\[\]\s]+/u, "")
+    .replace(
+      /(해줘|해주세요|해 줘|고쳐줘|고쳐 줘|수정해줘|수정해 줘|추가해줘|추가해 줘|구현해줘|구현해 줘|만들어줘|만들어 줘|계속 작업해|계속 진행해|계속해|부탁해|please|can you|could you|help me)\s*$/iu,
+      ""
+    )
+    .replace(/[.?!…。]+$/u, "")
+    .trim() || source;
+  return candidate.length > 60 ? `${candidate.slice(0, 60).trimEnd()}...` : candidate;
+}
+
+export function getDisplayThreadTitle(
+  name: string | null | undefined,
+  preview: string | null | undefined | (() => string | null | undefined),
+  defaultTitle: string
+) {
+  const explicitTitle = isPlaceholderThreadTitle(name, defaultTitle) ? null : name?.trim() ?? null;
+  // A literal "New session" may be user-entered. Only substitute a useful preview for display.
+  if (explicitTitle && !/^new session$/i.test(explicitTitle)) return explicitTitle;
+  const text = typeof preview === "function" ? preview() : preview;
+  return inferDisplayThreadTitle(text ?? "") ?? explicitTitle;
+}
+
 // Preserve the first occurrence and the original references across page boundaries.
 export function mergePageByKey<T>(first: T[], second: T[], key: (item: T) => string) {
   const result: T[] = [];
@@ -44,7 +112,8 @@ export function resolveSessionListPatch(
   for (const session of patch.upserts) {
     if (seen.has(session.id)) return null;
     seen.add(session.id);
-    if (!isHidden(session)) byId.set(session.id, session);
+    if (isHidden(session)) byId.delete(session.id);
+    else byId.set(session.id, session);
   }
   seen.clear();
   const ordered: SessionSummary[] = [];

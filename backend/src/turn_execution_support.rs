@@ -608,38 +608,24 @@ fn parse_language_bridge_translation_response(
     Some((english, language))
 }
 
+fn final_response_index(turn: &Value) -> Option<usize> {
+    // Some turn/completed notifications omit the status.
+    final_agent_index(
+        turn,
+        turn["status"].as_str().unwrap_or("completed"),
+        turn["items"].as_array()?,
+    )
+}
+
 fn extract_agent_message_item_from_turn(turn: &Value) -> Option<(String, String)> {
-    let turn_id = turn
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("turn")
-        .to_string();
-    let items = turn.get("items").and_then(Value::as_array)?;
-    for (item_index, item) in items.iter().enumerate().rev() {
-        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        if !matches!(
-            item_type,
-            "agentMessage" | "assistantMessage" | "agent_message" | "assistant_message"
-        ) {
-            continue;
-        }
-        let Some(text) = item
-            .get("text")
-            .or_else(|| item.get("message"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            continue;
-        };
-        let item_id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{turn_id}:item:{item_index}"));
-        return Some((item_id, text.to_string()));
-    }
-    None
+    let index = final_response_index(turn)?;
+    let item = &turn["items"][index];
+    let text = agent_message_text(item)?;
+    let item_id = item["id"].as_str().map(str::to_owned).unwrap_or_else(|| {
+        let turn_id = turn["id"].as_str().unwrap_or("turn");
+        format!("{turn_id}:item:{index}")
+    });
+    Some((item_id, text.trim().to_owned()))
 }
 
 fn extract_agent_message_text(thread: &Value) -> Option<String> {
@@ -1306,59 +1292,67 @@ pub(crate) async fn apply_language_bridge_translations_to_turns(
     session_id: &str,
     turns: &mut [Value],
 ) -> ApiResult<()> {
-    let translations = with_ui_state_read(state, profile_id, |ui_state| {
-        Ok(ui_state
-            .get("languageBridgeByThreadId")
-            .and_then(Value::as_object)
-            .and_then(|entries| entries.get(session_id))
-            .and_then(|entry| entry.get("translationsByItemId"))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default())
+    with_ui_state_read(state, profile_id, |ui_state| {
+        if let Some(translations) =
+            ui_state["languageBridgeByThreadId"][session_id]["translationsByItemId"].as_object()
+        {
+            apply_saved_response_translations(turns, translations);
+        }
+        Ok(())
     })
-    .await?;
-    if translations.is_empty() {
-        return Ok(());
-    }
+    .await
+}
 
-    for turn in turns {
-        let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for item in items {
-            let Some(item_id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
-                continue;
-            };
-            let Some(translation) = translations.get(&item_id).and_then(Value::as_object) else {
-                continue;
-            };
-            let Some(translated_text) = translation.get("text").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(item_object) = item.as_object_mut() else {
-                continue;
-            };
-            let current_text = item_object
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if !current_text.is_empty() && current_text != translated_text {
-                item_object
-                    .entry("originalText".to_string())
-                    .or_insert_with(|| Value::String(current_text));
-            }
-            item_object.insert(
-                "text".to_string(),
-                Value::String(translated_text.to_string()),
-            );
-            item_object.insert("languageBridgeTranslated".to_string(), Value::Bool(true));
-            if let Some(language) = translation.get("language").cloned() {
-                item_object.insert("languageBridgeOutputLanguage".to_string(), language);
-            }
+fn apply_saved_response_translations(
+    turns: &mut [Value],
+    translations: &serde_json::Map<String, Value>,
+) {
+    // Replay may assign a byte-offset ID. Index borrowed records once and require
+    // both the same turn and the same original answer, even for a reused item ID.
+    let mut by_turn = HashMap::<&str, Vec<(&str, &Value)>>::new();
+    for (id, translation) in translations {
+        if let Some(turn_id) = translation["turnId"].as_str() {
+            by_turn.entry(turn_id).or_default().push((id, translation));
         }
     }
-    Ok(())
+    for turn in turns {
+        let Some(candidates) = turn["id"].as_str().and_then(|id| by_turn.get(id)) else {
+            continue;
+        };
+        let Some(index) = final_response_index(turn) else {
+            continue;
+        };
+        let item = &turn["items"][index];
+        let Some(original) = agent_message_text(item) else {
+            continue;
+        };
+        let Some((_, translation)) = candidates
+            .iter()
+            .filter(|(_, entry)| entry["originalText"].as_str() == Some(original.trim()))
+            .max_by_key(|(id, entry)| {
+                (
+                    item["id"].as_str() == Some(*id),
+                    entry["updatedAt"].as_u64(),
+                )
+            })
+        else {
+            continue;
+        };
+        let Some(text) = translation["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            continue;
+        };
+        let original = original.into_owned();
+        let item = &mut turn["items"][index];
+        item["originalText"] = Value::String(original);
+        item["text"] = Value::String(text.to_owned());
+        item["languageBridgeTranslated"] = Value::Bool(true);
+        if let Some(language) = translation.get("language") {
+            item["languageBridgeOutputLanguage"] = language.clone();
+        }
+    }
 }
 
 pub(crate) async fn spawn_language_bridge_response_translation_for_completed_turn(
@@ -2630,4 +2624,43 @@ pub(crate) async fn steer_turn_payload(
         "ok": true,
         "turnId": active_turn_id
     }))
+}
+
+#[test]
+fn language_bridge_translates_only_the_final_response_across_replay_ids() {
+    let mut turn = json!({"id":"t", "status":"completed", "items":[
+        {"type":"assistantMessage", "id":"t:agent:42", "phase":"final_answer", "text":"Done"},
+        {"type":"agentMessage", "id":"update", "phase":"commentary", "text":"Done"},
+        {"type":"agentMessage", "id":"last", "phase":"commentary", "text":"Progress"}
+    ]});
+    assert_eq!(
+        extract_agent_message_item_from_turn(&turn),
+        Some(("t:agent:42".into(), "Done".into()))
+    );
+    let translations = json!({
+        "native":{"turnId":"t","originalText":"Done","text":"완료","language":"Korean"}
+    });
+    apply_saved_response_translations(
+        std::slice::from_mut(&mut turn),
+        translations.as_object().unwrap(),
+    );
+    let items = &turn["items"];
+    assert_eq!(items[0]["text"], "완료");
+    assert_eq!(items[0]["originalText"], "Done");
+    assert_eq!(items[0]["languageBridgeTranslated"], true);
+    assert_eq!(items[0]["languageBridgeOutputLanguage"], "Korean");
+    assert_eq!(items[1]["text"], "Done");
+    assert_eq!(items[2]["text"], "Progress");
+}
+
+#[test]
+fn language_bridge_rejects_stale_translations_even_for_matching_item_ids() {
+    let mut turns = [
+        json!({"id":"other","status":"completed","items":[{"type":"agentMessage","id":"native","text":"Done"}]}),
+        json!({"id":"t","status":"completed","items":[{"type":"agentMessage","id":"native","text":"Revised"}]}),
+    ];
+    let original = turns.clone();
+    let translations = json!({"native":{"turnId":"t","originalText":"Done","text":"완료"}});
+    apply_saved_response_translations(&mut turns, translations.as_object().unwrap());
+    assert_eq!(turns, original);
 }

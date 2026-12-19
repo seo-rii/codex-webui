@@ -98,6 +98,37 @@ fn generated_title_metadata_wins_over_full_first_message_fallback() {
 }
 
 #[test]
+fn final_reply_ignores_empty_placeholders_and_only_falls_back_on_success() {
+    let mut turn = json!({"id":"native","status":"completed","items":[
+        {"id":"note","type":"agent_message","phase":"commentary","message":"working"},
+        {"id":"reply","type":"assistantMessage","phase":"commentary","text":"answer"},
+        {"id":"empty","type":"agentMessage","phase":"final_answer","text":" \n "},
+    ]});
+    let compact = |turn: &Value| {
+        summarize_session_turn_for_detail_payload(turn, 0, SessionTurnDetailMode::Collapsed)
+    };
+    let summary = compact(&turn);
+    assert_eq!(summary["items"][0]["id"], "reply");
+    assert_eq!(summary["hiddenItemCount"], 1);
+    for status in ["inProgress", "failed", "interrupted", "cancelled"] {
+        turn["status"] = json!(status);
+        assert_eq!(compact(&turn)["items"], json!([]));
+    }
+    turn["status"] = json!("completed");
+    turn["error"] = json!({"message":"failed"});
+    assert_eq!(compact(&turn)["items"], json!([]));
+    turn["error"] = Value::Null;
+    turn["completionInferred"] = json!(true);
+    assert_eq!(compact(&turn)["items"], json!([]));
+    turn["items"][0]["phase"] = json!("finalAnswer");
+    assert_eq!(compact(&turn)["items"][0]["id"], "note");
+    assert_eq!(compact(&turn)["items"][0]["text"], "working");
+    turn["items"][2]["content"] =
+        json!([{"type":"text","text":"one"},{"type":"text","text":"two"}]);
+    assert_eq!(compact(&turn)["items"][0]["text"], "one\n\ntwo");
+}
+
+#[test]
 fn completed_turn_summary_hides_tool_items_until_expanded() {
     let summarized = summarize_session_turn_for_detail_payload(
         &json!({
@@ -5594,6 +5625,146 @@ async fn truncated_local_session_detail_exposes_idle_history_state() {
         Some(1)
     );
 
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_reply_survives_late_work_expansion_and_completion_refresh() {
+    let sandbox = unique_test_dir("final-reply-replay");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    let session = "019df000-0000-7000-8000-000000000827";
+    write_rollout_fixture(
+        &codex_home,
+        false,
+        "2026/04/24",
+        "2026-04-24T01-00-00",
+        session,
+        &workspace,
+        "request",
+        &[
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"A answer"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"A stale"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"A answer"}}"#,
+            &json!({"type":"response_item","payload":{"type":"reasoning","encrypted_content":"x".repeat(550_000)}}).to_string(),
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"B progress"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"mcp_tool_call_end","turn_id":"a","call_id":"late"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"B answer"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"b","last_agent_message":null}}"#,
+        ],
+        None,
+    );
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], codex_home);
+    let detail = session_detail_payload(&state, "default", session, 2)
+        .await
+        .unwrap();
+    let latest =
+        session_latest_completed_turn_payload(&state, "default", session, None, None, None)
+            .await
+            .unwrap();
+    assert_eq!(latest["turnId"], "b");
+    assert_eq!(latest["turn"]["items"][0]["text"], "B answer");
+    for (index, id, answer) in [(0, "a", "A answer"), (1, "b", "B answer")] {
+        let summary = &detail["thread"]["turns"][index];
+        assert_eq!(summary["id"], id);
+        assert_eq!(summary["items"][0]["text"], answer);
+        let expanded = session_turn_payload(&state, "default", session, id)
+            .await
+            .unwrap();
+        let compact = summarize_session_turn_for_detail_payload(
+            &expanded["turn"],
+            index,
+            SessionTurnDetailMode::Collapsed,
+        );
+        assert_eq!(compact["items"], summary["items"]);
+        assert_eq!(compact["hiddenItemCount"], summary["hiddenItemCount"]);
+        let tail =
+            session_latest_completed_turn_payload(&state, "default", session, Some(id), None, None)
+                .await
+                .unwrap();
+        assert_eq!(tail["settled"], true);
+        assert_eq!(tail["turn"]["items"][0]["text"], answer);
+        if id == "b" {
+            assert!(tail["turn"]["items"][0]["completionLineage"].is_null());
+        } else {
+            let version = tail["completionVersion"].as_str().unwrap();
+            with_ui_state_write(&state, "default", |ui| {
+                ui["languageBridgeByThreadId"][session]["translationsByItemId"]["native"] = json!({
+                    "turnId": id, "originalText": answer, "text": "A 번역", "language": "Korean"
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+            let translated = session_latest_completed_turn_payload(
+                &state,
+                "default",
+                session,
+                Some(id),
+                None,
+                Some(version),
+            )
+            .await
+            .unwrap();
+            assert_ne!(translated["completionVersion"], version);
+            let reply = &translated["turn"]["items"][0];
+            assert_eq!(reply["text"], "A 번역");
+            assert_eq!(reply["originalText"], answer);
+            assert_eq!(
+                reply["completionLineage"],
+                tail["turn"]["items"][0]["completionLineage"]
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_reply_is_retained_when_native_read_settles_an_active_rollout() {
+    let sandbox = unique_test_dir("final-reply-reconcile");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    let session = "019df000-0000-7000-8000-000000000828";
+    write_rollout_fixture(
+        &codex_home,
+        false,
+        "2026/04/24",
+        "2026-04-24T01-00-00",
+        session,
+        &workspace,
+        "request",
+        &[
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"question"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"progress"}}"#,
+        ],
+        None,
+    );
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], codex_home);
+    app_server_client(&state, "default").await.unwrap().request(
+        "thread/seed",
+        json!({"thread":{"id":session,"status":"idle","turns":[
+            {"id":"t","status":"completed","items":[
+                {"id":"reply","type":"agentMessage","phase":"final_answer","text":"native answer"}
+            ]},
+            {"id":"different","status":"completed","items":[
+                {"id":"other","type":"agentMessage","phase":"final_answer","text":"unrelated"}
+            ]}
+        ]}}),
+    ).await.unwrap();
+    let detail = session_detail_payload(&state, "default", session, 1)
+        .await
+        .unwrap();
+    let turn = &detail["thread"]["turns"][0];
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["items"][0]["text"], "question");
+    assert_eq!(turn["items"][1]["text"], "native answer");
+    assert_eq!(turn["hiddenItemCount"], 1);
+    assert!(turn["completionInferred"].is_null());
     let _ = fs::remove_dir_all(sandbox);
 }
 

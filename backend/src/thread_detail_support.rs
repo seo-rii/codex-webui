@@ -119,6 +119,63 @@ fn detail_item_type(item: &Value) -> &str {
     )
 }
 
+pub(crate) fn agent_message_text(item: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    fn text_field<'a>(value: &'a Value, fields: &[&str]) -> Option<&'a str> {
+        std::iter::once(value)
+            .chain(fields.iter().map(|key| &value[*key]))
+            .filter_map(Value::as_str)
+            .find(|text| !text.trim().is_empty())
+    }
+    if let Some(text) = text_field(item, &["text", "message", "value"]) {
+        return Some(text.into());
+    }
+    let mut parts = item["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|part| text_field(part, &["text", "content", "value"]));
+    let mut text = std::borrow::Cow::Borrowed(parts.next()?);
+    for part in parts {
+        text.to_mut().push_str("\n\n");
+        text.to_mut().push_str(part);
+    }
+    Some(text)
+}
+
+pub(crate) fn final_agent_index(turn: &Value, status: &str, items: &[Value]) -> Option<usize> {
+    let successful = matches!(status, "completed" | "done" | "success");
+    let terminal = successful
+        || matches!(
+            status,
+            "failed"
+                | "error"
+                | "systemError"
+                | "interrupted"
+                | "cancelled"
+                | "canceled"
+                | "aborted"
+        );
+    // Some completed legacy turns label every message as commentary. A status
+    // inferred from inactivity alone cannot distinguish progress from an answer.
+    let allow_commentary =
+        successful && turn["error"].is_null() && turn["completionInferred"] != true;
+    let mut legacy = None;
+    let mut commentary = None;
+    for (index, item) in items.iter().enumerate().rev() {
+        if detail_item_type(item) != "agentMessage" || agent_message_text(item).is_none() {
+            continue;
+        }
+        match item["phase"].as_str() {
+            Some("final_answer" | "finalAnswer") => return Some(index),
+            None | Some("") if terminal && legacy.is_none() => legacy = Some(index),
+            Some("commentary") if allow_commentary && commentary.is_none() => {
+                commentary = Some(index)
+            }
+            _ => {}
+        }
+    }
+    legacy.or(commentary)
+}
+
 pub(crate) fn summarize_session_turn_for_detail_payload(
     turn: &Value,
     turn_index: usize,
@@ -146,32 +203,7 @@ pub(crate) fn summarize_session_turn_for_detail_payload(
 
     let collapsed = detail_mode == SessionTurnDetailMode::Collapsed;
     let final_index = collapsed
-        .then(|| {
-            let terminal = matches!(
-                turn_status.as_str(),
-                "completed"
-                    | "done"
-                    | "success"
-                    | "failed"
-                    | "error"
-                    | "systemError"
-                    | "interrupted"
-                    | "cancelled"
-                    | "canceled"
-                    | "aborted"
-            );
-            let mut legacy = None;
-            for (index, item) in items.iter().enumerate().rev() {
-                if detail_item_type(item) == "agentMessage" {
-                    match item.get("phase").and_then(Value::as_str) {
-                        Some("final_answer" | "finalAnswer") => return Some(index),
-                        None | Some("") if terminal && legacy.is_none() => legacy = Some(index),
-                        _ => {}
-                    }
-                }
-            }
-            legacy
-        })
+        .then(|| final_agent_index(turn, &turn_status, items))
         .flatten();
     let mut hidden_item_count = if collapsed {
         turn.get("hiddenItemCount")
@@ -188,6 +220,17 @@ pub(crate) fn summarize_session_turn_for_detail_payload(
             if is_internal_session_item_type(item_type) {
                 return None;
             }
+            // Native snapshots can carry message/content instead of text. An
+            // empty streaming placeholder is neither an answer nor hidden work.
+            let fallback_text = if item_type == "agentMessage"
+                && item["text"]
+                    .as_str()
+                    .is_none_or(|text| text.trim().is_empty())
+            {
+                Some(agent_message_text(item)?)
+            } else {
+                None
+            };
             if collapsed && item_type != "userMessage" && final_index != Some(item_index) {
                 hidden_item_count += 1;
                 return None;
@@ -201,6 +244,9 @@ pub(crate) fn summarize_session_turn_for_detail_payload(
                 ));
             }
             let mut normalized = normalize_session_item_payload(item, &turn_id, item_index);
+            if let Some(text) = fallback_text {
+                normalized["text"] = Value::String(text.into_owned());
+            }
             if item_type == "imageGeneration" {
                 if let Some(result_len) = normalized
                     .get("result")
@@ -270,7 +316,7 @@ fn summarize_completed_turn_tail_payload(turn: &Value, turn_index: usize) -> Val
     let turn_id = summarized["id"].as_str().unwrap_or("turn").to_owned();
     if let Some(items) = summarized["items"].as_array_mut() {
         for item in items {
-            if item["type"] == "agentMessage" {
+            if item["type"] == "agentMessage" && item["phase"] != "commentary" {
                 let content_version = payload_cache_version(&json!({
                     "turnId": turn_id,
                     "type": "agentMessage",
@@ -452,7 +498,11 @@ impl RolloutTurnIndex {
         let index = turns.len();
         // A generated id can match an older explicit id. Preserve the first match.
         self.by_id.entry(turn_id.clone()).or_insert(index);
-        turns.push(new_rollout_turn(turn_id, status, timestamp_ms));
+        let mut turn = new_rollout_turn(turn_id, status, timestamp_ms);
+        if status == "completed" {
+            turn["completionInferred"] = json!(true);
+        }
+        turns.push(turn);
         self.item_indices.push(None);
         self.current = Some(index);
         index
@@ -510,7 +560,7 @@ impl RolloutTurnIndex {
         true
     }
 
-    fn message_target(
+    fn item_target(
         &mut self,
         turns: &mut Vec<Value>,
         turn_id: Option<&str>,
@@ -518,7 +568,7 @@ impl RolloutTurnIndex {
     ) -> usize {
         let current = self.current;
         let index = self.ensure(turns, turn_id, timestamp_ms);
-        // An explicitly addressed message can arrive after the next task starts.
+        // A scoped message or tool result can arrive after the next task starts.
         self.current = current.or(Some(index));
         index
     }
@@ -539,38 +589,47 @@ struct PendingRolloutFinal {
     source: RolloutFinalSource,
 }
 
+#[derive(Default)]
+struct RolloutFinals {
+    pending: Vec<PendingRolloutFinal>,
+    confirmed: Option<usize>,
+}
+
 // The model response, agent event and task completion can report the same
-// answer in either order. Keep the first item's ID and its position in history.
+// answer in any order. Keep the first item's ID so refreshes can merge it.
 fn confirm_rollout_final(
     turn: &mut serde_json::Map<String, Value>,
     text: &str,
     fallback_id: String,
     source: RolloutFinalSource,
-    pending: &mut Vec<PendingRolloutFinal>,
+    finals: &mut RolloutFinals,
 ) {
     let Some(items) = turn.get_mut("items").and_then(Value::as_array_mut) else {
         return;
     };
-    if let Some(index) = items.iter().rposition(|item| {
+    let index = if let Some(index) = items.iter().rposition(|item| {
         item["type"] == "agentMessage"
             && rollout_phase_can_confirm_final(item["phase"].as_str())
             && item["text"].as_str() == Some(text)
     }) {
         items[index]["phase"] = json!("final_answer");
         if matches!(source, RolloutFinalSource::ModelMessage)
-            && let Some(entry) = pending.iter_mut().find(|entry| entry.index == index)
+            && let Some(entry) = finals.pending.iter_mut().find(|entry| entry.index == index)
         {
             entry.source = source;
         }
-        return;
+        index
+    } else {
+        let index = items.len();
+        finals.pending.push(PendingRolloutFinal { index, source });
+        items.push(
+            json!({"id": fallback_id, "type": "agentMessage", "text": text, "phase": "final_answer"}),
+        );
+        index
+    };
+    if matches!(source, RolloutFinalSource::TaskComplete) {
+        finals.confirmed = Some(index);
     }
-    pending.push(PendingRolloutFinal {
-        index: items.len(),
-        source,
-    });
-    items.push(
-        json!({"id": fallback_id, "type": "agentMessage", "text": text, "phase": "final_answer"}),
-    );
 }
 
 fn parse_function_call_arguments(payload: &Value) -> Value {
@@ -1670,7 +1729,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
     let mut turn_index = RolloutTurnIndex::default();
     let mut call_turn_indices: HashMap<String, usize> = HashMap::new();
     let mut hidden_call_ids: HashMap<usize, HashSet<String>> = HashMap::new();
-    let mut pending_final_events: HashMap<usize, Vec<PendingRolloutFinal>> = HashMap::new();
+    let mut pending_final_events: HashMap<usize, RolloutFinals> = HashMap::new();
     let mut token_usage = Value::Null;
 
     for record in records {
@@ -1690,18 +1749,14 @@ pub(crate) fn build_turn_window_from_rollout_records(
         match (record_type, payload_type) {
             ("summary_work", _) => {
                 let id = payload["id"].as_str().filter(|id| !id.is_empty());
-                let previous = turn_index.current;
                 let turn_id = payload["turn_id"].as_str();
                 let index = if turn_id.is_none()
                     && let Some(index) = id.and_then(|id| call_turn_indices.get(id)).copied()
                 {
                     index
                 } else {
-                    turn_index.ensure(&mut turns, turn_id, timestamp_ms)
+                    turn_index.item_target(&mut turns, turn_id, timestamp_ms)
                 };
-                if previous.is_some() && turn_id.is_some() {
-                    turn_index.current = previous;
-                }
                 if let Some(id) = id {
                     call_turn_indices.insert(id.to_owned(), index);
                 }
@@ -1749,6 +1804,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 // records back to the completed turn.
                 turn_index.current = previous_current_index;
                 if let Some(turn) = turns.get_mut(index).and_then(Value::as_object_mut) {
+                    turn.remove("completionInferred");
                     turn.insert(
                         "completionRecordOffset".to_string(),
                         Value::from(record_identity),
@@ -1880,7 +1936,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     continue;
                 }
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
+                let index = turn_index.item_target(&mut turns, turn_id, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1903,7 +1959,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                     continue;
                 }
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
+                let index = turn_index.item_target(&mut turns, turn_id, timestamp_ms);
                 let turn_item_prefix = turns[index]
                     .get("id")
                     .and_then(Value::as_str)
@@ -1935,11 +1991,8 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("event_msg", "agent_message") => {
-                let index = turn_index.message_target(
-                    &mut turns,
-                    payload["turn_id"].as_str(),
-                    timestamp_ms,
-                );
+                let index =
+                    turn_index.item_target(&mut turns, payload["turn_id"].as_str(), timestamp_ms);
                 if let Some(message) = payload
                     .get("message")
                     .and_then(Value::as_str)
@@ -1950,12 +2003,12 @@ pub(crate) fn build_turn_window_from_rollout_records(
                         .get("memory_citation")
                         .or_else(|| payload.get("memoryCitation"));
                     if rollout_phase_can_confirm_final(payload["phase"].as_str())
-                        && let Some(pending) = pending_final_events.get_mut(&index)
-                        && let Some(slot) = pending.iter().rposition(|entry| {
+                        && let Some(finals) = pending_final_events.get_mut(&index)
+                        && let Some(slot) = finals.pending.iter().rposition(|entry| {
                             turns[index]["items"][entry.index]["text"].as_str() == Some(message)
                         })
                     {
-                        let item_index = pending.remove(slot).index;
+                        let item_index = finals.pending.remove(slot).index;
                         if let Some(citation) = citation {
                             turns[index]["items"][item_index]["memoryCitation"] = citation.clone();
                         }
@@ -2132,8 +2185,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
                 let index = match (turn_id, call_turn_indices.get(call_id)) {
                     (None, Some(&index)) => index,
-                    (Some(id), _) if turn_index.by_id.contains_key(id) => turn_index.by_id[id],
-                    _ => turn_index.ensure(&mut turns, turn_id, timestamp_ms),
+                    _ => turn_index.item_target(&mut turns, turn_id, timestamp_ms),
                 };
                 call_turn_indices.insert(call_id.to_owned(), index);
                 let status = if payload_type == "exec_command_begin" {
@@ -2173,7 +2225,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
             }
             ("event_msg", "patch_apply_end") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
+                let index = turn_index.item_target(&mut turns, turn_id, timestamp_ms);
                 turn_index.push_item(
                     &mut turns,
                     index,
@@ -2182,7 +2234,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
             }
             ("event_msg", "mcp_tool_call_begin") | ("event_msg", "mcp_tool_call_end") => {
                 let turn_id = payload.get("turn_id").and_then(Value::as_str);
-                let index = turn_index.ensure(&mut turns, turn_id, timestamp_ms);
+                let index = turn_index.item_target(&mut turns, turn_id, timestamp_ms);
                 let status = if payload_type == "mcp_tool_call_begin" {
                     "inProgress"
                 } else {
@@ -2312,11 +2364,8 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 if text.is_empty() {
                     continue;
                 }
-                let index = turn_index.message_target(
-                    &mut turns,
-                    payload["turn_id"].as_str(),
-                    timestamp_ms,
-                );
+                let index =
+                    turn_index.item_target(&mut turns, payload["turn_id"].as_str(), timestamp_ms);
                 let id = payload["id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
@@ -2343,13 +2392,14 @@ pub(crate) fn build_turn_window_from_rollout_records(
 
     // Older rollouts sometimes label their sole final answer as commentary.
     // Promote it only when no separate model message or agent event confirmed the answer.
-    for (turn_index, pending) in pending_final_events {
+    for (turn_index, finals) in pending_final_events {
         let Some(items) = turns[turn_index]["items"].as_array_mut() else {
             continue;
         };
+        let mut confirmed = finals.confirmed;
         // Consume in reverse insertion order so removing a synthetic completion
         // keeps the remaining recorded indices valid.
-        for entry in pending.into_iter().rev() {
+        for entry in finals.pending.into_iter().rev() {
             if matches!(entry.source, RolloutFinalSource::TaskComplete)
                 && let Some(legacy) = items[..entry.index].iter().rposition(|item| {
                     item["type"] == "agentMessage"
@@ -2359,7 +2409,23 @@ pub(crate) fn build_turn_window_from_rollout_records(
             {
                 items[legacy]["phase"] = json!("final_answer");
                 items.remove(entry.index);
+                confirmed = confirmed.map(|index| match index.cmp(&entry.index) {
+                    std::cmp::Ordering::Equal => legacy,
+                    std::cmp::Ordering::Greater => index - 1,
+                    std::cmp::Ordering::Less => index,
+                });
             }
+        }
+        // Both compact and expanded clients select the last explicit answer.
+        // An earlier row identified by task_complete wins over stale replays.
+        if let Some(index) = confirmed
+            && items[index + 1..].iter().any(|item| {
+                item["type"] == "agentMessage"
+                    && matches!(item["phase"].as_str(), Some("final_answer" | "finalAnswer"))
+            })
+        {
+            let reply = items.remove(index);
+            items.push(reply);
         }
     }
     turns.retain(|turn| {
@@ -2379,6 +2445,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
             if is_in_progress {
                 if let Some(turn_object) = turn.as_object_mut() {
                     turn_object.insert("status".to_string(), json!("completed"));
+                    turn_object.insert("completionInferred".to_string(), json!(true));
                 }
             }
         }
@@ -2424,11 +2491,32 @@ async fn read_local_rollout_completion_turn(
     expected_turn_id: Option<String>,
 ) -> ApiResult<LocalRolloutTurnWindow> {
     tokio::task::spawn_blocking(move || {
-        let record_window = rollout_completion_tail_records(
+        let mut record_window = rollout_completion_tail_records(
             &rollout_path,
             expected_turn_id.as_deref(),
             SESSION_DETAIL_ROLLOUT_TAIL_MAX_BYTES,
         )?;
+        // When the prior turn's start is outside the byte window, a late
+        // scoped event can otherwise create a phantom turn after the real tail.
+        if record_window.truncated
+            && let Some((current, start)) = record_window
+                .records
+                .iter()
+                .rev()
+                .take_while(|record| record.value["payload"]["type"] != "thread_rolled_back")
+                .find_map(rollout_turn_start)
+            && expected_turn_id
+                .as_deref()
+                .is_none_or(|expected| expected == current)
+        {
+            let current = current.to_owned();
+            record_window.records.retain(|record| {
+                record.absolute_offset <= start
+                    || record.value["payload"]["turn_id"]
+                        .as_str()
+                        .is_none_or(|id| id == current)
+            });
+        }
         let limit = if expected_turn_id.is_some() {
             usize::MAX
         } else {
@@ -2819,6 +2907,41 @@ fn take_thread_turns(thread: &mut Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+// Reconciliation already paid for a native thread/read. Recover its matching
+// answer if the local rollout ends before the final row, without copying the
+// server's entire turn history or losing compacted local work.
+fn restore_native_reply(turn: &mut Value, native: &Value) {
+    let Some(status @ ("completed" | "done" | "success")) = native["status"].as_str() else {
+        return;
+    };
+    let Some(items) = native["items"].as_array() else {
+        return;
+    };
+    let Some(index) = final_agent_index(native, status, items) else {
+        return;
+    };
+    let id = turn["id"].as_str().unwrap_or("turn");
+    let reply = normalize_session_item_payload(&items[index], id, index);
+    if let Some(local) = turn["items"].as_array_mut() {
+        if let Some(previous) = local.iter().rposition(|item| {
+            item["type"] == "agentMessage"
+                && (item["id"] == reply["id"]
+                    || (item["phase"] == reply["phase"]
+                        && item["text"].as_str().is_some()
+                        && item["text"] == reply["text"]))
+        }) {
+            local.remove(previous);
+        }
+        local.push(reply);
+    }
+    turn["status"] = json!(status);
+    for field in ["completedAt", "durationMs", "error"] {
+        if !native[field].is_null() {
+            turn[field] = native[field].clone();
+        }
+    }
+}
+
 pub(crate) async fn session_detail_payload(
     state: &AppState,
     profile_id: &str,
@@ -3086,6 +3209,15 @@ pub(crate) async fn session_detail_payload(
             .map(Vec::as_slice)
             .and_then(active_turn_id_from_turns);
         if app_server_active_turn_id.is_none() && app_server_status.is_some() {
+            if let Some(id) = raw_active_turn_id_from_payload.as_deref()
+                && let Some(native) = app_server_thread
+                    .as_ref()
+                    .and_then(|thread| thread["turns"].as_array())
+                    .and_then(|turns| turns.iter().rev().find(|turn| turn["id"] == id))
+                && let Some(local) = visible_turns.iter_mut().rev().find(|turn| turn["id"] == id)
+            {
+                restore_native_reply(local, native);
+            }
             let status = match app_server_status.as_deref() {
                 Some("failed" | "error") => "failed",
                 Some("cancelled" | "canceled" | "aborted") => "cancelled",
@@ -3144,6 +3276,7 @@ pub(crate) async fn session_detail_payload(
                         "status".to_string(),
                         Value::String(settled_turn_status.to_string()),
                     );
+                    turn_object.insert("completionInferred".to_string(), json!(true));
                     turn_object
                         .entry("completedAt".to_string())
                         .or_insert_with(|| json!(now_unix_ms()));
@@ -4126,15 +4259,11 @@ pub(crate) async fn session_latest_completed_turn_payload(
                 .then(|| turn_window.turns.len().checked_sub(1))
                 .flatten()
         });
-    let raw_turn = raw_turn_index
-        .and_then(|index| turn_window.turns.get(index))
-        .cloned();
+    let raw_turn = raw_turn_index.and_then(|index| turn_window.turns.get(index));
     let turn_id = raw_turn
-        .as_ref()
         .and_then(|turn| turn.get("id"))
         .and_then(Value::as_str);
     let turn_status = raw_turn
-        .as_ref()
         .and_then(|turn| turn.get("status"))
         .and_then(Value::as_str)
         .unwrap_or_default();
@@ -4142,12 +4271,11 @@ pub(crate) async fn session_latest_completed_turn_payload(
         turn_status,
         "" | "inProgress" | "running" | "active" | "pending" | "starting"
     );
-    let turn_has_terminal_content = raw_turn.as_ref().is_some_and(|turn| {
+    let turn_has_terminal_content = raw_turn.is_some_and(|turn| {
         session_turn_has_visible_agent_output(turn)
             || turn.get("error").is_some_and(|error| !error.is_null())
     });
     let completion_record_observed = raw_turn
-        .as_ref()
         .and_then(|turn| turn.get("completionRecordOffset"))
         .and_then(Value::as_u64)
         .is_some();
@@ -4158,7 +4286,6 @@ pub(crate) async fn session_latest_completed_turn_payload(
     let source_stable = !turn_window.trailing_incomplete && !turn_window.changed_during_read;
     let thread_updated_at = thread.get("updatedAt").and_then(Value::as_u64);
     let turn_completed_at = raw_turn
-        .as_ref()
         .and_then(|turn| turn.get("completedAt"))
         .and_then(Value::as_u64);
     let settled = expected_turn_matches
@@ -4167,16 +4294,31 @@ pub(crate) async fn session_latest_completed_turn_payload(
         && turn_has_terminal_content
         && source_stable;
     let expected_turn_ready = settled && expected_turn_matches && completion_advanced;
-    let summarized_turn = settled.then(|| {
+    let mut summarized_turn = settled.then(|| {
         summarize_completed_turn_tail_payload(
-            raw_turn
-                .as_ref()
-                .expect("a settled completion must have a turn"),
+            raw_turn.expect("a settled completion must have a turn"),
             turn_window
                 .loaded_start
                 .saturating_add(raw_turn_index.unwrap_or_default()),
         )
     });
+    // Build lineage from the original reply, but version the displayed text.
+    // A translation arriving after turn/completed must invalidate the cached tail.
+    if let Some(turn) = summarized_turn.as_mut()
+        && turn["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "agentMessage"))
+        && let Err(error) = apply_language_bridge_translations_to_turns(
+            state,
+            profile_id,
+            session_id,
+            std::slice::from_mut(turn),
+        )
+        .await
+    {
+        tracing::warn!(profile_id, session_id, error = %error.message,
+            "failed to apply language bridge translations to completion tail");
+    }
     let completion_version = summarized_turn.as_ref().map(payload_cache_version);
     let not_modified = expected_turn_ready
         && completion_version.as_deref().is_some_and(|version| {

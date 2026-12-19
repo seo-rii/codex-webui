@@ -476,12 +476,12 @@ struct RolloutTurnIndex {
     current: Option<usize>,
     by_id: HashMap<String, usize>,
     item_indices: Vec<Option<Box<RolloutItemIndex>>>,
-    pending_async: HashMap<usize, Vec<PendingAsyncMessage>>,
+    pending_async: HashMap<usize, HashMap<AsyncMessageKey, PendingAsyncMessages>>,
 }
 
-struct PendingAsyncMessage {
-    index: usize,
+struct PendingAsyncMessages {
     identified: bool,
+    indices: VecDeque<usize>,
 }
 
 #[derive(Default)]
@@ -607,23 +607,40 @@ impl RolloutTurnIndex {
         }
         let items = turns[turn]["items"].as_array_mut().unwrap();
         let pending = self.pending_async.entry(turn).or_default();
-        if let Some(slot) = pending.iter().position(|other| {
-            other.identified != identified && same_async_message(&item, &items[other.index])
-        }) {
-            let previous = pending.remove(slot).index;
+        let key = async_message_key(&item);
+        // All unmatched copies of a question come from the same stream.
+        // The other stream consumes them in the order in which they arrived.
+        if let Some(group) = pending.get_mut(&key)
+            && group.identified != identified
+            && let Some(previous) = group.indices.pop_front()
+        {
+            if group.indices.is_empty() {
+                pending.remove(&key);
+            }
             if identified {
-                items[previous]["id"] = item["id"].take();
-                // An already indexed event had a synthetic ID.
-                self.item_indices[turn] = None;
+                let old = items[previous]["id"].take();
+                let new = item["id"].take();
+                if let Some(index) = self.item_indices[turn].as_mut()
+                    && let (Some(from), Some(to)) = (old.as_str(), new.as_str())
+                {
+                    index.by_id.remove(from);
+                    index.by_id.insert(to.to_owned(), previous);
+                }
+                items[previous]["asyncReplayId"] = old;
+                items[previous]["id"] = new;
             } else {
                 item["id"] = items[previous]["id"].take();
                 items[previous] = item;
             }
         } else {
-            pending.push(PendingAsyncMessage {
-                index: items.len(),
-                identified,
-            });
+            pending
+                .entry(key)
+                .or_insert_with(|| PendingAsyncMessages {
+                    identified,
+                    indices: VecDeque::new(),
+                })
+                .indices
+                .push_back(items.len());
             items.push(item);
         }
     }
@@ -726,20 +743,21 @@ fn parse_function_call_arguments(payload: &Value) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-fn same_async_message(a: &Value, b: &Value) -> bool {
-    match (a["questions"].as_array(), b["questions"].as_array()) {
-        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(a, b)| a["title"] == b["title"] && a["options"] == b["options"])
-        }
-        (left, right) => {
-            left.is_none_or(Vec::is_empty)
-                && right.is_none_or(Vec::is_empty)
-                && a["text"] == b["text"]
-        }
+#[derive(Eq, Hash, PartialEq)]
+enum AsyncMessageKey {
+    Questions(Vec<(Value, Value)>),
+    Text(Value),
+}
+
+fn async_message_key(item: &Value) -> AsyncMessageKey {
+    match item["questions"].as_array() {
+        Some(questions) if !questions.is_empty() => AsyncMessageKey::Questions(
+            questions
+                .iter()
+                .map(|q| (q["title"].clone(), q["options"].clone()))
+                .collect(),
+        ),
+        _ => AsyncMessageKey::Text(item["text"].clone()),
     }
 }
 
@@ -3181,14 +3199,17 @@ fn restore_native_dialogue(turn: &mut Value, native: &Value) {
     };
     let synthetic_prefix = format!("{id}:agent:");
     let mut questions = HashMap::new();
-    let mut synthetic = Vec::new();
+    let mut synthetic: HashMap<AsyncMessageKey, VecDeque<usize>> = HashMap::new();
     let mut answers = HashSet::new();
     for (index, item) in local.iter().enumerate() {
         if is_async_agent_message(item) {
             if let Some(key) = item["id"].as_str() {
                 questions.insert(key.to_owned(), index);
                 if key.starts_with(&synthetic_prefix) {
-                    synthetic.push(index);
+                    synthetic
+                        .entry(async_message_key(item))
+                        .or_default()
+                        .push_back(index);
                 }
             }
         } else if let Some(answer) = question_reply_text(item) {
@@ -3209,18 +3230,16 @@ fn restore_native_dialogue(turn: &mut Value, native: &Value) {
             continue;
         };
         let previous = questions.get(key).copied().or_else(|| {
-            synthetic.iter().copied().find(|&slot| {
-                local[slot]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(&synthetic_prefix))
-                    && same_async_message(&local[slot], &message)
-            })
+            if synthetic.is_empty() {
+                return None;
+            }
+            synthetic.get_mut(&async_message_key(&message))?.pop_front()
         });
         if let Some(slot) = previous {
             if !has_async_questions(&local[slot]) || has_async_questions(&message) {
                 if local[slot]["id"] != key {
+                    questions.insert(key.to_owned(), slot);
                     message["asyncReplayId"] = local[slot]["id"].clone();
-                    questions.insert(message["id"].as_str().unwrap().to_owned(), slot);
                 } else if local[slot]["asyncReplayId"].is_string() {
                     message["asyncReplayId"] = local[slot]["asyncReplayId"].clone();
                 }
@@ -5089,6 +5108,34 @@ fn async_questions_survive_live_compaction_and_native_reply_reconciliation() {
             .all(|item| item["completionLineage"].is_null())
     );
     assert!(items[3]["completionLineage"].is_string());
+}
+
+#[test]
+fn repeated_async_events_reuse_the_turn_index_and_pair_in_arrival_order() {
+    let mut turns = Vec::new();
+    let mut index = RolloutTurnIndex::default();
+    let t = index.ensure(&mut turns, Some("t"), None);
+    let event = json!({"type":"agentMessage","delivery":"async","questions":[{"title":"Again?"}]});
+    for i in 0..2_000 {
+        index.push_async_message(&mut turns, t, event.clone(), i);
+    }
+    for i in 0..2_000 {
+        let mut call = event.clone();
+        call["id"] = json!(format!("call-{i}"));
+        index.push_async_message(&mut turns, t, call, i);
+    }
+    let items = turns[t]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2_000);
+    assert!(index.pending_async[&t].is_empty());
+    let lookup = index.item_indices[t].as_ref().unwrap();
+    assert_eq!(lookup.indexed_len, 2_000);
+    assert_eq!(lookup.by_id.len(), 2_000);
+    for (i, item) in items.iter().enumerate() {
+        let id = format!("call-{i}");
+        assert_eq!(item["id"], id);
+        assert_eq!(item["asyncReplayId"], format!("t:agent:{i}"));
+        assert_eq!(lookup.by_id[&id], i);
+    }
 }
 
 #[test]

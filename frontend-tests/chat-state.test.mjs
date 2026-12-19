@@ -1018,3 +1018,12 @@ test("response-only shell calls display their saved function result until native
   ] } }), "first\nsecond");
   assert.equal(getCommandOutput({ ...command, result: null }), "");
 });
+
+test("a sparse refresh cannot reclassify a known child or erase a more recent preview", () => {
+  const marked = detailWithItems([]);
+  Object.assign(marked.thread, { isSubagent: true, updatedAt: 100, name: "Scout", preview: "Explore the workspace" });
+  const state = mergeConversationState(createConversationState(marked), detailWithItems([]));
+  assert.equal(state.thread.isSubagent, true);
+  assert.equal(state.thread.name, "Scout");
+  assert.equal(state.thread.preview, "Explore the workspace");
+});

@@ -872,6 +872,7 @@ export function mergeConversationState(
         : (mergedTurns.find((turn) => turn.status === "inProgress")?.id ?? null))
     : null;
   const livePlans = pruneLivePlansForRunningTurns(current.livePlans, mergedTurns);
+  const staleMetadata = current.thread.updatedAt > detail.thread.updatedAt;
 
   return {
     ...detail,
@@ -879,6 +880,9 @@ export function mergeConversationState(
     thread: {
       ...current.thread,
       ...detail.thread,
+      isSubagent: current.thread.isSubagent || detail.thread.isSubagent,
+      name: staleMetadata && !detail.thread.name?.trim() ? current.thread.name : detail.thread.name,
+      preview: staleMetadata && !detail.thread.preview?.trim() ? current.thread.preview : detail.thread.preview,
       turns: mergedTurns,
       status: threadStatus,
       updatedAt: Math.max(Number(current.thread.updatedAt ?? 0), Number(detail.thread.updatedAt ?? 0))

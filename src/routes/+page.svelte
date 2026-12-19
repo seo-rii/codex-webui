@@ -64,6 +64,7 @@
     type ConversationState
   } from "$lib/chat-state";
   import { SessionDrafts } from "$lib/session-drafts";
+  import { isEmptyIdleHistory, isUnchangedCompletionProbe } from "$lib/session-completion";
   import { CODEX_SLASH_COMMANDS, findCodexSlashCommand, type CodexSlashCommandEntry } from "$lib/codex-commands";
   import AuthLoginOverlay from "$lib/components/AuthLoginOverlay.svelte";
   import FolderBrowserDialog from "$lib/components/FolderBrowserDialog.svelte";
@@ -3251,7 +3252,6 @@
       if (selectedSessionDetailRefreshTimer) {
         clearTimeout(selectedSessionDetailRefreshTimer);
       }
-      clearSelectedSessionCompletionRefreshes();
       if (saveTimer) {
         clearTimeout(saveTimer);
       }
@@ -5510,6 +5510,7 @@
     ) {
       return {
         settled: true,
+        unchangedBaseline: false,
         retryAfterMs: 0
       };
     }
@@ -5535,6 +5536,9 @@
       (payload.completionVersion !== null && payload.completionVersion !== baselineCompletionVersion);
     return {
       settled: payload.expectedTurnReady && payload.sourceStable && completionChanged && applied,
+      unchangedBaseline: !requestActiveTurnId && !conversation?.activeTurnId &&
+        conversation?.thread.turns.at(-1) === target &&
+        isUnchangedCompletionProbe(payload, expectedTurnId, afterTurnId, knownCompletionVersion),
       retryAfterMs: Math.max(200, Math.min(Number(payload.retryAfterMs) || 750, 2_000))
     };
   }
@@ -5551,6 +5555,8 @@
     const scheduledProfileId = profileIdForSession(sessionId);
     const normalizedExpectedTurnId = String(expectedTurnId ?? "").trim() || null;
     const normalizedAfterTurnId = String(afterTurnId ?? "").trim() || null;
+    if (!normalizedExpectedTurnId && !normalizedAfterTurnId && !requireCompletionVersionChange &&
+        conversation?.thread.id === sessionId && isEmptyIdleHistory(conversation)) return;
     const jobKey = `${sessionId}\u0000${normalizedExpectedTurnId ?? "latest"}\u0000${normalizedAfterTurnId ?? "baseline"}`;
     const existingJob = selectedSessionCompletionRefreshJobs.get(jobKey);
     if (existingJob) {
@@ -5602,7 +5608,7 @@
           if (selectedSessionCompletionRefreshJobs.get(jobKey) !== refreshJob) {
             return;
           }
-          if (result.settled) {
+          if (result.settled || (result.unchangedBaseline && attempt >= retryDelays.length - 1)) {
             for (const pendingTimer of refreshJob.timers) {
               clearTimeout(pendingTimer);
             }
@@ -5682,7 +5688,6 @@
       clearTimeout(selectedSessionDetailRefreshTimer);
       selectedSessionDetailRefreshTimer = null;
     }
-    clearSelectedSessionCompletionRefreshes();
     if (sessionListCachePersistTimer) {
       clearTimeout(sessionListCachePersistTimer);
       sessionListCachePersistTimer = null;
@@ -6765,6 +6770,7 @@
 
   function disconnectStream() {
     cancelSessionDetailCachePersist();
+    clearSelectedSessionCompletionRefreshes();
     releaseSessionStream?.();
     releaseSessionStream = null;
   }

@@ -1055,6 +1055,7 @@ test("a slow session read cannot erase a saved draft or drop edits on a quick ro
   const reads: string[] = [];
   let releaseDetail: (() => void) | undefined;
   let releaseSave: (() => void) | undefined;
+  let client: WebSocketRoute;
   let holdDetail = true;
   await page.routeWebSocket(/\/ws(?:\?|$)/u, socket => {
     const server = socket.connectToServer();
@@ -1063,6 +1064,7 @@ test("a slow session read cannot erase a saved draft or drop edits on a quick ro
       const sessionId = params?.sessionId;
       if (holdDetail && method === "session/get" && sessionId === first) {
         holdDetail = false;
+        client = socket;
         releaseDetail = () => server.send(message);
         return;
       }
@@ -1087,7 +1089,12 @@ test("a slow session read cannot erase a saved draft or drop edits on a quick ro
       server.send(message);
     });
   });
-  const select = (id: string) => page.locator('[data-session-id="' + id + '"] .session-row').evaluate(btn => (btn as HTMLElement).click());
+  const select = async (id: string) => {
+    const button = page.locator('[data-session-id="' + id + '"] .session-row');
+    await expect(button).toHaveCount(1);
+    await button.evaluate(element => (element as HTMLElement).click());
+    await page.clock.runFor(100);
+  };
   const input = page.locator(".composer-textarea");
   try {
     await page.clock.install();
@@ -1101,6 +1108,14 @@ test("a slow session read cannot erase a saved draft or drop edits on a quick ro
     await expect(input).toHaveValue("Already on disk");
     await page.clock.runFor(500);
     expect(writes).toEqual([]);
+    // The fake runtime lists opened threads only. Announce the second
+    // rollout just as an external client opening it would.
+    client!.send(JSON.stringify({ kind: "globalEvent", event: {
+      kind: "notification", method: "codex-webui/sessionSummaryUpdated", params: {
+        profileId: "default", session: { id: second, name: "Result two", preview: "", status: "completed",
+          cwd: process.cwd(), createdAt: Date.now(), updatedAt: Date.now(), archived: false, tags: [], pinned: false }
+      }
+    }}));
     await input.fill("Leaving immediately");
     await select(second);
     await expect(input).toHaveValue("Other draft");

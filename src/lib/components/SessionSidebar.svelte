@@ -696,6 +696,9 @@
   }
 
   function attentionReasonLabel(reason: unknown) {
+    if (reason === "question") {
+      return m.async_question();
+    }
     if (reason === "failed") {
       return ui.sessionFailed;
     }

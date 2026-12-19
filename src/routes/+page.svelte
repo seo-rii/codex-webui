@@ -45,6 +45,7 @@
     UserCog
   } from "lucide-svelte";
   import { onMount, tick } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { fly, slide } from "svelte/transition";
   import { portal } from "$lib/actions/portal";
   import { extractAttachmentPaths, stripAttachmentPreamble } from "$lib/attachments";
@@ -55,6 +56,7 @@
     createConversationState,
     getCommandOutput,
     getTurnHistoryItems,
+    isAsyncAgentMessage,
     mergeConversationState,
     mergeConversationTurnState,
     normalizeSessionStateProfileId,
@@ -66,6 +68,17 @@
   import FolderBrowserDialog from "$lib/components/FolderBrowserDialog.svelte";
   import LazyMonacoDiffEditor from "$lib/components/LazyMonacoDiffEditor.svelte";
   import MarkdownMessage from "$lib/components/MarkdownMessage.svelte";
+  import UserQuestions from "$lib/components/UserQuestions.svelte";
+  import {
+    asyncQuestionReply,
+    asyncQuestions,
+    displayQuestionReply,
+    inputQuestions,
+    inputResponse,
+    isNonBlockingInput,
+    parseQuestionReply,
+    type UserQuestion
+  } from "$lib/user-questions";
   import {
     clearSessionBrowserCache,
     readSessionDetailCache,
@@ -385,7 +398,8 @@
   let resetTicketUseBusyId = $state<string | null>(null);
   let notificationsBusy = $state(false);
   let directoryPayload = $state<DirectoryPayload | null>(null);
-  let requestAnswers = $state<Record<string, Record<string, string>>>({});
+  const questionResolutions = new SvelteMap<string, "answered" | "skipped">();
+  const pendingAnswers = new Set<string>();
   let rawRequestResponses = $state<Record<string, string>>({});
   let pendingSessionEvents: Record<string, StreamEvent[]> = {};
   let expandedItems = $state<Record<string, boolean>>({});
@@ -776,7 +790,6 @@
       openTab: m.open_tab(),
       openInNewTab: m.open_in_new_tab(),
       approvalRequired: m.approval_required(),
-      inputRequired: m.input_required(),
       typeYourResponse: m.type_your_response(),
       submitResponse: m.submit_response(),
       savedDraftFound: m.saved_draft_found(),
@@ -4043,6 +4056,10 @@
       void notifyBrowser(m.task_completed_notification_title(), m.task_completed_notification_body());
       return;
     }
+    if (reason === "question") {
+      void notifyBrowser(m.async_question(), m.async_question_hint());
+      return;
+    }
     if (reason === "approval" || reason === "needsInput") {
       void notifyBrowser(m.input_required_notification_title(), m.input_required_notification_body());
       return;
@@ -4841,11 +4858,11 @@
     const recentTurns = detail.thread.turns.slice(-olderTurnPageSize);
     const omittedTurns = detail.thread.turns.length - recentTurns.length;
     const turns = recentTurns.map((turn) => {
-      const { userItems, finalAgentItem, collapsedItems } = getTurnRenderModel(turn);
+      const { dialogueItems, finalAgentItem, collapsedItems } = getTurnRenderModel(turn);
       const hiddenItemCount = Math.max(turn.hiddenItemCount ?? 0, collapsedItems.length);
       return {
         ...turn,
-        items: finalAgentItem ? [...userItems, finalAgentItem] : userItems,
+        items: finalAgentItem ? [...dialogueItems, finalAgentItem] : dialogueItems,
         detailState: "summary" as const,
         hiddenItemCount
       };
@@ -5758,7 +5775,8 @@
     browserOpen = false;
     browserBusy = false;
     directoryPayload = null;
-    requestAnswers = {};
+    questionResolutions.clear();
+    pendingAnswers.clear();
     rawRequestResponses = {};
     pendingSessionEvents = {};
     expandedItems = {};
@@ -6620,7 +6638,12 @@
       }
 
       if (payload.kind === "serverRequest") {
-        notifyAttentionEvent(sessionId, "approval", payload.id, profileId);
+        notifyAttentionEvent(sessionId, isNonBlockingInput(payload) ? "question" : "approval", payload.id, profileId);
+      } else if (payload.method === "item/started" && payload.params.turnId === conversation?.activeTurnId) {
+        const item = payload.params.item as CodexItem | undefined;
+        if (item && isAsyncAgentMessage(item) && Array.isArray(item.questions) && item.questions.length) {
+          notifyAttentionEvent(sessionId, "question", item.id, profileId);
+        }
       }
 
       if (conversation?.thread.id === sessionId) {
@@ -11493,50 +11516,76 @@
   async function resolvePendingRequest(request: PendingServerRequest, result: unknown) {
     if (readOnlyRole) {
       errorText = m.error_forbidden_role();
-      return;
+      return false;
     }
-    const selectedBinding = ensureSelectedSessionBinding();
-    if (!selectedBinding) {
-      return;
-    }
+    const binding = ensureSelectedSessionBinding();
+    if (!binding || !binding.state.pendingRequests.includes(request)) return false;
+    const { sessionId } = binding;
+    const profileId = selectedSessionProfileId;
     try {
-      await api.resolveRequest(selectedBinding.sessionId, request.id, result, profileIdForSession(selectedBinding.sessionId));
-      if (conversation?.thread.id === selectedBinding.sessionId) {
+      await api.resolveRequest(sessionId, request.id, result, profileIdForSession(sessionId));
+      if (conversation?.thread.id === sessionId && selectedSessionBindingMatches(sessionId, profileId)) {
         conversation = {
           ...conversation,
           pendingRequests: conversation.pendingRequests.filter((pending) => pending.id !== request.id)
         };
         markConversationCacheDirty();
       }
+      return true;
     } catch (error) {
-      errorText = describeError(error);
+      if (selectedSessionBindingMatches(sessionId, profileId)) errorText = describeError(error);
+      return false;
     }
   }
 
-  function setRequestAnswer(requestId: string, questionId: string, value: string) {
-    requestAnswers = {
-      ...requestAnswers,
-      [requestId]: {
-        ...(requestAnswers[requestId] ?? {}),
-        [questionId]: value
-      }
-    };
+  function questionKey(turnId: string, questionId: string) {
+    return JSON.stringify([selectedSessionStateKey(), turnId, questionId]);
   }
 
-  async function submitRequestUserInput(request: PendingServerRequest) {
-    const questions = Array.isArray(request.params.questions) ? (request.params.questions as Array<Record<string, unknown>>) : [];
-    const answers = Object.fromEntries(
-      questions.map((question) => {
-        const questionId = String(question.id);
-        return [
-          questionId,
-          {
-            answers: [requestAnswers[request.id]?.[questionId] ?? ""]
-          }
-        ];
-      })
-    );
-    await resolvePendingRequest(request, { answers });
+  async function respondToAsyncQuestion(
+    turnId: string,
+    itemId: string,
+    question: UserQuestion,
+    answers: Record<string, string> | null
+  ) {
+    const binding = ensureSelectedSessionBinding();
+    if (!binding || readOnlyRole) return false;
+    const live = getConversationLiveTurn(binding.state);
+    if (!live || live.id !== turnId) return false;
+    const item = live.items.find(row => row.id === itemId);
+    const key = questionKey(turnId, question.id);
+    if (!item || !isAsyncAgentMessage(item) || pendingAnswers.has(key) || questionResolutions.has(key) ||
+        !asyncQuestions(item).some(q => q.id === question.id && q.title === question.title)) return false;
+    const answered = getTurnRenderModel(live).answered;
+    if (answered?.has(question.id) || answered?.has(itemId)) return false;
+
+    // Async messages have no open server request. Dismiss locally or send a
+    // reply to the exact running turn without consuming the composer draft.
+    if (!answers) {
+      questionResolutions.set(key, "skipped");
+      return true;
+    }
+    const answer = answers[question.id];
+    if (!answer?.trim()) return false;
+    const { sessionId } = binding;
+    const profileId = selectedSessionProfileId;
+    pendingAnswers.add(key);
+    try {
+      await api.steerTurn(
+        sessionId, asyncQuestionReply(question, answer), [], [], turnId,
+        createClientUserMessageId(), profileIdForSession(sessionId)
+      );
+      questionResolutions.set(key, "answered");
+      if (selectedSessionBindingMatches(sessionId, profileId)) {
+        scheduleSelectedSessionStateRefresh(sessionId, 120);
+      }
+      return true;
+    } catch (error) {
+      if (selectedSessionBindingMatches(sessionId, profileId)) errorText = describeError(error);
+      return false;
+    } finally {
+      pendingAnswers.delete(key);
+    }
   }
 
   async function submitRawRequestResponse(request: PendingServerRequest) {
@@ -11549,6 +11598,10 @@
   }
 
   function getUserText(item: Record<string, unknown>) {
+    return displayQuestionReply(rawUserText(item));
+  }
+
+  function rawUserText(item: Record<string, unknown>) {
     const content = Array.isArray(item.content) ? (item.content as Array<Record<string, unknown>>) : [];
     const fragments = content
       .map((entry) => formatValue(entry.text) || formatValue(entry.content) || formatValue(entry.value) || formatValue(entry))
@@ -12985,12 +13038,26 @@
     return entries;
   }
 
-  const turnRenderModelCache = new WeakMap<CodexTurn, ReturnType<typeof getTurnHistoryItems>>();
+  function buildTurnRenderModel(turn: CodexTurn) {
+    const model = getTurnHistoryItems(turn);
+    let answered: Set<string> | null = null;
+    if (model.dialogueItems !== model.userItems) {
+      for (const item of model.userItems) {
+        const replies = parseQuestionReply(rawUserText(item));
+        if (!replies) continue;
+        answered ??= new Set();
+        for (const reply of replies) answered.add(reply.questionItemId);
+      }
+    }
+    return { ...model, answered };
+  }
+
+  const turnRenderModelCache = new WeakMap<CodexTurn, ReturnType<typeof buildTurnRenderModel>>();
 
   function getTurnRenderModel(turn: CodexTurn) {
     const cached = turnRenderModelCache.get(turn);
     if (cached) return cached;
-    const model = getTurnHistoryItems(turn);
+    const model = buildTurnRenderModel(turn);
     turnRenderModelCache.set(turn, model);
     return model;
   }
@@ -13492,8 +13559,8 @@
 
       const turn = conversation.thread.turns.find((turn) => turn.id === match.turnId)!;
       const targetItemId = match.itemId;
-      const { finalAgentItem, userItems } = getTurnRenderModel(turn);
-      const targetInHistory = targetItemId && finalAgentItem?.id !== targetItemId && !userItems.some((item) => item.id === targetItemId);
+      const { finalAgentItem, dialogueItems } = getTurnRenderModel(turn);
+      const targetInHistory = targetItemId && finalAgentItem?.id !== targetItemId && !dialogueItems.some((item) => item.id === targetItemId);
       if (match.requiresFullTurn || targetInHistory) {
         expandedTurnLogs = { ...expandedTurnLogs, [match.turnId]: true };
         await loadTurnDetails(match.turnId);
@@ -14677,27 +14744,50 @@
                     style={`margin-bottom:${transcriptTurnWindow.start + visibleTurnIndex < transcript.thread.turns.length - 1 ? transcriptTurnGap : 0}px`}
                     use:measureTranscriptTurn={turn.id}
                   >
-                    {#each turnModel.userItems as item (item.id)}
-                      <div class="user-message ml-auto flex max-w-[94%] flex-col items-end gap-1 sm:max-w-[85%]">
-                        <div class="user-bubble">
-                          <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={getUserText(item)} />
-                          {#if getUserAttachmentNames(item).length > 0}
-                            <div class="mt-3 flex flex-wrap gap-2">
-                              {#each getUserAttachmentNames(item) as name, index (index)}<span class="px-2 py-1 bg-white/80 rounded-lg border border-gray-200 text-[10px] font-bold text-gray-600 flex items-center gap-1.5"><FileText size={10} />{name}</span>{/each}
+                    {#each turnModel.dialogueItems as item (item.id)}
+                      {#if isAsyncAgentMessage(item)}
+                        {@const questions = asyncQuestions(item)}
+                        {#each questions as question (questionKey(turn.id, question.id))}
+                          {@const answered = turnModel.answered?.has(question.id) || turnModel.answered?.has(item.id)}
+                          <UserQuestions
+                            questions={[question]}
+                            optional
+                            suggestFirst
+                            readOnly={readOnlyRole || activeTurn?.id !== turn.id}
+                            resolution={answered ? "answered" : questionResolutions.get(questionKey(turn.id, question.id))}
+                            onrespond={(answers) => respondToAsyncQuestion(turn.id, item.id, question, answers)}
+                          />
+                        {:else}
+                          <div class="reply min-w-0 space-y-2" data-testid="async-message">
+                            <div class="reply-heading">
+                              <span class="codex-mark" aria-hidden="true"><MessageSquare size={15} /></span>
+                              <span class="font-semibold">Codex</span>
                             </div>
-                          {/if}
-                        </div>
-                        <div class="message-footer justify-end">
-                          <div class="message-actions">
-                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => void copyMessageText(getUserText(item))} title={ui.copyMessage} type="button"><Copy size={14} /></button>
-                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => editMessageText(getUserText(item))} title={ui.editInComposer} type="button"><Pencil size={14} /></button>
-                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("fork", { turnId: turn.id, messageText: getUserText(item) })} title={ui.branchIntoNewThread} type="button"><GitBranch size={14} /></button>
-                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("handoff", { turnId: turn.id, messageText: getUserText(item) })} title={ui.handoffToNewThread} type="button"><ArrowRightLeft size={14} /></button>
-                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-red-700 hover:bg-red-50 transition-colors" onclick={() => void rollbackCurrentThreadToTurn(turn.id)} title={ui.rollbackToThisTurn} type="button"><RotateCcw size={14} /></button>
+                            {@render renderTurnItem(turn.id, item, 0)}
                           </div>
-                          {@render renderMessageTimestamp(turn.startedAt, ui.userMessageTimestamp)}
+                        {/each}
+                      {:else}
+                        <div class="user-message ml-auto flex max-w-[94%] flex-col items-end gap-1 sm:max-w-[85%]">
+                          <div class="user-bubble">
+                            <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={getUserText(item)} />
+                            {#if getUserAttachmentNames(item).length > 0}
+                              <div class="mt-3 flex flex-wrap gap-2">
+                                {#each getUserAttachmentNames(item) as name, index (index)}<span class="px-2 py-1 bg-white/80 rounded-lg border border-gray-200 text-[10px] font-bold text-gray-600 flex items-center gap-1.5"><FileText size={10} />{name}</span>{/each}
+                              </div>
+                            {/if}
+                          </div>
+                          <div class="message-footer justify-end">
+                            <div class="message-actions">
+                              <button class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => void copyMessageText(getUserText(item))} title={ui.copyMessage} type="button"><Copy size={14} /></button>
+                              <button class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => editMessageText(getUserText(item))} title={ui.editInComposer} type="button"><Pencil size={14} /></button>
+                              <button class="p-1.5 rounded-lg text-gray-500 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("fork", { turnId: turn.id, messageText: getUserText(item) })} title={ui.branchIntoNewThread} type="button"><GitBranch size={14} /></button>
+                              <button class="p-1.5 rounded-lg text-gray-500 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("handoff", { turnId: turn.id, messageText: getUserText(item) })} title={ui.handoffToNewThread} type="button"><ArrowRightLeft size={14} /></button>
+                              <button class="p-1.5 rounded-lg text-gray-500 hover:text-red-700 hover:bg-red-50 transition-colors" onclick={() => void rollbackCurrentThreadToTurn(turn.id)} title={ui.rollbackToThisTurn} type="button"><RotateCcw size={14} /></button>
+                            </div>
+                            {@render renderMessageTimestamp(turn.startedAt, ui.userMessageTimestamp)}
+                          </div>
                         </div>
-                      </div>
+                      {/if}
                     {/each}
 
                     {#if optimisticAnchorTurnId === turn.id && visibleOptimisticMessage}
@@ -14847,84 +14937,72 @@
 
                 {#if conversation.pendingRequests.length > 0}
                   <div class="space-y-4 pt-4">
-                    {#each conversation.pendingRequests as request (request.id)}
-                      <div class="bg-white border-2 border-amber-500/20 rounded-2xl shadow-xl overflow-hidden animate-in zoom-in-95 duration-300">
-                        <div class="px-5 py-3 bg-amber-50 border-b border-amber-100 flex items-center justify-between">
-                          <div class="flex items-center gap-2"><AlertCircle size={16} class="text-amber-600" /><span class="text-xs font-bold text-amber-900 uppercase tracking-widest">{ui.approvalRequired}</span></div>
-                          <span class="text-[10px] font-mono text-amber-600/60">{request.id}</span>
-                        </div>
-                        <div class="p-5 space-y-4">
-                          {#if request.method.includes('Approval')}
-                            <p class="text-sm text-gray-700 leading-relaxed font-medium">{String(request.params.reason ?? "Codex is requesting approval.")}</p>
-                            <div class="flex flex-wrap gap-2">
-                              <button class="flex-1 px-4 py-2 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700 shadow-sm transition-all" onclick={() => void resolvePendingRequest(request, { decision: "accept" })}>{m.approve()}</button>
-                              <button class="flex-1 px-4 py-2 bg-amber-100 text-amber-700 border border-amber-200 rounded-xl text-xs font-bold hover:bg-amber-200 transition-all" onclick={() => void resolvePendingRequest(request, { decision: "acceptForSession" })}>{m.session()}</button>
-                              <button class="flex-1 px-4 py-2 bg-gray-100 text-gray-600 rounded-xl text-xs font-bold hover:bg-gray-200 transition-all" onclick={() => void resolvePendingRequest(request, { decision: "decline" })}>{m.decline()}</button>
-                            </div>
-                          {:else if request.method === "item/tool/requestUserInput"}
-                            <div class="space-y-4">
-                              {#each Array.isArray(request.params.questions) ? request.params.questions : [] as question (question.id)}
-                                <div class="space-y-2">
-                                  <div class="block text-xs font-bold text-gray-500 uppercase tracking-wider">{String(question.header ?? ui.inputRequired)}</div>
-                                  <p class="text-sm font-medium text-gray-900">{String(question.question ?? "")}</p>
-                                  {#if Array.isArray(question.options)}
-                                    <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-                                      {#each question.options as option, index (index)}
-                                        <button class="flex flex-col p-3 rounded-xl border transition-all text-left {requestAnswers[request.id]?.[String(question.id)] === String(option.label) ? 'bg-amber-50 border-amber-500 ring-1 ring-amber-500/20' : 'bg-white border-gray-200 hover:border-amber-300'}" onclick={() => setRequestAnswer(request.id, String(question.id), String(option.label))}>
-                                          <span class="text-sm font-bold text-gray-900">{String(option.label)}</span>
-                                          <span class="text-[10px] text-gray-500 mt-1">{String(option.description ?? "")}</span>
-                                        </button>
-                                      {/each}
-                                    </div>
-                                  {/if}
-                                  <input class="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/10 focus:border-amber-500 transition-all" oninput={(event) => setRequestAnswer(request.id, String(question.id), (event.currentTarget as HTMLInputElement).value)} placeholder={ui.typeYourResponse} type={question.isSecret ? "password" : "text"} value={requestAnswers[request.id]?.[String(question.id)] ?? ""} />
-                                </div>
-                              {/each}
-                              <button class="w-full py-3 bg-amber-600 text-white rounded-xl text-sm font-bold hover:bg-amber-700 shadow-md transition-all active:scale-[0.98]" onclick={() => void submitRequestUserInput(request)}>{ui.submitResponse}</button>
-                            </div>
-                          {:else if request.method === "item/tool/call"}
-                            <div class="space-y-3">
-                              <div class="rounded-xl border border-gray-200 bg-gray-50 p-3">
-                                <div class="flex flex-wrap items-center gap-2 text-xs font-bold text-gray-500">
-                                  <span>{m.tool_call()}</span>
-                                  <span class="rounded-full bg-white px-2 py-0.5 text-gray-700">
-                                    {String(request.params.namespace ?? "tool")} / {String(request.params.tool ?? "unknown")}
-                                  </span>
-                                </div>
-                                <pre class="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-white p-2 text-[11px] text-gray-600">{JSON.stringify(request.params.arguments ?? {}, null, 2)}</pre>
-                              </div>
-                              <textarea
-                                class="min-h-24 w-full rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-800 focus:border-amber-500 focus:outline-none"
-                                oninput={(event) => updateRawRequestResponse(request.id, (event.currentTarget as HTMLTextAreaElement).value)}
-                                placeholder={ui.typeYourResponse}
-                                value={rawRequestResponses[request.id] ?? ""}
-                              ></textarea>
+                    {#each conversation.pendingRequests as request (JSON.stringify([selectedSessionStateKey(), request.id, request.params.itemId, request.params.turnId]))}
+                      {#if request.method === "item/tool/requestUserInput"}
+                        <UserQuestions
+                          questions={inputQuestions(request)}
+                          optional={isNonBlockingInput(request)}
+                          readOnly={readOnlyRole}
+                          onrespond={(answers) => resolvePendingRequest(request, inputResponse(answers))}
+                        />
+                      {:else}
+                        <div class="bg-white border-2 border-amber-500/20 rounded-2xl shadow-xl overflow-hidden animate-in zoom-in-95 duration-300">
+                          <div class="px-5 py-3 bg-amber-50 border-b border-amber-100 flex items-center justify-between">
+                            <div class="flex items-center gap-2"><AlertCircle size={16} class="text-amber-600" /><span class="text-xs font-bold text-amber-900 uppercase tracking-widest">{ui.approvalRequired}</span></div>
+                            <span class="text-[10px] font-mono text-amber-600/60">{request.id}</span>
+                          </div>
+                          <div class="p-5 space-y-4">
+                            {#if request.method.includes('Approval')}
+                              <p class="text-sm text-gray-700 leading-relaxed font-medium">{String(request.params.reason ?? "Codex is requesting approval.")}</p>
                               <div class="flex flex-wrap gap-2">
-                                <button
-                                  class="flex-1 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition-all hover:bg-amber-700"
-                                  onclick={() => void resolvePendingRequest(request, {
-                                    contentItems: [{ type: "inputText", text: rawRequestResponses[request.id] ?? "" }],
-                                    success: true
-                                  })}
-                                  type="button"
-                                >
-                                  {ui.submitResponse}
-                                </button>
-                                <button
-                                  class="flex-1 rounded-xl bg-gray-100 px-4 py-2 text-xs font-bold text-gray-600 transition-all hover:bg-gray-200"
-                                  onclick={() => void resolvePendingRequest(request, {
-                                    contentItems: [{ type: "inputText", text: rawRequestResponses[request.id] || "Tool call declined." }],
-                                    success: false
-                                  })}
-                                  type="button"
-                                >
-                                  Decline
-                                </button>
+                                <button class="flex-1 px-4 py-2 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700 shadow-sm transition-all" onclick={() => void resolvePendingRequest(request, { decision: "accept" })}>{m.approve()}</button>
+                                <button class="flex-1 px-4 py-2 bg-amber-100 text-amber-700 border border-amber-200 rounded-xl text-xs font-bold hover:bg-amber-200 transition-all" onclick={() => void resolvePendingRequest(request, { decision: "acceptForSession" })}>{m.session()}</button>
+                                <button class="flex-1 px-4 py-2 bg-gray-100 text-gray-600 rounded-xl text-xs font-bold hover:bg-gray-200 transition-all" onclick={() => void resolvePendingRequest(request, { decision: "decline" })}>{m.decline()}</button>
                               </div>
-                            </div>
-                          {/if}
+                            {:else if request.method === "item/tool/call"}
+                              <div class="space-y-3">
+                                <div class="rounded-xl border border-gray-200 bg-gray-50 p-3">
+                                  <div class="flex flex-wrap items-center gap-2 text-xs font-bold text-gray-500">
+                                    <span>{m.tool_call()}</span>
+                                    <span class="rounded-full bg-white px-2 py-0.5 text-gray-700">
+                                      {String(request.params.namespace ?? "tool")} / {String(request.params.tool ?? "unknown")}
+                                    </span>
+                                  </div>
+                                  <pre class="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-white p-2 text-[11px] text-gray-600">{JSON.stringify(request.params.arguments ?? {}, null, 2)}</pre>
+                                </div>
+                                <textarea
+                                  class="min-h-24 w-full rounded-xl border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-800 focus:border-amber-500 focus:outline-none"
+                                  oninput={(event) => updateRawRequestResponse(request.id, (event.currentTarget as HTMLTextAreaElement).value)}
+                                  placeholder={ui.typeYourResponse}
+                                  value={rawRequestResponses[request.id] ?? ""}
+                                ></textarea>
+                                <div class="flex flex-wrap gap-2">
+                                  <button
+                                    class="flex-1 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition-all hover:bg-amber-700"
+                                    onclick={() => void resolvePendingRequest(request, {
+                                      contentItems: [{ type: "inputText", text: rawRequestResponses[request.id] ?? "" }],
+                                      success: true
+                                    })}
+                                    type="button"
+                                  >
+                                    {ui.submitResponse}
+                                  </button>
+                                  <button
+                                    class="flex-1 rounded-xl bg-gray-100 px-4 py-2 text-xs font-bold text-gray-600 transition-all hover:bg-gray-200"
+                                    onclick={() => void resolvePendingRequest(request, {
+                                      contentItems: [{ type: "inputText", text: rawRequestResponses[request.id] || "Tool call declined." }],
+                                      success: false
+                                    })}
+                                    type="button"
+                                  >
+                                    Decline
+                                  </button>
+                                </div>
+                              </div>
+                            {/if}
+                          </div>
                         </div>
-                      </div>
+                      {/if}
                     {/each}
                   </div>
                 {/if}

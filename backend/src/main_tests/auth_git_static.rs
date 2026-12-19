@@ -1252,6 +1252,20 @@ async fn websocket_profile_request_slot_waits_for_transient_capacity() {
     let _ = fs::remove_dir_all(sandbox);
 }
 
+fn cache_entry_with_size(response_bytes: usize) -> CachedResponse {
+    CachedResponse {
+        method: "runtime/status".to_string(),
+        params_hash: "params".to_string(),
+        response_bytes,
+        message: ServerEnvelope::Response {
+            id: "response".to_string(),
+            ok: true,
+            result: None,
+            error: None,
+        },
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_response_cache_prunes_oldest_entries_at_cap() {
     let sandbox = unique_test_dir("ws-cache-cap");
@@ -1260,52 +1274,98 @@ async fn websocket_response_cache_prunes_oldest_entries_at_cap() {
     fs::create_dir_all(&workspace).unwrap();
     fs::create_dir_all(&codex_home).unwrap();
     let state = test_state(workspace.clone(), vec![workspace], codex_home);
-    let now = Instant::now();
-
     {
         let mut cache = state.response_cache.lock().await;
         for index in 0..=RESPONSE_CACHE_MAX_ENTRIES {
-            cache.insert(
-                format!("key-{index}"),
-                CachedResponse {
-                    created_at: now
-                        - Duration::from_millis(
-                            (RESPONSE_CACHE_MAX_ENTRIES.saturating_sub(index)) as u64,
-                        ),
-                    method: "runtime/status".to_string(),
-                    params_hash: request_params_hash(&json!({ "index": index })),
-                    response_bytes: 64,
-                    message: ServerEnvelope::Response {
-                        id: index.to_string(),
-                        ok: true,
-                        result: Some(json!({ "index": index })),
-                        error: None,
-                    },
-                },
-            );
+            cache.insert(&format!("key-{index}"), cache_entry_with_size(64));
         }
+        assert_eq!(
+            cache.usage(),
+            (RESPONSE_CACHE_MAX_ENTRIES, 64 * RESPONSE_CACHE_MAX_ENTRIES)
+        );
     }
 
-    prime_websocket_response_cache(
-        &state,
-        "new-key",
-        "runtime/status",
-        &request_params_hash(&json!({ "new": true })),
-        ServerEnvelope::Response {
-            id: "new-key".to_string(),
-            ok: true,
-            result: Some(json!({ "new": true })),
-            error: None,
-        },
-    )
-    .await;
-
-    let cache = state.response_cache.lock().await;
-    assert!(cache.len() <= RESPONSE_CACHE_MAX_ENTRIES);
-    assert!(!cache.contains_key("key-0"));
-    assert!(cache.contains_key("new-key"));
-
+    let message = ServerEnvelope::Response {
+        id: "new-key".to_string(),
+        ok: true,
+        result: Some(json!({ "new": true })),
+        error: None,
+    };
+    let bytes = serde_json::to_vec(&message).unwrap().len();
+    prime_websocket_response_cache(&state, "new-key", "runtime/status", "params", message).await;
+    assert_eq!(
+        state.response_cache.lock().await.usage(),
+        (
+            RESPONSE_CACHE_MAX_ENTRIES,
+            64 * (RESPONSE_CACHE_MAX_ENTRIES - 1) + bytes
+        )
+    );
+    for key in ["key-0", "key-1"] {
+        assert!(matches!(
+            cached_response(&state, key, "runtime/status", "params").await,
+            CachedResponseLookup::Miss
+        ));
+    }
+    for key in ["key-2", "new-key"] {
+        assert!(matches!(
+            cached_response(&state, key, "runtime/status", "params").await,
+            CachedResponseLookup::Hit(_)
+        ));
+    }
     let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test]
+async fn websocket_response_cache_tracks_byte_eviction_and_expired_id_reuse() {
+    let root = unique_test_dir("ws-cache-bytes");
+    let state = test_state(root.clone(), vec![root.clone()], root.join("home"));
+    let small = RESPONSE_CACHE_MAX_ENTRY_BYTES / 4;
+    let count = RESPONSE_CACHE_MAX_BYTES / small;
+    {
+        let mut cache = state.response_cache.lock().await;
+        for index in 0..count {
+            cache.insert(&format!("key-{index}"), cache_entry_with_size(small));
+        }
+        cache.insert(
+            "large",
+            cache_entry_with_size(RESPONSE_CACHE_MAX_ENTRY_BYTES),
+        );
+        assert_eq!(cache.usage(), (count - 3, RESPONSE_CACHE_MAX_BYTES));
+    }
+    for key in ["key-0", "key-1", "key-2", "key-3"] {
+        assert!(matches!(
+            cached_response(&state, key, "runtime/status", "params").await,
+            CachedResponseLookup::Miss
+        ));
+    }
+    assert!(matches!(
+        cached_response(&state, "key-4", "runtime/status", "params").await,
+        CachedResponseLookup::Hit(_)
+    ));
+    state.response_cache.lock().await.expire_oldest();
+    assert!(matches!(
+        cached_response(&state, "key-4", "runtime/status", "params").await,
+        CachedResponseLookup::Miss
+    ));
+    {
+        let mut cache = state.response_cache.lock().await;
+        assert_eq!(cache.usage(), (count - 4, RESPONSE_CACHE_MAX_BYTES - small));
+        cache.insert("key-4", cache_entry_with_size(small));
+        cache.expire_oldest();
+    }
+    assert!(matches!(
+        cached_response(&state, "key-5", "runtime/status", "params").await,
+        CachedResponseLookup::Miss
+    ));
+    assert!(matches!(
+        cached_response(&state, "key-4", "runtime/status", "params").await,
+        CachedResponseLookup::Hit(_)
+    ));
+    assert_eq!(
+        state.response_cache.lock().await.usage(),
+        (count - 4, RESPONSE_CACHE_MAX_BYTES - small)
+    );
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

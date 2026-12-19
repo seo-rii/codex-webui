@@ -51,12 +51,9 @@ async fn websocket_replay_counts_escaped_json_and_moves_the_original_to_the_wait
         assert_eq!(body.as_ptr() as usize, allocation);
         let cache = state.response_cache.lock().await;
         if extra == 0 {
-            assert_eq!(
-                cache["request"].response_bytes,
-                RESPONSE_CACHE_MAX_ENTRY_BYTES
-            );
+            assert_eq!(cache.usage(), (1, RESPONSE_CACHE_MAX_ENTRY_BYTES));
         } else {
-            assert!(cache.is_empty());
+            assert_eq!(cache.usage(), (0, 0));
         }
     }
 }
@@ -96,13 +93,7 @@ async fn websocket_replay_joins_or_replays_completion_without_dispatching_twice(
         register_inflight_request(&state, "request", "turn/send", "other", &second).await,
         InflightRequestRegistration::CacheConflict
     ));
-    state
-        .response_cache
-        .lock()
-        .await
-        .get_mut("request")
-        .unwrap()
-        .created_at = Instant::now() - CACHE_TTL;
+    state.response_cache.lock().await.expire_oldest();
     assert!(matches!(
         register_inflight_request(&state, "request", "turn/send", "other", &second).await,
         InflightRequestRegistration::Started(_)
@@ -139,7 +130,7 @@ async fn websocket_replay_late_completion_cannot_resolve_a_reused_id_or_cache_a_
     )
     .await;
     assert!(rx.try_recv().is_err());
-    assert!(state.response_cache.lock().await.is_empty());
+    assert_eq!(state.response_cache.lock().await.usage(), (0, 0));
 
     let (other, mut other_rx, _) = WsOutbound::new(1);
     assert!(matches!(
@@ -158,7 +149,7 @@ async fn websocket_replay_late_completion_cannot_resolve_a_reused_id_or_cache_a_
             matches!(reply, ServerEnvelope::Response {ok: false, error: Some(reason), ..} if reason == "busy")
         );
     }
-    assert!(state.response_cache.lock().await.is_empty());
+    assert_eq!(state.response_cache.lock().await.usage(), (0, 0));
     assert!(state.inflight_requests.lock().await.is_empty());
 }
 

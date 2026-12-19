@@ -80,7 +80,7 @@ pub(crate) struct AppState {
     pub(crate) app_servers: AppServerManager,
     pub(crate) http: reqwest::Client,
     pub(crate) login_attempts: Arc<Mutex<HashMap<String, Vec<u128>>>>,
-    pub(crate) response_cache: Arc<Mutex<HashMap<String, CachedResponse>>>,
+    pub(crate) response_cache: Arc<Mutex<ResponseCache>>,
     pub(crate) session_thread_cache: Arc<Mutex<HashMap<String, CachedSessionThreads>>>,
     pub(crate) session_thread_cache_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) session_search_text_cache: Arc<Mutex<HashMap<String, CachedSessionSearchText>>>,
@@ -178,7 +178,6 @@ impl RuntimeProfileMonitorHandle {
 
 #[derive(Clone)]
 pub(crate) struct CachedResponse {
-    pub(crate) created_at: Instant,
     pub(crate) method: String,
     pub(crate) params_hash: String,
     pub(crate) response_bytes: usize,

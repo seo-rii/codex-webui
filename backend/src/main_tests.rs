@@ -119,7 +119,7 @@ fn test_state(project_root: PathBuf, allowed_roots: Vec<PathBuf>, codex_home: Pa
         app_servers: AppServerManager::new(AppServerClientConfig::default()),
         http: reqwest::Client::new(),
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
-        response_cache: Arc::new(Mutex::new(HashMap::new())),
+        response_cache: Arc::new(Mutex::new(ResponseCache::default())),
         session_thread_cache: Arc::new(Mutex::new(HashMap::new())),
         session_thread_cache_locks: Arc::new(Mutex::new(HashMap::new())),
         session_search_text_cache: Arc::new(Mutex::new(HashMap::new())),

@@ -1,5 +1,56 @@
 use super::*;
 
+// All entries have the same TTL. Completions are inserted under the cache
+// lock, so expiration and both capacity limits can evict from the same end.
+// Share request IDs between the lookup table and the insertion queue.
+#[derive(Default)]
+pub(crate) struct ResponseCache {
+    entries: HashMap<Arc<str>, CachedResponse>,
+    order: VecDeque<(Instant, Arc<str>)>,
+    bytes: usize,
+}
+
+impl ResponseCache {
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        (self.entries.len(), self.bytes)
+    }
+
+    pub(crate) fn insert(&mut self, request_id: &str, response: CachedResponse) {
+        let key: Arc<str> = request_id.into();
+        // Registration only admits a cache miss. Keep the first response
+        // and its position even if an ID is accidentally completed twice.
+        let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(key.clone())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        self.bytes += response.response_bytes;
+        slot.insert(response);
+        self.order.push_back((now, key));
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some((created_at, key)) = self.order.front() {
+            if self.entries.len() <= RESPONSE_CACHE_MAX_ENTRIES
+                && self.bytes <= RESPONSE_CACHE_MAX_BYTES
+                && now.duration_since(*created_at) < CACHE_TTL
+            {
+                break;
+            }
+            if let Some(removed) = self.entries.remove(key) {
+                self.bytes -= removed.response_bytes;
+            }
+            self.order.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_oldest(&mut self) {
+        self.order.front_mut().unwrap().0 = Instant::now() - CACHE_TTL;
+    }
+}
+
 pub(crate) enum CachedResponseLookup {
     Hit(ServerEnvelope),
     Conflict,
@@ -22,11 +73,8 @@ pub(crate) async fn cached_response(
     params_hash: &str,
 ) -> CachedResponseLookup {
     let mut cache = state.response_cache.lock().await;
-    match cache.get(request_id) {
-        Some(entry) if entry.created_at.elapsed() >= CACHE_TTL => {
-            cache.remove(request_id);
-            CachedResponseLookup::Miss
-        }
+    cache.prune(Instant::now());
+    match cache.entries.get(request_id) {
         Some(entry) if entry.method == method && entry.params_hash == params_hash => {
             CachedResponseLookup::Hit(entry.message.clone())
         }
@@ -57,44 +105,6 @@ fn response_cache_bytes(message: &ServerEnvelope) -> Option<usize> {
     let mut size = Counter(0);
     serde_json::to_writer(&mut size, message).ok()?;
     Some(size.0)
-}
-
-fn prune_response_cache(cache: &mut HashMap<String, CachedResponse>) {
-    let now = Instant::now();
-    let mut total_bytes = 0;
-    cache.retain(|_, entry| {
-        if now.duration_since(entry.created_at) >= CACHE_TTL {
-            return false;
-        }
-        total_bytes += entry.response_bytes;
-        true
-    });
-    if cache.len() <= RESPONSE_CACHE_MAX_ENTRIES && total_bytes <= RESPONSE_CACHE_MAX_BYTES {
-        return;
-    }
-    // At steady state evicting a single oldest entry usually suffices.
-    if cache.len() <= RESPONSE_CACHE_MAX_ENTRIES + 1
-        && let Some((key, oldest)) = cache.iter().min_by_key(|(_, entry)| entry.created_at)
-        && total_bytes.saturating_sub(oldest.response_bytes) <= RESPONSE_CACHE_MAX_BYTES
-    {
-        let key = key.clone();
-        cache.remove(&key);
-        return;
-    }
-
-    let mut entries = cache
-        .iter()
-        .map(|(key, entry)| (key.clone(), entry.created_at))
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(_, created_at)| *created_at);
-    for (key, _) in entries.into_iter() {
-        if cache.len() <= RESPONSE_CACHE_MAX_ENTRIES && total_bytes <= RESPONSE_CACHE_MAX_BYTES {
-            break;
-        }
-        if let Some(removed) = cache.remove(&key) {
-            total_bytes = total_bytes.saturating_sub(removed.response_bytes);
-        }
-    }
 }
 
 pub(crate) async fn register_inflight_request(
@@ -176,16 +186,14 @@ pub(crate) async fn resolve_inflight_request(
         drop(inflight);
         if let Some((mut cache, response_bytes, message)) = insertion {
             cache.insert(
-                request_id.to_owned(),
+                request_id,
                 CachedResponse {
-                    created_at: Instant::now(),
                     method: request.method,
                     params_hash: request.params_hash,
                     response_bytes,
                     message,
                 },
             );
-            prune_response_cache(&mut cache);
         }
         request.waiters
     };

@@ -178,16 +178,8 @@ async fn handle_http_inner(
                     );
                 }
 
-                let (response_cache_entries, response_cache_bytes) = {
-                    let cache = state.response_cache.lock().await;
-                    (
-                        cache.len(),
-                        cache
-                            .values()
-                            .map(|entry| entry.response_bytes)
-                            .sum::<usize>(),
-                    )
-                };
+                let (response_cache_entries, response_cache_bytes) =
+                    state.response_cache.lock().await.usage();
                 let session_thread_cache_entries = state.session_thread_cache.lock().await.len();
                 let (session_search_cache_entries, session_search_cache_bytes) = {
                     let cache = state.session_search_text_cache.lock().await;

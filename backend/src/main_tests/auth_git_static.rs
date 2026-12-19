@@ -935,6 +935,22 @@ async fn external_host_without_auth_config_still_requires_authentication() {
     let _ = fs::remove_dir_all(sandbox);
 }
 
+async fn prime_websocket_response_cache(
+    state: &AppState,
+    request_key: &str,
+    method: &str,
+    params_hash: &str,
+    response: ServerEnvelope,
+) {
+    let (tx, _rx, _invalidated) = WsOutbound::new(1);
+    let InflightRequestRegistration::Started(started_at) =
+        register_inflight_request(state, request_key, method, params_hash, &tx).await
+    else {
+        panic!("expected a new request");
+    };
+    resolve_inflight_request(state, request_key, started_at, response, true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_response_cache_is_partitioned_by_role_method_and_params() {
     let sandbox = unique_test_dir("ws-cache-partition");
@@ -948,7 +964,7 @@ async fn websocket_response_cache_is_partitioned_by_role_method_and_params() {
     let params = json!({ "value": "admin-only" });
     let params_hash = request_params_hash(&params);
     let admin_key = request_cache_key("default", request_id, UserRole::Admin);
-    cache_response(
+    prime_websocket_response_cache(
         &state,
         &admin_key,
         method,
@@ -963,6 +979,11 @@ async fn websocket_response_cache_is_partitioned_by_role_method_and_params() {
     .await;
 
     let viewer_key = request_cache_key("default", request_id, UserRole::Viewer);
+    let other_profile_key = request_cache_key("other", request_id, UserRole::Admin);
+    assert!(matches!(
+        cached_response(&state, &other_profile_key, method, &params_hash).await,
+        CachedResponseLookup::Miss
+    ));
     assert!(matches!(
         cached_response(&state, &viewer_key, method, &params_hash).await,
         CachedResponseLookup::Miss
@@ -1001,7 +1022,7 @@ async fn websocket_inflight_requests_reject_id_reuse_with_different_payloads() {
     assert!(matches!(
         register_inflight_request(&state, &request_key, "session/get", &params_hash, &first_tx)
             .await,
-        InflightRequestRegistration::Started
+        InflightRequestRegistration::Started(_)
     ));
     assert!(matches!(
         register_inflight_request(
@@ -1057,7 +1078,7 @@ async fn websocket_inflight_requests_limit_join_waiters() {
     assert!(matches!(
         register_inflight_request(&state, &request_key, "session/get", &params_hash, &first_tx)
             .await,
-        InflightRequestRegistration::Started
+        InflightRequestRegistration::Started(_)
     ));
 
     for _ in 1..INFLIGHT_REQUEST_MAX_WAITERS {
@@ -1098,22 +1119,25 @@ async fn websocket_inflight_resolution_drops_saturated_waiters_without_blocking(
     tx.try_send(ServerEnvelope::Pong { nonce: None })
         .expect("test channel should fill");
 
-    assert!(matches!(
-        register_inflight_request(&state, &request_key, "session/get", &params_hash, &tx).await,
-        InflightRequestRegistration::Started
-    ));
+    let InflightRequestRegistration::Started(started_at) =
+        register_inflight_request(&state, &request_key, "session/get", &params_hash, &tx).await
+    else {
+        panic!("expected a new request");
+    };
 
     tokio::time::timeout(
         Duration::from_millis(100),
         resolve_inflight_request(
             &state,
             &request_key,
+            started_at,
             ServerEnvelope::Response {
                 id: "client-id".to_string(),
                 ok: true,
                 result: Some(json!({ "ok": true })),
                 error: None,
             },
+            true,
         ),
     )
     .await
@@ -1262,7 +1286,7 @@ async fn websocket_response_cache_prunes_oldest_entries_at_cap() {
         }
     }
 
-    cache_response(
+    prime_websocket_response_cache(
         &state,
         "new-key",
         "runtime/status",
@@ -1295,7 +1319,7 @@ async fn websocket_response_cache_skips_oversized_entries() {
     let params_hash = request_params_hash(&json!({}));
     let request_key = request_cache_key("default", "large-response", UserRole::Admin);
 
-    cache_response(
+    prime_websocket_response_cache(
         &state,
         &request_key,
         "session/get",

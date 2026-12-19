@@ -329,15 +329,12 @@ pub(crate) fn encode_server_envelope(
 ) -> std::result::Result<Message, String> {
     let encoded = serde_json::to_vec(&message).map_err(|error| error.to_string())?;
     if gzip_response && encoded.len() >= WS_GZIP_RESPONSE_THRESHOLD {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut encoder = GzEncoder::new(WS_GZIP_FRAME_MAGIC.to_vec(), Compression::fast());
         encoder
             .write_all(&encoded)
             .map_err(|error| error.to_string())?;
-        let compressed = encoder.finish().map_err(|error| error.to_string())?;
-        if compressed.len().saturating_add(WS_GZIP_FRAME_MAGIC.len()) < encoded.len() {
-            let mut frame = Vec::with_capacity(WS_GZIP_FRAME_MAGIC.len() + compressed.len());
-            frame.extend_from_slice(WS_GZIP_FRAME_MAGIC);
-            frame.extend_from_slice(&compressed);
+        let frame = encoder.finish().map_err(|error| error.to_string())?;
+        if frame.len() < encoded.len() {
             return Ok(Message::Binary(frame.into()));
         }
     }
@@ -434,17 +431,21 @@ async fn handle_ws_message(
                     }
                 };
 
-            let params_hash = request_params_hash(&params);
-            let request_key = request_cache_key(&request_profile_id, &id, auth.role);
-            let use_request_replay = ws_method_uses_request_replay(&method);
-
-            if use_request_replay {
-                match cached_response(state, &request_key, &method, &params_hash).await {
-                    CachedResponseLookup::Hit(cached) => {
+            let replay = if ws_method_uses_request_replay(&method) {
+                let params_hash = request_params_hash(&params);
+                let request_key = request_cache_key(&request_profile_id, &id, auth.role);
+                match register_inflight_request(state, &request_key, &method, &params_hash, out_tx)
+                    .await
+                {
+                    InflightRequestRegistration::Started(started_at) => {
+                        Some((request_key, started_at))
+                    }
+                    InflightRequestRegistration::Joined => return Ok(()),
+                    InflightRequestRegistration::Cached(cached) => {
                         let _ = queue_ws_envelope(out_tx, cached, "cached-response");
                         return Ok(());
                     }
-                    CachedResponseLookup::Conflict => {
+                    InflightRequestRegistration::CacheConflict => {
                         let _ = queue_ws_envelope(
                             out_tx,
                             ServerEnvelope::Response {
@@ -460,14 +461,6 @@ async fn handle_ws_message(
                         );
                         return Ok(());
                     }
-                    CachedResponseLookup::Miss => {}
-                }
-
-                match register_inflight_request(state, &request_key, &method, &params_hash, out_tx)
-                    .await
-                {
-                    InflightRequestRegistration::Started => {}
-                    InflightRequestRegistration::Joined => return Ok(()),
                     InflightRequestRegistration::Conflict => {
                         let _ = queue_ws_envelope(
                             out_tx,
@@ -498,7 +491,9 @@ async fn handle_ws_message(
                         return Ok(());
                     }
                 }
-            }
+            } else {
+                None
+            };
 
             let Some(_profile_permit) =
                 try_acquire_profile_ws_request_slot(state, &request_profile_id).await
@@ -511,8 +506,8 @@ async fn handle_ws_message(
                         "Too many concurrent websocket requests for this profile.".to_string(),
                     ),
                 };
-                if use_request_replay {
-                    resolve_inflight_request(state, &request_key, message).await;
+                if let Some((request_key, started_at)) = replay {
+                    resolve_inflight_request(state, &request_key, started_at, message, false).await;
                 } else {
                     let _ = queue_ws_envelope(out_tx, message, "profile-concurrency-limit");
                 }
@@ -532,13 +527,13 @@ async fn handle_ws_message(
             .await
             {
                 Ok(result) => ServerEnvelope::Response {
-                    id: id.clone(),
+                    id,
                     ok: true,
                     result: Some(result),
                     error: None,
                 },
                 Err(error) => ServerEnvelope::Response {
-                    id: id.clone(),
+                    id,
                     ok: false,
                     result: None,
                     error: Some(redact_user_facing_error(&error.to_string())),
@@ -627,9 +622,8 @@ async fn handle_ws_message(
                 });
             }
 
-            if use_request_replay {
-                cache_response(state, &request_key, &method, &params_hash, message.clone()).await;
-                resolve_inflight_request(state, &request_key, message).await;
+            if let Some((request_key, started_at)) = replay {
+                resolve_inflight_request(state, &request_key, started_at, message, true).await;
             } else {
                 let _ = queue_ws_envelope(out_tx, message, "response");
             }

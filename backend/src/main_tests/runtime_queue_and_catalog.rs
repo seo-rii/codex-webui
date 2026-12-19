@@ -1,5 +1,167 @@
 use super::*;
 
+fn websocket_replay_state() -> AppState {
+    let root = unique_test_dir("ws-replay");
+    test_state(root.clone(), vec![root.clone()], root.join("home"))
+}
+
+fn websocket_replay_response(text: String) -> ServerEnvelope {
+    ServerEnvelope::Response {
+        id: "request".to_owned(),
+        ok: true,
+        result: Some(Value::String(text)),
+        error: None,
+    }
+}
+
+#[tokio::test]
+async fn websocket_replay_counts_escaped_json_and_moves_the_original_to_the_waiter() {
+    let prefix = "한글\n\"\0";
+    let overhead = serde_json::to_vec(&websocket_replay_response(prefix.to_owned()))
+        .unwrap()
+        .len();
+    for extra in [0, 1] {
+        let state = websocket_replay_state();
+        let (tx, mut rx, _) = WsOutbound::new(1);
+        let InflightRequestRegistration::Started(owner) =
+            register_inflight_request(&state, "request", "session/get", "params", &tx).await
+        else {
+            panic!("expected to own the request")
+        };
+        let text = format!(
+            "{prefix}{}",
+            "x".repeat(RESPONSE_CACHE_MAX_ENTRY_BYTES - overhead + extra)
+        );
+        let allocation = text.as_ptr() as usize;
+        resolve_inflight_request(
+            &state,
+            "request",
+            owner,
+            websocket_replay_response(text),
+            true,
+        )
+        .await;
+        let ServerEnvelope::Response {
+            result: Some(Value::String(body)),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("missing response body")
+        };
+        assert_eq!(body.as_ptr() as usize, allocation);
+        let cache = state.response_cache.lock().await;
+        if extra == 0 {
+            assert_eq!(
+                cache["request"].response_bytes,
+                RESPONSE_CACHE_MAX_ENTRY_BYTES
+            );
+        } else {
+            assert!(cache.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn websocket_replay_joins_or_replays_completion_without_dispatching_twice() {
+    let state = websocket_replay_state();
+    let (first, mut first_rx, _) = WsOutbound::new(1);
+    let (second, mut second_rx, _) = WsOutbound::new(1);
+    let InflightRequestRegistration::Started(owner) =
+        register_inflight_request(&state, "request", "turn/send", "params", &first).await
+    else {
+        panic!("expected to own the request")
+    };
+    let error = ServerEnvelope::Response {
+        id: "request".into(),
+        ok: false,
+        result: None,
+        error: Some("failed".into()),
+    };
+    let ((), registration) = tokio::join!(
+        resolve_inflight_request(&state, "request", owner, error, true),
+        register_inflight_request(&state, "request", "turn/send", "params", &second)
+    );
+    let replay = match registration {
+        InflightRequestRegistration::Joined => second_rx.try_recv().unwrap(),
+        InflightRequestRegistration::Cached(message) => message,
+        _ => panic!("replayed mutation must not start again"),
+    };
+    for reply in [first_rx.try_recv().unwrap(), replay] {
+        assert!(
+            matches!(reply, ServerEnvelope::Response {ok: false, error: Some(reason), ..} if reason == "failed")
+        );
+    }
+    assert!(second_rx.try_recv().is_err());
+    assert!(matches!(
+        register_inflight_request(&state, "request", "turn/send", "other", &second).await,
+        InflightRequestRegistration::CacheConflict
+    ));
+    state
+        .response_cache
+        .lock()
+        .await
+        .get_mut("request")
+        .unwrap()
+        .created_at = Instant::now() - CACHE_TTL;
+    assert!(matches!(
+        register_inflight_request(&state, "request", "turn/send", "other", &second).await,
+        InflightRequestRegistration::Started(_)
+    ));
+}
+
+#[tokio::test]
+async fn websocket_replay_late_completion_cannot_resolve_a_reused_id_or_cache_a_limit_error() {
+    let state = websocket_replay_state();
+    let (tx, mut rx, _) = WsOutbound::new(2);
+    let expired = Instant::now() - INFLIGHT_REQUEST_TTL;
+    assert!(matches!(
+        register_inflight_request(&state, "request", "session/get", "old", &tx).await,
+        InflightRequestRegistration::Started(_)
+    ));
+    state
+        .inflight_requests
+        .lock()
+        .await
+        .get_mut("request")
+        .unwrap()
+        .created_at = expired;
+    let InflightRequestRegistration::Started(owner) =
+        register_inflight_request(&state, "request", "session/get", "new", &tx).await
+    else {
+        panic!("expired ID must be reusable")
+    };
+    resolve_inflight_request(
+        &state,
+        "request",
+        expired,
+        websocket_replay_response("old".into()),
+        true,
+    )
+    .await;
+    assert!(rx.try_recv().is_err());
+    assert!(state.response_cache.lock().await.is_empty());
+
+    let (other, mut other_rx, _) = WsOutbound::new(1);
+    assert!(matches!(
+        register_inflight_request(&state, "request", "session/get", "new", &other).await,
+        InflightRequestRegistration::Joined
+    ));
+    let limited = ServerEnvelope::Response {
+        id: "request".into(),
+        ok: false,
+        result: None,
+        error: Some("busy".into()),
+    };
+    resolve_inflight_request(&state, "request", owner, limited, false).await;
+    for reply in [rx.try_recv().unwrap(), other_rx.try_recv().unwrap()] {
+        assert!(
+            matches!(reply, ServerEnvelope::Response {ok: false, error: Some(reason), ..} if reason == "busy")
+        );
+    }
+    assert!(state.response_cache.lock().await.is_empty());
+    assert!(state.inflight_requests.lock().await.is_empty());
+}
+
 async fn mark_test_session_active(state: &AppState, session_id: &str) {
     state.active_turns.lock().await.insert(
         runtime_session_key("default", session_id),

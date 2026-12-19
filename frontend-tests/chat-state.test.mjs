@@ -130,6 +130,72 @@ test("active deltas preserve historical turn references in long transcripts", ()
   assert.equal(current.thread.turns[199].items[0].text, "hel");
 });
 
+test("starting, completing and hydrating a turn reuse unchanged history and patch rows", () => {
+  const detail = detailWithItems([], "completed");
+  const history = Array.from({ length: 100 }, (_, index) => ({
+    ...detail.thread.turns[0], id: `history-${index}`, startedAt: index + 1,
+    items: [{ id: "answer", type: "agentMessage", text: String(index) }]
+  }));
+  const initial = createConversationState({ ...detail, thread: { ...detail.thread, turns: history } });
+  const turn = { ...detail.thread.turns[0], startedAt: 101 };
+  let current = initial;
+  for (const [method, params] of [
+    ["turn/started", { turn: { ...turn, status: "inProgress" } }],
+    ["turn/completed", { turn }],
+    ["codex-webui/sessionHydrationChunk", { turns: [turn] }]
+  ]) {
+    current = applyStreamEvent(current, { kind: "notification", method, params });
+    assert.equal(current.thread.turns.length, 101);
+    assert.ok(initial.thread.turns.every((row, index) => row === current.thread.turns[index]), method);
+  }
+  const patched = mergeConversationState(current, { ...detail, thread: current.thread }, false);
+  assert.ok(patched.thread.turns.every((row, index) => row === current.thread.turns[index]));
+});
+
+test("interleaved deltas copy only the affected items and preserve prior state", () => {
+  const current = createConversationState(detailWithItems([
+    { id: "cmd", type: "commandExecution", aggregatedOutput: "abc", status: "running" },
+    { id: "reason", type: "reasoning", summary: ["first"] }
+  ]));
+  const emit = (state, method, params) => applyStreamEvent(state, {
+    kind: "notification", method, params: { turnId: "turn-1", ...params }
+  });
+  const after = emit(current, "item/commandExecution/outputDelta", { itemId: "cmd", delta: "def" });
+  const summary = emit(after, "item/reasoning/summaryTextDelta", { itemId: "reason", summaryIndex: 0, delta: " part" });
+  const plan = emit(summary, "item/plan/delta", { itemId: "plan", delta: "later" });
+  assert.equal(current.thread.turns[0].items[0].aggregatedOutput, "abc");
+  assert.equal(after.thread.turns[0].items[0].aggregatedOutput, "abcdef");
+  assert.equal(after.thread.turns[0].items[1], current.thread.turns[0].items[1]);
+  assert.deepEqual(after.thread.turns[0].items[1].summary, ["first"]);
+  assert.deepEqual(plan.thread.turns[0].items[1].summary, ["first part"]);
+  assert.equal(plan.thread.turns[0].items[2].text, "later");
+  assert.equal(plan.thread.turns[0].items[0], after.thread.turns[0].items[0]);
+  for (const key of ["livePlans", "liveDiffs", "pendingRequests", "hydration"]) {
+    assert.equal(plan[key], current[key], key);
+  }
+});
+
+test("plan and request events never mutate a shared earlier state", () => {
+  const initial = createConversationState(detailWithItems([]));
+  const plan = applyStreamEvent(initial, {
+    kind: "notification", method: "turn/plan/updated", params: { turnId: "turn-1", plan: [{ step: "check" }] }
+  });
+  const diff = applyStreamEvent(plan, {
+    kind: "notification", method: "turn/diff/updated", params: { turnId: "turn-1", diff: "+ added" }
+  });
+  const request = applyStreamEvent(diff, { kind: "serverRequest", method: "prompt", id: "1", params: {} });
+  const done = applyStreamEvent(request, {
+    kind: "notification", method: "turn/completed", params: { turnId: "turn-1" }
+  });
+  assert.deepEqual(initial.livePlans, {});
+  assert.equal(plan.livePlans["turn-1"].plan[0].step, "check");
+  assert.deepEqual(plan.liveDiffs, {});
+  assert.equal(diff.liveDiffs["turn-1"], "+ added");
+  assert.deepEqual(diff.pendingRequests, []);
+  assert.equal(request.pendingRequests.length, 1);
+  assert.deepEqual(done.livePlans, {});
+});
+
 test("a snapshot that already contains the delta remains exactly once", () => {
   const completeSnapshot = detailWithItems([{ id: "message-1", type: "agentMessage", text: "hello" }]);
   const current = createConversationState(completeSnapshot);

@@ -528,20 +528,16 @@ function mergeTurnStatus(existingStatus: string | null | undefined, incomingStat
 }
 
 function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], incomingFinal: CodexItem | null) {
+  if (incomingItems.length === 0) return existingItems;
   const existingById = new Map(existingItems.map((item) => [item.id, item] as const));
   const incomingById = new Map(incomingItems.map((item) => [item.id, item] as const));
   const incomingSubsetOfExisting = incomingItems.every((item) => existingById.has(item.id));
   const orderedBase = incomingSubsetOfExisting && existingItems.length >= incomingItems.length ? existingItems : incomingItems;
-  const merged = orderedBase.map((baseItem) => mergeItem(existingById.get(baseItem.id), incomingById.get(baseItem.id) ?? baseItem));
+  const merged = orderedBase.map((baseItem) => {
+    const incoming = incomingById.get(baseItem.id);
+    return incoming ? mergeItem(existingById.get(baseItem.id), incoming) : baseItem;
+  });
   const seenIds = new Set(merged.map((item) => item.id));
-
-  for (const item of incomingItems) {
-    if (seenIds.has(item.id)) {
-      continue;
-    }
-    merged.push(mergeItem(existingById.get(item.id), item));
-    seenIds.add(item.id);
-  }
 
   // Rows retained from the previous view can include an older answer. Keep
   // them before the current snapshot's final response when combining orders.
@@ -553,7 +549,7 @@ function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], 
     if (seenIds.has(item.id)) {
       continue;
     }
-    merged.push({ ...item });
+    merged.push(item);
     seenIds.add(item.id);
   }
 
@@ -607,6 +603,7 @@ function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], 
 }
 
 function mergeTurn(existingTurn: CodexTurn | undefined, incomingTurn: CodexTurn): CodexTurn {
+  if (existingTurn === incomingTurn) return existingTurn;
   if (!existingTurn) {
     return cloneTurn(incomingTurn);
   }
@@ -675,6 +672,16 @@ function turnChronologyValue(turn: CodexTurn) {
 }
 
 function normalizeTurnOrder(turns: CodexTurn[]) {
+  let previous = -Infinity;
+  for (const turn of turns) {
+    const order = turnChronologyValue(turn) ?? Infinity;
+    if (order < previous) return sortTurns(turns);
+    previous = order;
+  }
+  return turns;
+}
+
+function sortTurns(turns: CodexTurn[]) {
   return turns
     .map((turn, index) => ({
       turn,
@@ -697,24 +704,20 @@ function normalizeTurnOrder(turns: CodexTurn[]) {
 }
 
 function mergeTurns(existingTurns: CodexTurn[], incomingTurns: CodexTurn[], retainExistingOnly = true) {
-  const existingById = new Map(existingTurns.map((turn) => [turn.id, turn] as const));
-  const incomingById = new Map(incomingTurns.map((turn) => [turn.id, turn] as const));
   if (!retainExistingOnly) {
+    const existingById = new Map(existingTurns.map((turn) => [turn.id, turn] as const));
     return normalizeTurnOrder(incomingTurns.map((turn) => mergeTurn(existingById.get(turn.id), turn)));
   }
+  // Turn objects also key the render cache. Only replace rows present in
+  // this notification or hydration chunk.
+  const incomingById = new Map(incomingTurns.map((turn) => [turn.id, turn] as const));
   const merged = existingTurns.map((turn) => {
     const incomingTurn = incomingById.get(turn.id);
-    return incomingTurn ? mergeTurn(turn, incomingTurn) : cloneTurn(turn);
+    if (!incomingTurn) return turn;
+    incomingById.delete(turn.id);
+    return mergeTurn(turn, incomingTurn);
   });
-  const seenIds = new Set(merged.map((turn) => turn.id));
-
-  for (const turn of incomingTurns) {
-    if (seenIds.has(turn.id)) {
-      continue;
-    }
-    merged.push(mergeTurn(existingById.get(turn.id), turn));
-    seenIds.add(turn.id);
-  }
+  for (const turn of incomingById.values()) merged.push(cloneTurn(turn));
 
   return normalizeTurnOrder(merged);
 }
@@ -788,76 +791,66 @@ export function mergeConversationState(
   detail: SessionDetailPayload,
   retainCurrentOnlyTurns = true
 ): ConversationState {
-  const incoming = createConversationState(detail);
-  const incomingSettled = !isLiveThreadStatus(incoming.thread.status) && !incoming.activeTurnId;
-  const mergedTurns = mergeTurns(current.thread.turns, incoming.thread.turns, retainCurrentOnlyTurns).map((turn) =>
+  const incomingSettled = !isLiveThreadStatus(detail.thread.status) && !detail.activeTurnId;
+  const mergedTurns = mergeTurns(current.thread.turns, detail.thread.turns, retainCurrentOnlyTurns).map((turn) =>
     incomingSettled && turn.status === "inProgress" &&
-    (!retainCurrentOnlyTurns || incoming.thread.turns.some((candidate) => candidate.id === turn.id))
+    (!retainCurrentOnlyTurns || detail.thread.turns.some((candidate) => candidate.id === turn.id))
       ? {
           ...turn,
-          status: incoming.thread.status === "failed" || incoming.thread.status === "error" ? "failed" : "completed",
+          status: detail.thread.status === "failed" || detail.thread.status === "error" ? "failed" : "completed",
           completionInferred: true,
           completedAt: turn.completedAt ?? Date.now()
         }
       : turn
   );
   const hasLiveTurn = mergedTurns.some((turn) => String(turn.status ?? "") === "inProgress");
-  const staleIncomingLiveStatus = !hasLiveTurn && isLiveThreadStatus(incoming.thread.status);
+  const staleIncomingLiveStatus = !hasLiveTurn && isLiveThreadStatus(detail.thread.status);
   const threadStatus = hasLiveTurn
-    ? (isLiveThreadStatus(incoming.thread.status) ? incoming.thread.status : current.thread.status || "running")
+    ? (isLiveThreadStatus(detail.thread.status) ? detail.thread.status : current.thread.status || "running")
     : staleIncomingLiveStatus
       ? current.thread.status
-      : incoming.thread.status;
+      : detail.thread.status;
   const activeTurnId = hasLiveTurn
-    ? (incoming.activeTurnId && mergedTurns.some((turn) => turn.id === incoming.activeTurnId && turn.status === "inProgress")
-        ? incoming.activeTurnId
+    ? (detail.activeTurnId && mergedTurns.some((turn) => turn.id === detail.activeTurnId && turn.status === "inProgress")
+        ? detail.activeTurnId
         : (mergedTurns.find((turn) => turn.status === "inProgress")?.id ?? null))
     : null;
   const livePlans = pruneLivePlansForRunningTurns(current.livePlans, mergedTurns);
 
   return {
-    ...incoming,
+    ...detail,
     activeTurnId,
     thread: {
       ...current.thread,
-      ...incoming.thread,
+      ...detail.thread,
       turns: mergedTurns,
       status: threadStatus,
-      updatedAt: Math.max(Number(current.thread.updatedAt ?? 0), Number(incoming.thread.updatedAt ?? 0))
+      updatedAt: Math.max(Number(current.thread.updatedAt ?? 0), Number(detail.thread.updatedAt ?? 0))
     },
-    queue: mergeQueue(current.queue, incoming.queue),
-    pendingRequests: mergePendingRequests(current.pendingRequests, incoming.pendingRequests),
-    goal: incoming.goal ?? current.goal ?? null,
-    tokenUsage: incoming.tokenUsage ?? current.tokenUsage ?? null,
-    hydration: mergeHydration(current.hydration, incoming.hydration, mergedTurns.length),
+    queue: mergeQueue(current.queue, detail.queue),
+    pendingRequests: mergePendingRequests(current.pendingRequests, detail.pendingRequests),
+    goal: detail.goal ?? current.goal ?? null,
+    tokenUsage: detail.tokenUsage ?? current.tokenUsage ?? null,
+    hydration: mergeHydration(current.hydration, detail.hydration, mergedTurns.length),
     livePlans,
-    liveDiffs: {
-      ...current.liveDiffs
-    }
+    liveDiffs: current.liveDiffs
   };
 }
 
 export function applyStreamEvent(current: ConversationState, event: StreamEvent): ConversationState {
   const next: ConversationState = {
     ...current,
-    thread: {
-      ...current.thread,
-      turns: current.thread.turns
-    },
-    pendingRequests: [...current.pendingRequests],
-    hydration: { ...current.hydration },
-    livePlans: { ...current.livePlans },
-    liveDiffs: { ...current.liveDiffs }
+    thread: { ...current.thread }
   };
 
   if (event.kind === "serverRequest") {
     if (!next.pendingRequests.some((request) => request.id === event.id)) {
-      next.pendingRequests.push({
+      next.pendingRequests = [...current.pendingRequests, {
         id: event.id,
         method: event.method,
         params: event.params,
         createdAt: new Date().toISOString()
-      });
+      }];
     }
     return next;
   }
@@ -1059,6 +1052,7 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
 
   if (method === "turn/plan/updated") {
     const turnId = String(params.turnId ?? "");
+    next.livePlans = { ...current.livePlans };
     next.livePlans[turnId] = {
       explanation: (params.explanation as string | null | undefined) ?? null,
       plan: Array.isArray(params.plan) ? (params.plan as Array<{ step: string; status: string }>) : []
@@ -1068,7 +1062,7 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
 
   if (method === "turn/diff/updated") {
     const turnId = String(params.turnId ?? "");
-    next.liveDiffs[turnId] = String(params.diff ?? "");
+    next.liveDiffs = { ...current.liveDiffs, [turnId]: String(params.diff ?? "") };
     return next;
   }
 
@@ -1184,7 +1178,8 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
       entry.id === turn.id && terminalHistoryStatuses.has(entry.status)
     )) return next;
     next.activeTurnId = method === "turn/started" ? turn.id : next.activeTurnId === turn.id ? null : next.activeTurnId;
-    if (method === "turn/completed") {
+    if (method === "turn/completed" && next.livePlans[turn.id]) {
+      next.livePlans = { ...current.livePlans };
       delete next.livePlans[turn.id];
     }
     if (method === "turn/started") {
@@ -1226,117 +1221,51 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     return next;
   }
 
-  if (method === "item/agentMessage/delta" || method === "item/plan/delta") {
-    const turnId = String(params.turnId ?? "");
-    const itemId = String(params.itemId ?? "");
-    if (!turnId) {
-      return next;
-    }
-    const withoutRealtime = withoutRealtimeTurn(next);
-    next.thread.turns = withoutRealtime.thread.turns;
-    next.activeTurnId = withoutRealtime.activeTurnId;
-    const seeded = ensureTurn(next, turnId, {
-      status: isLiveThreadStatus(next.thread.status) ? "inProgress" : "completed"
-    });
-    const type = method === "item/agentMessage/delta" ? "agentMessage" : "plan";
-    const existing =
-      seeded.turn.items.find((candidate) => candidate.id === itemId) ??
-      ({
-        id: itemId,
-        type,
-        text: ""
-      } satisfies CodexItem);
-
-    upsertItem(seeded.turn, {
-      ...existing,
-      text: `${String(existing.text ?? "")}${String(params.delta ?? "")}`
-    });
-    next.thread.turns = seeded.turns;
-    if (isLiveThreadStatus(next.thread.status) && seeded.turn.status === "inProgress" && !next.activeTurnId) {
-      next.activeTurnId = turnId;
-    }
-    return next;
-  }
-
   if (
+    method === "item/agentMessage/delta" ||
+    method === "item/plan/delta" ||
     method === "item/reasoning/textDelta" ||
     method === "item/reasoning/summaryTextDelta" ||
-    method === "item/reasoning/summaryPartAdded"
+    method === "item/reasoning/summaryPartAdded" ||
+    method === "item/commandExecution/outputDelta"
   ) {
     const turnId = String(params.turnId ?? "");
     const itemId = String(params.itemId ?? "");
-    if (!turnId) {
-      return next;
-    }
+    if (!turnId || !itemId) return current;
     const withoutRealtime = withoutRealtimeTurn(next);
-    next.thread.turns = withoutRealtime.thread.turns;
     next.activeTurnId = withoutRealtime.activeTurnId;
-    const seeded = ensureTurn(next, turnId, {
+    const { turn, turns } = ensureTurn(withoutRealtime, turnId, {
       status: isLiveThreadStatus(next.thread.status) ? "inProgress" : "completed"
     });
-    const existing =
-      seeded.turn.items.find((candidate) => candidate.id === itemId) ??
-      ({
-        id: itemId,
-        type: "reasoning",
-        text: "",
-        summary: []
-      } satisfies CodexItem);
 
-    const summary = Array.isArray(existing.summary) ? existing.summary.map((entry) => String(entry)) : [];
-    const summaryIndex = Number(params.summaryIndex ?? 0);
-
-    if (method === "item/reasoning/summaryPartAdded" && summary[summaryIndex] === undefined) {
-      summary[summaryIndex] = "";
+    // A delta appends to one field. Merging it as a full snapshot would scan
+    // the growing text and reconcile the same metadata on every token.
+    const index = turn.items.findLastIndex((item) => item.id === itemId);
+    const existing = turn.items[index];
+    const delta = String(params.delta ?? "");
+    let item: CodexItem;
+    if (method === "item/commandExecution/outputDelta") {
+      item = {
+        ...(existing ?? { id: itemId, type: "commandExecution", command: "", cwd: next.preferences.cwd }),
+        aggregatedOutput: String(existing?.aggregatedOutput ?? "") + delta
+      };
+    } else if (method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/summaryPartAdded") {
+      const summary = Array.isArray(existing?.summary) ? [...existing.summary] : [];
+      const summaryIndex = Number(params.summaryIndex ?? 0);
+      summary[summaryIndex] = String(summary[summaryIndex] ?? "") + (method === "item/reasoning/summaryTextDelta" ? delta : "");
+      item = { ...(existing ?? { id: itemId, type: "reasoning", text: "" }), summary };
+    } else {
+      const type = method === "item/agentMessage/delta" ? "agentMessage" : method === "item/plan/delta" ? "plan" : "reasoning";
+      item = {
+        ...(existing ?? { id: itemId, type }),
+        text: String(existing?.text ?? "") + delta
+      };
     }
-
-    if (method === "item/reasoning/summaryTextDelta") {
-      summary[summaryIndex] = `${summary[summaryIndex] ?? ""}${String(params.delta ?? "")}`;
-    }
-
-    upsertItem(seeded.turn, {
-      ...existing,
-      text:
-        method === "item/reasoning/textDelta"
-          ? `${String(existing.text ?? "")}${String(params.delta ?? "")}`
-          : String(existing.text ?? ""),
-      summary
-    });
-    next.thread.turns = seeded.turns;
-    if (isLiveThreadStatus(next.thread.status) && seeded.turn.status === "inProgress" && !next.activeTurnId) {
-      next.activeTurnId = turnId;
-    }
-    return next;
-  }
-
-  if (method === "item/commandExecution/outputDelta") {
-    const turnId = String(params.turnId ?? "");
-    const itemId = String(params.itemId ?? "");
-    if (!turnId) {
-      return next;
-    }
-    const withoutRealtime = withoutRealtimeTurn(next);
-    next.thread.turns = withoutRealtime.thread.turns;
-    next.activeTurnId = withoutRealtime.activeTurnId;
-    const seeded = ensureTurn(next, turnId, {
-      status: isLiveThreadStatus(next.thread.status) ? "inProgress" : "completed"
-    });
-    const existing =
-      seeded.turn.items.find((candidate) => candidate.id === itemId) ??
-      ({
-        id: itemId,
-        type: "commandExecution",
-        command: "",
-        cwd: next.preferences.cwd,
-        aggregatedOutput: ""
-      } satisfies CodexItem);
-
-    upsertItem(seeded.turn, {
-      ...existing,
-      aggregatedOutput: `${String(existing.aggregatedOutput ?? "")}${String(params.delta ?? "")}`
-    });
-    next.thread.turns = seeded.turns;
-    if (isLiveThreadStatus(next.thread.status) && seeded.turn.status === "inProgress" && !next.activeTurnId) {
+    const items = turn.items.slice();
+    items[index < 0 ? items.length : index] = item;
+    turn.items = items;
+    next.thread.turns = turns;
+    if (isLiveThreadStatus(next.thread.status) && turn.status === "inProgress" && !next.activeTurnId) {
       next.activeTurnId = turnId;
     }
     return next;

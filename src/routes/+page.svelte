@@ -4791,28 +4791,24 @@
     );
   }
 
+  const turnTimeFormatters = $derived.by(() => {
+    const locale = getDateTimeLocale();
+    return {
+      long: new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "medium" }),
+      today: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }),
+      dated: new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+    };
+  });
+
   function formatTurnTimestamp(value: number | null | undefined, long = false) {
     const timestamp = normalizeSessionTimestamp(value);
     if (!timestamp) {
       return "";
     }
 
-    const locale = getDateTimeLocale();
     const date = new Date(timestamp);
-    if (long) {
-      return new Intl.DateTimeFormat(locale, {
-        dateStyle: "medium",
-        timeStyle: "medium"
-      }).format(date);
-    }
-
-    const now = new Date();
-    return new Intl.DateTimeFormat(locale, {
-      month: isSameLocalDate(date, now) ? undefined : "short",
-      day: isSameLocalDate(date, now) ? undefined : "numeric",
-      hour: "2-digit",
-      minute: "2-digit"
-    }).format(date);
+    const format = long ? "long" : isSameLocalDate(date, new Date()) ? "today" : "dated";
+    return turnTimeFormatters[format].format(date);
   }
 
   function turnTimestampIso(value: number | null | undefined) {

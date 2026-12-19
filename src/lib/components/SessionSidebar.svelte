@@ -409,14 +409,12 @@
     return getLocale();
   }
 
+  const updatedAtFormatter = $derived(new Intl.DateTimeFormat($activeLocale, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"
+  }));
+
   function formatUpdated(value: number) {
-    const normalizedValue = value >= 1_000_000_000_000 ? value : value * 1000;
-    return new Intl.DateTimeFormat(getDateLocale(), {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit"
-    }).format(new Date(normalizedValue));
+    return updatedAtFormatter.format(value >= 1_000_000_000_000 ? value : value * 1000);
   }
 
   function isSessionRunning(session: SessionSummary) {

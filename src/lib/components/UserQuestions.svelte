@@ -3,7 +3,7 @@
   import { SvelteMap } from "svelte/reactivity";
   import { localeSignal } from "$lib/i18n";
   import { m } from "$lib/paraglide/messages.js";
-  import type { UserQuestion } from "$lib/user-questions";
+  import type { QuestionDraft, UserQuestion } from "$lib/user-questions";
 
   let {
     questions,
@@ -11,6 +11,9 @@
     suggestFirst = false,
     readOnly = false,
     resolution = null,
+    draft,
+    ondraft,
+    busy,
     onrespond
   }: {
     questions: UserQuestion[];
@@ -18,11 +21,15 @@
     suggestFirst?: boolean;
     readOnly?: boolean;
     resolution?: "answered" | "skipped" | null;
+    draft?: Record<string, QuestionDraft>;
+    ondraft: (draft: Record<string, QuestionDraft>) => void;
+    busy: boolean;
     onrespond: (answers: Record<string, string> | null) => Promise<boolean>;
   } = $props();
 
-  const fields = new SvelteMap<string, { choice?: string; text?: string }>();
-  let busy = $state(false);
+  // Regular drafts survive virtualized rows and session changes. Passwords
+  // should never leave the mounted form until the user submits them.
+  const privateFields = new SvelteMap<string, QuestionDraft>();
   const open = $derived(!readOnly && !resolution);
   const ui = $derived.by(() => {
     const _locale = $localeSignal;
@@ -37,8 +44,16 @@
     };
   });
 
-  function field(question: UserQuestion) {
-    return fields.get(question.id) ?? { choice: suggestFirst ? question.choices[0]?.label : undefined };
+  function field(question: UserQuestion): QuestionDraft {
+    const key = question.alias ?? question.id;
+    const value = question.secret ? privateFields.get(key) : draft && Object.hasOwn(draft, key) ? draft[key] : undefined;
+    return value ?? { choice: suggestFirst ? question.choices[0]?.label : undefined };
+  }
+
+  function setField(question: UserQuestion, value: QuestionDraft) {
+    const key = question.alias ?? question.id;
+    if (question.secret) privateFields.set(key, value);
+    else ondraft({ ...draft, [key]: value });
   }
 
   const answers = $derived.by(() => Object.fromEntries(questions.map(question => {
@@ -50,16 +65,11 @@
 
   async function respond(skip = false) {
     if (!open || busy || (skip ? !optional : !ready)) return;
-    busy = true;
-    try {
-      if (await onrespond(skip ? null : answers)) fields.clear();
-    } finally {
-      busy = false;
-    }
+    if (await onrespond(skip ? null : answers)) privateFields.clear();
   }
 </script>
 
-<section class="question-card" class:open data-testid="user-questions" aria-label={ui.heading} aria-busy={busy}>
+<section class={["question-card", { open }]} data-testid="user-questions" aria-label={ui.heading} aria-busy={busy}>
   <div class="heading">
     <MessageCircleQuestion size={16} aria-hidden="true" />
     <span>{ui.heading}</span>
@@ -70,7 +80,7 @@
       </span>
     {/if}
   </div>
-  {#each questions as question (question.id)}
+  {#each questions as question (question.alias ?? question.id)}
     {@const input = field(question)}
     <fieldset disabled={busy}>
       <legend>
@@ -86,7 +96,7 @@
                 type="button"
                 class="choice"
                 aria-pressed={selected}
-                onclick={() => fields.set(question.id, { choice: choice.label })}
+                onclick={() => setField(question, { choice: choice.label })}
               >
                 <span class="indicator">{#if selected}<Check size={13} strokeWidth={3} />{/if}</span>
                 <span>
@@ -104,7 +114,7 @@
             aria-label={question.title}
             placeholder={ui.placeholder}
             value={input.text ?? ""}
-            oninput={(event) => fields.set(question.id, { text: event.currentTarget.value })}
+            oninput={(event) => setField(question, { text: event.currentTarget.value })}
           />
         {:else}
           <textarea
@@ -112,7 +122,7 @@
             aria-label={question.title}
             placeholder={ui.placeholder}
             value={input.text ?? ""}
-            oninput={(event) => fields.set(question.id, { text: event.currentTarget.value })}
+            oninput={(event) => setField(question, { text: event.currentTarget.value })}
           ></textarea>
         {/if}
       {:else if !resolution && question.choices.length}

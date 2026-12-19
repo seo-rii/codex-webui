@@ -85,7 +85,7 @@ test("stale detail patches retry conditionally instead of forcing a full respons
   assert.notEqual(refreshEnd, -1, "selected-session refresh should have a stable boundary");
   const refresh = source.slice(refreshStart, refreshEnd);
   const patchBranchStart = refresh.indexOf("if (isSessionDetailPatchResponse(detail))");
-  const fallbackRequest = refresh.indexOf("await api.getSession(sessionId, turnLimit, null, null, null", patchBranchStart);
+  const fallbackRequest = refresh.indexOf("api.getSession(sessionId, turnLimit, null, null, null", patchBranchStart);
   const staleRetry = refresh.indexOf("scheduleSelectedSessionStateRefresh(sessionId, 0, replaceWithRecentWindow)", patchBranchStart);
 
   assert.notEqual(patchBranchStart, -1, "detail patch branch should exist");

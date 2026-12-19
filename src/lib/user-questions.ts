@@ -1,8 +1,10 @@
 import type { CodexItem, PendingServerRequest } from "./types";
 
 type Choice = { label: string; description: string };
+export type QuestionDraft = { choice?: string; text?: string };
 export type UserQuestion = {
   id: string;
+  alias?: string;
   title: string;
   header: string;
   secret: boolean;
@@ -40,27 +42,38 @@ export function inputResponse(answers: Record<string, string> | null) {
   };
 }
 
+const encoder = new TextEncoder();
+function asyncQuestionId(id: string, index: number) {
+  return JSON.stringify(["request_user_input_async", id, index]);
+}
+
 export function asyncQuestions(item: CodexItem): UserQuestion[] {
   if (!Array.isArray(item.questions)) return [];
   return item.questions.flatMap((q, index) => {
     if (!q || typeof q.title !== "string" || !q.title.trim()) return [];
     const choices: Choice[] = [];
     for (const option of Array.isArray(q.options) ? q.options.slice(0, 32) : []) {
-      if (typeof option === "string" && option.trim() && option.length <= 512) {
+      if (typeof option === "string" && option.trim() && option.length <= 512 && encoder.encode(option).length <= 512) {
         choices.push({ label: option, description: "" });
       }
     }
     return [{
-      id: JSON.stringify(["request_user_input_async", item.id, index]),
+      id: asyncQuestionId(item.id, index),
+      alias: typeof item.asyncMessageAlias === "string" ? asyncQuestionId(item.asyncMessageAlias, index) : undefined,
       title: q.title, header: "", secret: false, choices
     }];
   });
 }
 
+export function isQuestionAnswered(answered: ReadonlySet<string> | null, item: CodexItem, question: UserQuestion) {
+  return Boolean(answered && (answered.has(question.id) || answered.has(item.id) ||
+    (question.alias && answered.has(question.alias)) ||
+    (typeof item.asyncMessageAlias === "string" && answered.has(item.asyncMessageAlias))));
+}
+
 // Match Codex Desktop and TUI's answer identity and 512-byte question prefix.
 // Keep the user's full text, including newlines, inside a JSON string.
 export function asyncQuestionReply(question: UserQuestion, answer: string) {
-  const encoder = new TextEncoder();
   const prefix = new Uint8Array(512);
   const { written } = encoder.encodeInto(question.title, prefix);
   const title = new TextDecoder().decode(prefix.subarray(0, written)).replace(/[\r\n]/g, " ");
@@ -92,4 +105,37 @@ export function displayQuestionReply(text: string) {
   return parseQuestionReply(text)?.map(({ question, answer }) =>
     `> ${question.replace(/\n/g, "\n> ")}\n\n${answer}`
   ).join("\n\n") ?? text;
+}
+
+// Track only IDs touched during each read. Replacing a delayed snapshot's
+// whole pending list would drop unrelated requests recovered on reconnect.
+export class PendingRequestReads {
+  private reads = new Set<{ scope: string; changedIds: Set<string> }>();
+
+  changed(scope: string, id: string) {
+    if (!id) return;
+    for (const read of this.reads) if (read.scope === scope) read.changedIds.add(id);
+  }
+
+  async track<T>(scope: string, request: Promise<T>) {
+    const read = { scope, changedIds: new Set<string>() };
+    this.reads.add(read);
+    try {
+      return { payload: await request, changedIds: read.changedIds };
+    } finally {
+      this.reads.delete(read);
+    }
+  }
+}
+
+export function reconcilePendingRequests(
+  incoming: PendingServerRequest[],
+  current: PendingServerRequest[],
+  changedIds?: ReadonlySet<string>
+) {
+  if (!changedIds?.size) return incoming;
+  return [
+    ...incoming.filter(request => !changedIds.has(request.id)),
+    ...current.filter(request => changedIds.has(request.id))
+  ];
 }

@@ -45,7 +45,7 @@
     UserCog
   } from "lucide-svelte";
   import { onMount, tick } from "svelte";
-  import { SvelteMap } from "svelte/reactivity";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { fly, slide } from "svelte/transition";
   import { portal } from "$lib/actions/portal";
   import { extractAttachmentPaths, stripAttachmentPreamble } from "$lib/attachments";
@@ -76,7 +76,11 @@
     inputQuestions,
     inputResponse,
     isNonBlockingInput,
+    isQuestionAnswered,
     parseQuestionReply,
+    PendingRequestReads,
+    reconcilePendingRequests,
+    type QuestionDraft,
     type UserQuestion
   } from "$lib/user-questions";
   import {
@@ -399,7 +403,9 @@
   let notificationsBusy = $state(false);
   let directoryPayload = $state<DirectoryPayload | null>(null);
   const questionResolutions = new SvelteMap<string, "answered" | "skipped">();
-  const pendingAnswers = new Set<string>();
+  const questionDrafts = new SvelteMap<string, Record<string, QuestionDraft>>();
+  const pendingAnswers = new SvelteSet<string>();
+  const pendingRequestReads = new PendingRequestReads();
   let rawRequestResponses = $state<Record<string, string>>({});
   let pendingSessionEvents: Record<string, StreamEvent[]> = {};
   let expandedItems = $state<Record<string, boolean>>({});
@@ -5776,6 +5782,7 @@
     browserBusy = false;
     directoryPayload = null;
     questionResolutions.clear();
+    questionDrafts.clear();
     pendingAnswers.clear();
     rawRequestResponses = {};
     pendingSessionEvents = {};
@@ -6323,24 +6330,27 @@
 
       if (detailCacheKey) {
         const cacheReadEventRevision = sessionEventRevisions.get(selectionScopeKey) ?? 0;
-        const cacheRead = readSessionDetailCache(detailCacheKey).then((cachedEntry) => {
-          if (
-            !cachedEntry ||
-            !matchesSessionSelection(sessionId, resolvedProfileId, selectionVersion) ||
-            sessionDetailCacheVersion !== null
-          ) {
-            return null;
-          }
-          applyLoadedSessionDetail(
-            sessionId,
-            resolvedProfileId,
-            cachedEntry.payload,
-            true,
-            (sessionEventRevisions.get(selectionScopeKey) ?? 0) > cacheReadEventRevision
-          );
-          requestTranscriptBottomScroll(true);
-          return cachedEntry.payload.stateHash && cachedEntry.payload.turnVersions ? cachedEntry.version : null;
-        });
+        const cacheRead = pendingRequestReads.track(selectionScopeKey, readSessionDetailCache(detailCacheKey))
+          .then(({ payload: cachedEntry, changedIds }) => {
+            if (
+              !cachedEntry ||
+              !matchesSessionSelection(sessionId, resolvedProfileId, selectionVersion) ||
+              sessionDetailCacheVersion !== null
+            ) {
+              return null;
+            }
+            applyLoadedSessionDetail(
+              sessionId,
+              resolvedProfileId,
+              cachedEntry.payload,
+              true,
+              (sessionEventRevisions.get(selectionScopeKey) ?? 0) > cacheReadEventRevision,
+              false,
+              changedIds
+            );
+            requestTranscriptBottomScroll(true);
+            return cachedEntry.payload.stateHash && cachedEntry.payload.turnVersions ? cachedEntry.version : null;
+          });
         // Let a fast cache supply validation hints, but never hold a network read behind slow IndexedDB.
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -6638,7 +6648,13 @@
       }
 
       if (payload.kind === "serverRequest") {
+        pendingRequestReads.changed(scopeKey, payload.id);
         notifyAttentionEvent(sessionId, isNonBlockingInput(payload) ? "question" : "approval", payload.id, profileId);
+      } else if (payload.method === "serverRequest/resolved") {
+        const requestId = String(payload.params.requestId ?? payload.params.request_id ?? "");
+        pendingRequestReads.changed(scopeKey, requestId);
+        const request = conversation?.pendingRequests.find(entry => entry.id === requestId);
+        if (request) questionDrafts.delete(requestKey(request));
       } else if (payload.method === "item/started" && payload.params.turnId === conversation?.activeTurnId) {
         const item = payload.params.item as CodexItem | undefined;
         if (item && isAsyncAgentMessage(item) && Array.isArray(item.questions) && item.questions.length) {
@@ -6973,7 +6989,8 @@
     detail: SessionDetailPayload,
     flushPendingEvents = true,
     preserveStreamedState = false,
-    replaceTranscriptWindow = false
+    replaceTranscriptWindow = false,
+    changedRequestIds?: ReadonlySet<string>
   ) {
     const scopeKey = sessionStateKey(sessionId, profileId);
     if (isHiddenSessionSummary(detail.thread)) hiddenSessionKeys.add(scopeKey);
@@ -6983,6 +7000,12 @@
     const existingConversationMatches =
       currentConversation?.thread.id === detail.thread.id &&
       sessionStateKey(detail.thread.id, currentConversation.profileId ?? selectedSessionProfileId) === scopeKey;
+    if (currentConversation && existingConversationMatches && changedRequestIds?.size) {
+      detail = {
+        ...detail,
+        pendingRequests: reconcilePendingRequests(detail.pendingRequests, currentConversation.pendingRequests, changedRequestIds)
+      };
+    }
     let nextConversation =
       currentConversation && existingConversationMatches && (!replaceTranscriptWindow || preserveStreamedState)
         ? mergeConversationState(currentConversation, detail, preserveStreamedState)
@@ -7240,13 +7263,9 @@
         : null;
     const knownStateHash =
       knownVersion && conversation?.thread.id === sessionId ? sessionDetailStateHash : null;
-    const detail = await api.getSession(
-      sessionId,
-      turnLimit,
-      knownVersion,
-      knownTurnVersions,
-      knownStateHash,
-      sessionProfileId
+    const { payload: detail, changedIds } = await pendingRequestReads.track(
+      scopeKey,
+      api.getSession(sessionId, turnLimit, knownVersion, knownTurnVersions, knownStateHash, sessionProfileId)
     );
     if (
       selectedSessionId !== sessionId ||
@@ -7324,9 +7343,10 @@
       }
       const patchedDetail = applySessionDetailPatch(detail);
       const fallbackRequestStreamCursor = sessionStreamCursors.get(scopeKey) ?? null;
-      const fallbackDetail = patchedDetail
+      const fallback = patchedDetail
         ? null
-        : await api.getSession(sessionId, turnLimit, null, null, null, sessionProfileId);
+        : await pendingRequestReads.track(scopeKey, api.getSession(sessionId, turnLimit, null, null, null, sessionProfileId));
+      const fallbackDetail = fallback?.payload;
       if (
         selectedSessionId !== sessionId ||
         selectedSessionProfileId !== sessionProfileId ||
@@ -7371,7 +7391,8 @@
         nextDetail,
         !replaceWithRecentWindow,
         preserveStreamedState,
-        replaceWithRecentWindow
+        replaceWithRecentWindow,
+        fallback?.changedIds ?? changedIds
       );
       const detailCacheKey = buildSessionDetailBrowserCacheKey(nextDetail.thread.id, sessionProfileId);
       if (detailCacheKey) {
@@ -7433,7 +7454,8 @@
       detail,
       !replaceWithRecentWindow,
       preserveStreamedState,
-      replaceWithRecentWindow
+      replaceWithRecentWindow,
+      changedIds
     );
     const detailCacheKey = buildSessionDetailBrowserCacheKey(detail.thread.id, sessionProfileId);
     if (detailCacheKey) {
@@ -11513,6 +11535,10 @@
     scheduleSessionRefresh(0);
   }
 
+  function requestKey(request: PendingServerRequest) {
+    return JSON.stringify([selectedSessionStateKey(), request.method, request.id, request.params.itemId, request.params.turnId]);
+  }
+
   async function resolvePendingRequest(request: PendingServerRequest, result: unknown) {
     if (readOnlyRole) {
       errorText = m.error_forbidden_role();
@@ -11522,12 +11548,17 @@
     if (!binding || !binding.state.pendingRequests.includes(request)) return false;
     const { sessionId } = binding;
     const profileId = selectedSessionProfileId;
+    const key = requestKey(request);
+    if (pendingAnswers.has(key)) return false;
+    pendingAnswers.add(key);
     try {
       await api.resolveRequest(sessionId, request.id, result, profileIdForSession(sessionId));
+      pendingRequestReads.changed(sessionStateKey(sessionId, profileId), request.id);
+      questionDrafts.delete(key);
       if (conversation?.thread.id === sessionId && selectedSessionBindingMatches(sessionId, profileId)) {
         conversation = {
           ...conversation,
-          pendingRequests: conversation.pendingRequests.filter((pending) => pending.id !== request.id)
+          pendingRequests: conversation.pendingRequests.filter((pending) => requestKey(pending) !== key)
         };
         markConversationCacheDirty();
       }
@@ -11535,11 +11566,13 @@
     } catch (error) {
       if (selectedSessionBindingMatches(sessionId, profileId)) errorText = describeError(error);
       return false;
+    } finally {
+      pendingAnswers.delete(key);
     }
   }
 
-  function questionKey(turnId: string, questionId: string) {
-    return JSON.stringify([selectedSessionStateKey(), turnId, questionId]);
+  function questionKey(turnId: string, question: UserQuestion) {
+    return JSON.stringify([selectedSessionStateKey(), turnId, question.alias ?? question.id]);
   }
 
   async function respondToAsyncQuestion(
@@ -11553,15 +11586,16 @@
     const live = getConversationLiveTurn(binding.state);
     if (!live || live.id !== turnId) return false;
     const item = live.items.find(row => row.id === itemId);
-    const key = questionKey(turnId, question.id);
+    const key = questionKey(turnId, question);
     if (!item || !isAsyncAgentMessage(item) || pendingAnswers.has(key) || questionResolutions.has(key) ||
         !asyncQuestions(item).some(q => q.id === question.id && q.title === question.title)) return false;
     const answered = getTurnRenderModel(live).answered;
-    if (answered?.has(question.id) || answered?.has(itemId)) return false;
+    if (isQuestionAnswered(answered, item, question)) return false;
 
     // Async messages have no open server request. Dismiss locally or send a
     // reply to the exact running turn without consuming the composer draft.
     if (!answers) {
+      questionDrafts.delete(key);
       questionResolutions.set(key, "skipped");
       return true;
     }
@@ -11575,6 +11609,7 @@
         sessionId, asyncQuestionReply(question, answer), [], [], turnId,
         createClientUserMessageId(), profileIdForSession(sessionId)
       );
+      questionDrafts.delete(key);
       questionResolutions.set(key, "answered");
       if (selectedSessionBindingMatches(sessionId, profileId)) {
         scheduleSelectedSessionStateRefresh(sessionId, 120);
@@ -14744,17 +14779,21 @@
                     style={`margin-bottom:${transcriptTurnWindow.start + visibleTurnIndex < transcript.thread.turns.length - 1 ? transcriptTurnGap : 0}px`}
                     use:measureTranscriptTurn={turn.id}
                   >
-                    {#each turnModel.dialogueItems as item (item.id)}
+                    {#each turnModel.dialogueItems as item (item.asyncMessageAlias ?? item.id)}
                       {#if isAsyncAgentMessage(item)}
                         {@const questions = asyncQuestions(item)}
-                        {#each questions as question (questionKey(turn.id, question.id))}
-                          {@const answered = turnModel.answered?.has(question.id) || turnModel.answered?.has(item.id)}
+                        {#each questions as question (questionKey(turn.id, question))}
+                          {@const key = questionKey(turn.id, question)}
+                          {@const answered = isQuestionAnswered(turnModel.answered, item, question)}
                           <UserQuestions
                             questions={[question]}
                             optional
                             suggestFirst
                             readOnly={readOnlyRole || activeTurn?.id !== turn.id}
-                            resolution={answered ? "answered" : questionResolutions.get(questionKey(turn.id, question.id))}
+                            resolution={answered ? "answered" : questionResolutions.get(key)}
+                            draft={questionDrafts.get(key)}
+                            ondraft={(draft) => questionDrafts.set(key, draft)}
+                            busy={pendingAnswers.has(key)}
                             onrespond={(answers) => respondToAsyncQuestion(turn.id, item.id, question, answers)}
                           />
                         {:else}
@@ -14937,9 +14976,13 @@
 
                 {#if conversation.pendingRequests.length > 0}
                   <div class="space-y-4 pt-4">
-                    {#each conversation.pendingRequests as request (JSON.stringify([selectedSessionStateKey(), request.id, request.params.itemId, request.params.turnId]))}
+                    {#each conversation.pendingRequests as request (requestKey(request))}
                       {#if request.method === "item/tool/requestUserInput"}
+                        {@const key = requestKey(request)}
                         <UserQuestions
+                          draft={questionDrafts.get(key)}
+                          ondraft={(draft) => questionDrafts.set(key, draft)}
+                          busy={pendingAnswers.has(key)}
                           questions={inputQuestions(request)}
                           optional={isNonBlockingInput(request)}
                           readOnly={readOnlyRole}

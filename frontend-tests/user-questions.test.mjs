@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { asyncQuestionReply, asyncQuestions, displayQuestionReply, inputQuestions, inputResponse,
-  isNonBlockingInput, parseQuestionReply } from "../src/lib/user-questions.ts";
+  isNonBlockingInput, parseQuestionReply, isQuestionAnswered, PendingRequestReads, reconcilePendingRequests } from "../src/lib/user-questions.ts";
 
 test("only explicit nonblocking tool requests are optional, irrespective of the legacy timeout", () => {
   const request = params => ({ method: "item/tool/requestUserInput", params });
@@ -48,4 +48,47 @@ test("single or batched answers from other clients can be displayed, only as com
     assert.equal(parseQuestionReply(text), null);
     assert.equal(displayQuestionReply(text), text);
   }
+});
+
+test("a recovered call keeps the draft key and accepts replies made before or after ID recovery", () => {
+  const replay = { id: "turn:agent:10", questions: [{ title: "When?" }, { title: "Where?" }] };
+  const real = { ...replay, id: "native", asyncMessageAlias: replay.id };
+  const [original] = asyncQuestions(replay);
+  const [first, second] = asyncQuestions(real);
+  assert.equal(first.alias, original.id);
+  assert.notEqual(first.id, first.alias);
+  assert.equal(JSON.parse(first.id)[1], "native");
+  assert.equal(isQuestionAnswered(new Set([original.id]), real, first), true);
+  assert.equal(isQuestionAnswered(new Set([original.id]), real, second), false);
+  assert.equal(isQuestionAnswered(new Set([first.id]), real, first), true);
+  assert.equal(isQuestionAnswered(new Set([replay.id]), real, first), true);
+  assert.equal(isQuestionAnswered(new Set([real.id]), real, second), true);
+  assert.equal(isQuestionAnswered(null, real, first), false);
+});
+
+test("updates during overlapping session reads override only the affected pending request IDs", async () => {
+  const reads = new PendingRequestReads();
+  const start = scope => {
+    const deferred = Promise.withResolvers();
+    const pending = reads.track(scope, deferred.promise);
+    return { pending, finish: () => deferred.resolve("snapshot") };
+  };
+  const slow = start("a");
+  const other = start("b");
+  reads.changed("a", "new");
+  const fast = start("a");
+  reads.changed("a", "resolved");
+  fast.finish();
+  const first = await fast.pending;
+  assert.equal(first.payload, "snapshot");
+  assert.deepEqual([...first.changedIds], ["resolved"]);
+  reads.changed("a", "transient");
+  slow.finish();
+  other.finish();
+  const { changedIds } = await slow.pending;
+  const live = [{ id: "new" }, { id: "old" }];
+  const snapshot = [{ id: "resolved" }, { id: "transient" }, { id: "unrelated" }];
+  assert.deepEqual(reconcilePendingRequests(snapshot, live, changedIds), [{ id: "unrelated" }, { id: "new" }]);
+  assert.equal(reconcilePendingRequests(snapshot, live, (await other.pending).changedIds), snapshot);
+  assert.deepEqual([...first.changedIds], ["resolved"]);
 });

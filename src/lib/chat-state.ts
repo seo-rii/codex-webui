@@ -448,6 +448,15 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem)
   } else if (existingItem.completionLineage && hasMessageText(normalizedExistingItem)) {
     merged.text = normalizedExistingItem.text;
     merged.completionLineage = existingItem.completionLineage;
+  } else if (merged.type === "agentMessage" && existingItem.lifecycleStatus === "inProgress" &&
+      incomingItem.lifecycleStatus === "completed" && isExplicitFinal(normalizedIncomingItem) &&
+      !existingItem.languageBridgeTranslated && hasMessageText(normalizedIncomingItem)) {
+    // A native completion can correct a much longer draft before the
+    // authoritative tail read arrives. Sparse snapshots still merge below.
+    merged.text = normalizedIncomingItem.text;
+  } else if (merged.type === "agentMessage" && existingItem.lifecycleStatus === "completed" &&
+      incomingItem.lifecycleStatus === "inProgress" && hasMessageText(normalizedExistingItem)) {
+    merged.text = normalizedExistingItem.text;
   } else if ("text" in normalizedExistingItem || "text" in normalizedIncomingItem) {
     merged.text = preferProgressiveString(normalizedExistingItem.text, normalizedIncomingItem.text);
   }
@@ -1205,6 +1214,14 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
       status: method === "turn/completed" && !terminalHistoryStatuses.has(incoming?.status ?? "")
         ? "completed" : incoming?.status || "inProgress"
     };
+    if (method === "turn/completed") {
+      // Reconnects can skip item/completed and deliver only the terminal turn.
+      turn.items = turn.items.map((item) =>
+        normalizeItemTypeName(item.type) === "agentMessage" && isExplicitFinal(item)
+          ? { ...item, lifecycleStatus: "completed" }
+          : item
+      );
+    }
     const withoutRealtime = withoutRealtimeTurn(next);
     next.thread.turns = withoutRealtime.thread.turns;
     next.activeTurnId = withoutRealtime.activeTurnId;
@@ -1302,7 +1319,7 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     } else {
       const type = method === "item/agentMessage/delta" ? "agentMessage" : method === "item/plan/delta" ? "plan" : "reasoning";
       item = {
-        ...(existing ?? { id: itemId, type }),
+        ...(existing ?? { id: itemId, type, ...(type === "agentMessage" ? { lifecycleStatus: "inProgress" } : {}) }),
         text: String(existing?.text ?? "") + delta
       };
     }

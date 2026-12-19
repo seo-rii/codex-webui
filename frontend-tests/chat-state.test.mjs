@@ -629,6 +629,41 @@ test("an inferred expansion cannot demote a confirmed legacy answer", () => {
   }
 });
 
+test("a shorter native final replaces an in-flight answer before the next completion read", () => {
+  const answer = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done" };
+  const draft = { ...answer, text: "A much longer temporary answer" };
+  for (const finish of ["item/completed", "turn/completed"]) {
+    let state = createConversationState(detailWithItems([]));
+    const emit = (method, params) => {
+      state = applyStreamEvent(state, { kind: "notification", method, params: { turnId: "turn-1", ...params } });
+    };
+    emit("item/started", { item: draft });
+    emit("item/agentMessage/delta", { itemId: draft.id, delta: " still streaming" });
+    if (finish === "item/completed") emit(finish, { item: answer });
+    else emit(finish, { turn: { id: "turn-1", status: "completed", items: [answer] } });
+    for (const [method, params] of [
+      ["item/agentMessage/delta", { itemId: draft.id, delta: " late" }],
+      ["item/started", { item: draft }],
+      ["item/completed", { item: { ...answer, text: "" } }]
+    ]) {
+      const view = getTurnHistoryItems(state.thread.turns[0]);
+      assert.equal(view.finalAgentItem?.text, answer.text, finish);
+      assert.deepEqual(view.collapsedItems, []);
+      emit(method, params);
+    }
+    assert.equal(getTurnHistoryItems(state.thread.turns[0]).finalAgentItem?.text, answer.text);
+  }
+});
+
+test("an empty final event keeps the streamed text until the reply is confirmed", () => {
+  const reply = { id: "answer", type: "agentMessage", phase: "final_answer", lifecycleStatus: "inProgress", text: "Keep me" };
+  const state = createConversationState(detailWithItems([reply]));
+  const updated = applyStreamEvent(state, {
+    kind: "notification", method: "item/completed", params: { turnId: "turn-1", item: { ...reply, text: " " } }
+  });
+  assert.equal(getTurnHistoryItems(updated.thread.turns[0]).finalAgentItem?.text, reply.text);
+});
+
 test("a cached replay answer stays visible while the native prefix catches up before a completion read", () => {
   const replay = { id: "turn-1:agent:17", type: "agentMessage", phase: "final_answer", text: "answer" };
   const current = createConversationState(detailWithItems([replay], "completed"));

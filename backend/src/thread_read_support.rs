@@ -239,130 +239,144 @@ pub(crate) fn normalize_session_item_payload(
     turn_id: &str,
     item_index: usize,
 ) -> Value {
-    let mut normalized = item.as_object().cloned().unwrap_or_default();
-    if normalized
-        .get("id")
-        .and_then(Value::as_str)
+    let mut item = item.clone();
+    normalize_item_in_place(&mut item, turn_id, item_index);
+    item
+}
+
+fn normalize_item_in_place(item: &mut Value, turn_id: &str, item_index: usize) {
+    if !item.is_object() {
+        *item = json!({});
+    }
+    if item["id"]
+        .as_str()
         .is_none_or(|value| value.trim().is_empty())
     {
-        normalized.insert(
-            "id".to_string(),
-            Value::String(format!("{turn_id}:item:{item_index}")),
-        );
+        item["id"] = Value::String(format!("{turn_id}:item:{item_index}"));
     }
-    let normalized_type = normalized
-        .get("type")
-        .and_then(Value::as_str)
+    let original = item["type"].as_str();
+    let normalized = original
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(normalize_session_item_type_name)
         .unwrap_or("unknown");
-    normalized.insert(
-        "type".to_string(),
-        Value::String(normalized_type.to_string()),
-    );
-    Value::Object(normalized)
+    if original != Some(normalized) {
+        item["type"] = Value::String(normalized.to_owned());
+    }
 }
 
 pub(crate) fn normalize_session_turn_payload(turn: &Value, turn_index: usize) -> Value {
-    let mut normalized = turn.as_object().cloned().unwrap_or_default();
-    let turn_id = normalized
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("turn-{turn_index}"));
-    let items = normalized
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .filter_map(|(item_index, item)| {
-            let normalized_item = normalize_session_item_payload(item, &turn_id, item_index);
-            let item_type = normalized_item
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            (!is_internal_session_item_type(item_type)).then_some(normalized_item)
-        })
-        .collect::<Vec<_>>();
-    normalized.insert("id".to_string(), Value::String(turn_id));
-    normalized.insert("items".to_string(), Value::Array(items));
-    normalized.insert(
-        "status".to_string(),
-        Value::String(
-            value_text(normalized.get("status").unwrap_or(&Value::Null))
-                .unwrap_or_else(|| "unknown".to_string()),
-        ),
-    );
-    normalized
-        .entry("error".to_string())
-        .or_insert_with(|| Value::Null);
-    normalized
-        .entry("startedAt".to_string())
-        .or_insert_with(|| Value::Null);
-    normalized
-        .entry("completedAt".to_string())
-        .or_insert_with(|| Value::Null);
-    normalized
-        .entry("durationMs".to_string())
-        .or_insert_with(|| Value::Null);
-    normalized.insert("detailState".to_string(), Value::String("full".to_string()));
-    normalized.insert("hiddenItemCount".to_string(), Value::from(0));
-    Value::Object(normalized)
+    let mut turn = turn.clone();
+    normalize_turn_in_place(&mut turn, turn_index);
+    turn
 }
 
-fn normalize_thread_payload(thread: &Value) -> Value {
-    let mut normalized = thread.as_object().cloned().unwrap_or_default();
-    let turns = normalized
-        .get("turns")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-        .map(|(turn_index, turn)| normalize_session_turn_payload(turn, turn_index))
-        .collect::<Vec<_>>();
-    let preview = normalized
-        .get("preview")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    normalized.insert(
-        "name".to_string(),
-        normalized
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|value| Value::String(value.to_string()))
-            .unwrap_or(Value::Null),
+fn normalize_turn_in_place(turn: &mut Value, turn_index: usize) {
+    if !turn.is_object() {
+        *turn = json!({});
+    }
+    let turn_id = turn["id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("turn-{turn_index}"));
+    if let Some(items) = turn["items"].as_array_mut() {
+        // Generated IDs refer to the native item positions, before filtering.
+        let mut item_index = 0;
+        items.retain_mut(|item| {
+            normalize_item_in_place(item, &turn_id, item_index);
+            item_index += 1;
+            !is_internal_session_item_type(item["type"].as_str().unwrap_or("unknown"))
+        });
+    } else {
+        turn["items"] = json!([]);
+    }
+    turn["id"] = Value::String(turn_id);
+    turn["status"] =
+        Value::String(value_text(&turn["status"]).unwrap_or_else(|| "unknown".to_string()));
+    for field in ["error", "startedAt", "completedAt", "durationMs"] {
+        if turn.get(field).is_none() {
+            turn[field] = Value::Null;
+        }
+    }
+    turn["detailState"] = json!("full");
+    turn["hiddenItemCount"] = json!(0);
+}
+
+// thread/read owns the native response, including potentially large tool bodies.
+// Keep those allocations in place as the metadata and item types are normalized.
+fn normalize_thread_payload(mut thread: Value) -> Value {
+    if !thread.is_object() {
+        thread = json!({});
+    }
+    if let Some(turns) = thread["turns"].as_array_mut() {
+        for (index, turn) in turns.iter_mut().enumerate() {
+            normalize_turn_in_place(turn, index);
+        }
+    } else {
+        thread["turns"] = json!([]);
+    }
+    if !thread["name"].is_string() {
+        thread["name"] = Value::Null;
+    }
+    if !thread["preview"].is_string() {
+        thread["preview"] = json!("");
+    }
+    thread["status"] = Value::String(
+        normalized_thread_status(thread.get("status")).unwrap_or_else(|| "unknown".to_string()),
     );
-    normalized.insert("preview".to_string(), Value::String(preview));
-    normalized.insert(
-        "status".to_string(),
-        Value::String(
-            normalized_thread_status(normalized.get("status"))
-                .unwrap_or_else(|| "unknown".to_string()),
-        ),
+    thread["isSubagent"] = Value::Bool(thread_is_subagent(&thread));
+    thread["agentNickname"] = thread_agent_nickname(&thread)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    thread["agentRole"] = thread_agent_role(&thread)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    thread
+}
+
+#[test]
+fn native_thread_normalization_preserves_bodies_and_pre_filter_item_ids() {
+    let thread = json!({
+        "status": {"type": " active "}, "agent_nickname": " Helper ",
+        "turns": [null, {"status":{"status":" completed "}, "startedAt":4, "items":[
+            {"type":"turn_started"},
+            {"id":" ", "type":" command_execution ", "aggregatedOutput":"z".repeat(256 * 1024)},
+            {"type":"task_complete"},
+            {"id":"native", "type":"assistant_message", "text":"answer"},
+            null
+        ]}]
+    });
+    let output = thread["turns"][1]["items"][1]["aggregatedOutput"]
+        .as_str()
+        .unwrap()
+        .as_ptr();
+    let thread = normalize_thread_payload(thread);
+    assert_eq!(thread["status"], "active");
+    assert_eq!(thread["agentNickname"], "Helper");
+    assert_eq!(thread["isSubagent"], true);
+    assert_eq!(thread["turns"][0]["items"], json!([]));
+    let turn = &thread["turns"][1];
+    assert_eq!(turn["id"], "turn-1");
+    assert_eq!(turn["status"], "completed");
+    assert_eq!(turn["startedAt"], 4);
+    assert_eq!(turn["items"].as_array().unwrap().len(), 3);
+    assert_eq!(turn["items"][0]["id"], "turn-1:item:1");
+    assert_eq!(turn["items"][0]["type"], "commandExecution");
+    assert_eq!(
+        turn["items"][0]["aggregatedOutput"]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        output
     );
-    normalized.insert("turns".to_string(), Value::Array(turns));
-    normalized.insert(
-        "isSubagent".to_string(),
-        Value::Bool(thread_is_subagent(thread)),
+    assert_eq!(
+        turn["items"][1],
+        json!({"id":"native", "type":"agentMessage","text":"answer"})
     );
-    normalized.insert(
-        "agentNickname".to_string(),
-        thread_agent_nickname(thread)
-            .map(Value::String)
-            .unwrap_or(Value::Null),
+    assert_eq!(
+        turn["items"][2],
+        json!({"id":"turn-1:item:4", "type":"unknown"})
     );
-    normalized.insert(
-        "agentRole".to_string(),
-        thread_agent_role(thread)
-            .map(Value::String)
-            .unwrap_or(Value::Null),
-    );
-    Value::Object(normalized)
 }
 
 pub(crate) fn active_turn_id_from_turns(turns: &[Value]) -> Option<String> {
@@ -406,7 +420,7 @@ pub(crate) async fn read_thread_payload(
                 format!("Failed to connect to codex app-server: {error}"),
             )
         })?;
-    let response = match client
+    let mut response = match client
         .request(
             "thread/read",
             json!({
@@ -443,13 +457,13 @@ pub(crate) async fn read_thread_payload(
             ));
         }
     };
-    let thread = response.get("thread").cloned().ok_or_else(|| {
+    let thread = response.get_mut("thread").map(Value::take).ok_or_else(|| {
         api_error(
             StatusCode::BAD_GATEWAY,
             "Codex app-server returned an invalid thread payload.",
         )
     })?;
-    Ok(normalize_thread_payload(&thread))
+    Ok(normalize_thread_payload(thread))
 }
 
 pub(crate) async fn read_thread_metadata_payload(
@@ -482,7 +496,7 @@ pub(crate) async fn read_thread_metadata_payload(
                 let mut seen_cursors = HashSet::new();
                 let mut page_count = 0usize;
                 loop {
-                    let response = match client
+                    let mut response = match client
                         .request(
                             "thread/list",
                             json!({
@@ -497,16 +511,14 @@ pub(crate) async fn read_thread_metadata_payload(
                         Err(_) => return Err(read_error),
                     };
                     page_count += 1;
-                    let batch = response
-                        .get("data")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(thread) = batch
-                        .iter()
+                    if let Some(thread) = response
+                        .get_mut("data")
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
                         .find(|thread| thread.get("id").and_then(Value::as_str) == Some(session_id))
                     {
-                        return Ok(normalize_thread_payload(thread));
+                        return Ok(normalize_thread_payload(thread.take()));
                     }
 
                     cursor = bounded_pagination_cursor(

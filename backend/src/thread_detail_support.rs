@@ -4412,66 +4412,142 @@ pub(crate) async fn search_session_turns_payload(
     }
 
     let thread = read_thread_payload(state, profile_id, session_id, true).await?;
-    let turns = thread
-        .get("turns")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut matches = Vec::new();
+    Ok(search_thread_items(&thread, &needle, cursor, limit))
+}
 
-    for (turn_index, turn) in turns.iter().enumerate() {
+fn search_thread_items(thread: &Value, needle: &str, cursor: Option<&str>, limit: u64) -> Value {
+    let window_size = limit.clamp(1, 200) as usize;
+    let start = cursor
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut total = 0usize;
+    let mut matches = Vec::with_capacity(window_size);
+    for (turn_index, turn) in thread["turns"].as_array().into_iter().flatten().enumerate() {
         let started_at = turn.get("startedAt").and_then(Value::as_i64);
-        for item in turn
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let serialized = serde_json::to_string(&item).unwrap_or_default();
-            let normalized = serialized.replace("\\n", " ").replace('\n', " ");
-            let lowered = normalized.to_lowercase();
-            let Some(match_index) = lowered.find(&needle) else {
+        for item in turn["items"].as_array().into_iter().flatten() {
+            // Compact JSON escapes newlines, including those in command output.
+            let serialized = serde_json::to_string(item).unwrap_or_default();
+            let normalized = if serialized.contains("\\n") {
+                serialized.replace("\\n", " ")
+            } else {
+                serialized
+            };
+            let Some(match_index) = normalized.to_lowercase().find(needle) else {
                 continue;
             };
-            let normalized_chars = normalized.chars().collect::<Vec<_>>();
-            let match_char_index = lowered[..match_index].chars().count();
-            let snippet_start = match_char_index.saturating_sub(54);
-            let snippet_end =
-                (match_char_index + needle.chars().count() + 54).min(normalized_chars.len());
+            total += 1;
+            // Count every matching item, but only build the requested page.
+            if total <= start || matches.len() == window_size {
+                continue;
+            }
             matches.push(json!({
-                "turnId": turn.get("id").cloned().unwrap_or(Value::Null),
+                "turnId": turn["id"],
                 "turnIndex": turn_index,
-                "itemId": item.get("id").cloned().unwrap_or(Value::Null),
-                "itemType": item.get("type").cloned().unwrap_or(Value::Null),
-                "preview": format!(
-                    "{}{}{}",
-                    if snippet_start > 0 { "..." } else { "" },
-                    normalized_chars[snippet_start..snippet_end]
-                        .iter()
-                        .collect::<String>()
-                        .trim(),
-                    if snippet_end < normalized_chars.len() { "..." } else { "" }
-                ),
+                "itemId": item["id"],
+                "itemType": item["type"],
+                "preview": turn_search_preview(&normalized, match_index..match_index + needle.len()),
                 "startedAt": started_at,
                 "requiresFullTurn": false,
                 "requiresItemDetail": false
             }));
         }
     }
+    let end = start.saturating_add(matches.len());
+    let mut page = json!({
+        "nextCursor": (end < total).then(|| end.to_string()),
+        "totalMatches": total
+    });
+    page["matches"] = Value::Array(matches);
+    page
+}
 
-    let window_size = limit.clamp(1, 200) as usize;
-    let start = cursor
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let end = start.saturating_add(window_size).min(matches.len());
-    Ok(json!({
-        "matches": if start < matches.len() { matches[start..end].to_vec() } else { Vec::<Value>::new() },
-        "nextCursor": (end < matches.len()).then(|| end.to_string()),
-        "totalMatches": matches.len()
-    }))
+fn turn_search_preview(text: &str, lower_match: std::ops::Range<usize>) -> String {
+    // A lowercase character can have a different UTF-8 width or expand into
+    // multiple characters (e.g. İ). Map the hit back to the original text.
+    let (start, end) = if text.get(..lower_match.end).is_some_and(str::is_ascii) {
+        (lower_match.start, lower_match.end)
+    } else {
+        let mut lower_offset = 0;
+        let mut start = 0;
+        let mut end = text.len();
+        for (offset, ch) in text.char_indices() {
+            if lower_offset <= lower_match.start {
+                start = offset;
+            }
+            lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if lower_offset >= lower_match.end {
+                end = offset + ch.len_utf8();
+                break;
+            }
+        }
+        (start, end)
+    };
+    const CONTEXT: usize = 54;
+    let left = text[..start]
+        .char_indices()
+        .rev()
+        .nth(CONTEXT - 1)
+        .map_or(0, |(index, _)| index);
+    let right = text[end..]
+        .char_indices()
+        .nth(CONTEXT)
+        .map_or(text.len(), |(index, _)| end + index);
+    format!(
+        "{}{}{}",
+        if left > 0 { "..." } else { "" },
+        text[left..right].trim(),
+        if right < text.len() { "..." } else { "" }
+    )
 }
 
 #[cfg(test)]
+#[test]
+fn turn_search_counts_each_item_once_and_returns_only_the_requested_page() {
+    let thread = json!({"turns":[
+        {"id":"a", "items":[
+            {"id":"first", "type":"agentMessage", "text":"Case match, CASE MATCH"},
+            {"id":"other", "type":"agentMessage", "text":"unrelated"}
+        ]},
+        {"id":"b", "startedAt":42, "items":[
+            {"id":"second", "type":"commandExecution", "aggregatedOutput":"Case\nMATCH"},
+            {"id":"third", "type":"agentMessage", "text":"case match"}
+        ]}
+    ]});
+    let first = search_thread_items(&thread, "case match", Some("invalid"), 0);
+    assert_eq!(first["totalMatches"], 3);
+    assert_eq!(first["matches"][0]["itemId"], "first");
+    assert_eq!(first["nextCursor"], "1");
+    let page = search_thread_items(&thread, "case match", Some("1"), 2);
+    assert_eq!(page["totalMatches"], 3);
+    assert!(page["nextCursor"].is_null());
+    let hits = page["matches"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["turnId"], "b");
+    assert_eq!(hits[0]["turnIndex"], 1);
+    assert_eq!(hits[0]["startedAt"], 42);
+    assert_eq!(hits[0]["itemId"], "second");
+    assert!(hits[0]["preview"].as_str().unwrap().contains("Case MATCH"));
+    assert_eq!(hits[1]["itemId"], "third");
+    let past_end = search_thread_items(&thread, "case match", Some(&usize::MAX.to_string()), 500);
+    assert_eq!(
+        past_end,
+        json!({"matches":[],"totalMatches":3,"nextCursor":null})
+    );
+}
+
+#[test]
+fn turn_search_preview_keeps_original_unicode_context_after_case_expansion() {
+    let body = format!("{}결과Ĳ{}", "İ".repeat(4096), "📎".repeat(60));
+    let thread = json!({"turns":[{"items":[{"text":body}]}]});
+    let page = search_thread_items(&thread, "결과ĳ", None, 1);
+    assert_eq!(
+        page["matches"][0]["preview"],
+        format!("...{}결과Ĳ{}...", "İ".repeat(54), "📎".repeat(54))
+    );
+    assert_eq!(turn_search_preview("short", 0..5), "short");
+    assert_eq!(turn_search_preview("İ", 1..3), "İ");
+}
+
 #[test]
 fn rollout_index_reuses_removed_ids_and_preserves_record_order() {
     let events = [

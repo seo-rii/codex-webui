@@ -28,7 +28,11 @@ async fn remember_terminal_turn(state: &AppState, runtime_key: &str, turn_id: &s
     terminal_turns.insert(terminal_turn_tombstone_key(runtime_key, turn_id), now);
 }
 
-async fn terminal_turn_was_recent(state: &AppState, runtime_key: &str, turn_id: &str) -> bool {
+pub(crate) async fn terminal_turn_was_recent(
+    state: &AppState,
+    runtime_key: &str,
+    turn_id: &str,
+) -> bool {
     let now = Instant::now();
     let mut terminal_turns = state.recent_terminal_turns.lock().await;
     terminal_turns.retain(|_, observed_at| {
@@ -500,7 +504,7 @@ fn notification_thread_name(params: &Value) -> Option<String> {
         })
 }
 
-fn notification_turn_id(params: &Value) -> Option<String> {
+pub(crate) fn notification_turn_id(params: &Value) -> Option<String> {
     params
         .get("turnId")
         .or_else(|| params.get("turn_id"))
@@ -1634,8 +1638,19 @@ pub(crate) async fn handle_profile_runtime_notification(
             } else if !has_pending_start {
                 set_runtime_session_status(state, profile_id, &session_id, "completed").await;
             }
+            // An optional question can outlive its turn on the request stream.
+            // A delayed completion must leave newer questions and approvals intact.
+            clear_completed_turn_questions(
+                state,
+                profile_id,
+                &session_id,
+                turn_id.as_deref(),
+                still_active,
+            )
+            .await;
             if still_active {
-                set_session_highlight(state, profile_id, &session_id, None).await;
+                refresh_pending_request_highlight(state, profile_id, &session_id, &runtime_key)
+                    .await;
             } else {
                 complete_active_automation_runs_for_session(
                     state,

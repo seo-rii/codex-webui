@@ -231,8 +231,9 @@ pub(crate) async fn handle_server_request_resolved_notification(
     record_resolved_server_request_tombstone(state, &runtime_key, &request_id, source.as_ref())
         .await;
 
-    remove_pending_server_request(state, &runtime_key, &request_id, None).await;
-    refresh_pending_request_highlight(state, profile_id, session_id, &runtime_key).await;
+    if remove_pending_server_request(state, &runtime_key, &request_id, None).await {
+        refresh_pending_request_highlight(state, profile_id, session_id, &runtime_key).await;
+    }
 }
 
 pub(crate) async fn clear_session_pending_requests(
@@ -240,18 +241,53 @@ pub(crate) async fn clear_session_pending_requests(
     profile_id: &str,
     session_id: &str,
 ) {
+    clear_matching_pending_requests(state, profile_id, session_id, |_| true).await;
+}
+
+pub(crate) async fn clear_completed_turn_questions(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    completed_turn: Option<&str>,
+    still_active: bool,
+) {
+    clear_matching_pending_requests(state, profile_id, session_id, |entry| {
+        if request_attention_reason(&entry.method, &entry.params) != "question" {
+            return false;
+        }
+        match (completed_turn, notification_turn_id(&entry.params)) {
+            (Some(completed), Some(turn)) => completed == turn,
+            _ => !still_active,
+        }
+    })
+    .await;
+}
+
+async fn clear_matching_pending_requests(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    matches: impl Fn(&PendingServerRequestEntry) -> bool,
+) {
     let runtime_key = runtime_session_key(
         &resolve_runtime_profile_entry(&state.config, profile_id).0,
         session_id,
     );
-    let removed = state
-        .pending_server_requests
-        .lock()
-        .await
-        .remove(&runtime_key)
-        .unwrap_or_default();
-    let removed_request_ids = removed.keys().cloned().collect::<HashSet<_>>();
-    for request_id in removed.keys() {
+    let removed_request_ids = {
+        let mut requests = state.pending_server_requests.lock().await;
+        let Some(entries) = requests.get_mut(&runtime_key) else {
+            return;
+        };
+        let ids = entries
+            .extract_if(|_, entry| matches(entry))
+            .map(|(id, _)| id)
+            .collect::<HashSet<_>>();
+        if entries.is_empty() {
+            requests.remove(&runtime_key);
+        }
+        ids
+    };
+    for request_id in &removed_request_ids {
         emit_session_notification(
             state,
             profile_id,
@@ -267,7 +303,7 @@ pub(crate) async fn clear_session_pending_requests(
         )
         .await;
     }
-    if !removed.is_empty() {
+    if !removed_request_ids.is_empty() {
         let unread_count = with_ui_state_write(state, profile_id, |ui_state| {
             let Some(items) = ui_state
                 .get_mut("notifications")
@@ -566,6 +602,13 @@ async fn handle_profile_server_request_inner(
     let mut auto_resolution = None;
     let (request_was_new, evicted_requests) = {
         let mut pending_requests = state.pending_server_requests.lock().await;
+        // Recheck while inserting, since completion and requests use different relays.
+        if request_attention_reason(&request.method, &request.params) == "question"
+            && let Some(turn_id) = notification_turn_id(&request.params)
+            && terminal_turn_was_recent(state, &runtime_key, &turn_id).await
+        {
+            return;
+        }
         let entries = pending_requests.entry(runtime_key.clone()).or_default();
         if entries.contains_key(&request_id) {
             (false, Vec::new())

@@ -8411,6 +8411,70 @@ async fn turn_start_publishes_running_status_before_releasing_a_pending_question
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_turn_expires_only_its_optional_questions_and_ignores_late_replay() {
+    let sandbox = unique_test_dir("completed-optional-input");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], home);
+    let session = "thread-overlapping-input";
+    let key = runtime_session_key("default", session);
+    mark_test_session_active(&state, session).await;
+    let question = |id: u64, turn: &str| backend::codex_app_server::AppServerRequest {
+        id: json!(id),
+        method: "item/tool/requestUserInput".to_owned(),
+        params: json!({
+            "threadId": session, "turnId": turn, "isBlocking": false,
+            "questions": [{"id":"place","question":"Where?"}]
+        }),
+    };
+    let complete = |turn: &str| AppServerNotification {
+        method: "turn/completed".to_owned(),
+        params: json!({"threadId": session, "turn": {"id": turn}}),
+    };
+    for request in [question(10, "old"), question(11, "turn-1")] {
+        handle_profile_server_request(&state, "default", "default", &request).await;
+    }
+    handle_profile_runtime_notification(&state, "default", &complete("old")).await;
+    handle_profile_server_request(&state, "default", "default", &question(10, "old")).await;
+    {
+        let requests = state.pending_server_requests.lock().await;
+        assert_eq!(requests[&key].len(), 1);
+        assert!(requests[&key].contains_key("11"));
+    }
+    with_ui_state_read(&state, "default", |ui| {
+        assert_eq!(ui["highlightsByThreadId"][session]["reason"], "question");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    handle_profile_runtime_notification(&state, "default", &complete("turn-1")).await;
+    assert!(
+        !state
+            .pending_server_requests
+            .lock()
+            .await
+            .contains_key(&key)
+    );
+    handle_server_request_resolved_notification(
+        &state,
+        "default",
+        session,
+        &json!({"threadId":session, "requestId":11}),
+    )
+    .await;
+    with_ui_state_read(&state, "default", |ui| {
+        assert_eq!(ui["highlightsByThreadId"][session]["kind"], "completed");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_request_replies_serialize_only_matching_ids_and_allow_retry() {
     let sandbox = unique_test_dir("concurrent-request-replies");
     let workspace = sandbox.join("workspace");

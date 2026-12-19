@@ -569,7 +569,7 @@ test("collapsed history exposes prompts and the final response across current an
   const marker = { id: "done", type: "task_complete" };
   const turn = detailWithItems([prompt, commentary, final, legacy, command, marker], "completed").thread.turns[0];
   assert.deepEqual(getTurnHistoryItems(turn), {
-    userItems: [prompt], finalAgentItem: final, collapsedItems: [commentary, legacy, command]
+    userItems: [prompt], dialogueItems: [prompt], finalAgentItem: final, collapsedItems: [commentary, legacy, command]
   });
   const old = { ...turn, items: [prompt, legacy, commentary] };
   assert.equal(getTurnHistoryItems(old).finalAgentItem, legacy);
@@ -1017,6 +1017,76 @@ test("response-only shell calls display their saved function result until native
     { type: "output_text", text: "first" }, { type: "input_image", image_url: "skip" }, { type: "text", text: "second" }
   ] } }), "first\nsecond");
   assert.equal(getCommandOutput({ ...command, result: null }), "");
+});
+
+test("async question sets and progress messages stay visible without taking the final answer slot", () => {
+  const prompt = { id: "p", type: "userMessage", text: "Build it" };
+  const question = { id: "call", type: "agentMessage", delivery: "async", phase: "final_answer",
+    text: "Which theme?", questions: [{ title: "Which theme?", options: ["Dark", "Light"] }] };
+  const progress = { id: "progress", type: "agent_message", delivery: "async", phase: "final_answer", text: "Checking" };
+  const real = { id: "final", type: "agentMessage", phase: "final_answer", text: "Which theme?" };
+  let state = createConversationState(detailWithItems([prompt]));
+  const emit = (method, item) => {
+    state = applyStreamEvent(state, { kind: "notification", method, params: { turnId: "turn-1", item } });
+    return getTurnHistoryItems(state.thread.turns[0]);
+  };
+  assert.equal(emit("item/started", question).finalAgentItem, null);
+  const view = emit("item/completed", { ...question, delivery: null, questions: null });
+  assert.deepEqual(view.dialogueItems.map(item => item.id), ["p", "call"]);
+  assert.deepEqual(view.dialogueItems[1].questions, question.questions);
+  assert.equal(view.finalAgentItem, null);
+  assert.deepEqual(view.collapsedItems, []);
+  emit("item/completed", real);
+  const after = emit("item/completed", progress);
+  assert.deepEqual(after.dialogueItems.map(item => item.id), ["p", "call", "progress"]);
+  assert.deepEqual(after.userItems.map(item => item.id), ["p"]);
+  assert.equal(after.finalAgentItem.id, "final");
+  assert.deepEqual(after.collapsedItems, []);
+  for (const phase of ["commentary", "final_answer", null]) {
+    const old = getTurnHistoryItems({ ...state.thread.turns[0], status: "completed",
+      items: [{ ...question, delivery: null, phase, text: "" }, { ...progress, phase }] });
+    assert.equal(old.finalAgentItem, null);
+    assert.equal(old.dialogueItems.length, 2);
+    assert.deepEqual(old.collapsedItems, []);
+  }
+});
+
+test("native async IDs win over synthetic replay IDs without merging two independent calls", () => {
+  const first = { id: "call-a", type: "agentMessage", delivery: "async",
+    questions: [{ title: "Which?", options: null }], text: "Which?", phase: "final_answer" };
+  const second = { ...first, id: "call-b" };
+  const replay = { ...first, id: "turn-1:agent:19", questions: [{ title: "Which?" }] };
+  for (const [left, right] of [[first, replay], [replay, first]]) {
+    const state = mergeConversationState(createConversationState(detailWithItems([left])), detailWithItems([right]));
+    assert.deepEqual(state.thread.turns[0].items.map(item => item.id), ["call-a"]);
+    const updated = applyStreamEvent(state, { kind: "notification", method: "item/completed",
+      params: { turnId: "turn-1", item: second } });
+    assert.deepEqual(updated.thread.turns[0].items.map(item => item.id), ["call-a","call-b"]);
+  }
+});
+
+test("resolving a numeric user input request removes only its matching pending question", () => {
+  let state = createConversationState(detailWithItems([]));
+  for (const id of ["42","43"]) {
+    state = applyStreamEvent(state, { kind: "serverRequest", method: "item/tool/requestUserInput", id, params: { isBlocking: false } });
+  }
+  state = applyStreamEvent(state, { kind: "notification", method: "serverRequest/resolved", params: { request_id: 42 } });
+  assert.deepEqual(state.pendingRequests.map(q => q.id), ["43"]);
+  assert.equal(state.thread.status, "running");
+});
+
+test("equal async questions from two clients reconcile once per call with stable indices", () => {
+  const calls = Array.from({ length: 60 }, (_, index) => ({
+    id: "call-" + index, type: "agentMessage", delivery: "async", phase: "final_answer",
+    questions: [{ options: ["A", "B"], title: "Choose" }]
+  }));
+  const replays = calls.map((item, index) => ({
+    ...item, id: "turn-1:agent:" + index, questions: [{ title: "Choose", options: ["A", "B"] }]
+  }));
+  for (const [left, right] of [[calls, replays], [replays, calls]]) {
+    const state = mergeConversationState(createConversationState(detailWithItems(left)), detailWithItems(right));
+    assert.deepEqual(state.thread.turns[0].items.map(item => item.id), calls.map(item => item.id));
+  }
 });
 
 test("a sparse refresh cannot reclassify a known child or erase a more recent preview", () => {

@@ -22,8 +22,15 @@ const terminalHistoryStatuses = new Set([
   "completed", "done", "success", "failed", "error", "systemError", "interrupted", "cancelled", "canceled", "aborted"
 ]);
 
+// Both async tools emit phase=final_answer while the turn keeps running.
+export function isAsyncAgentMessage(item: CodexItem) {
+  return (item.delivery === "async" || (Array.isArray(item.questions) && item.questions.length > 0))
+    && normalizeItemTypeName(item.type) === "agentMessage";
+}
+
 function isExplicitFinal(item: CodexItem) {
-  return item.phase === "final_answer" || item.phase === "finalAnswer" || Boolean(item.completionLineage);
+  return !isAsyncAgentMessage(item) &&
+    (item.phase === "final_answer" || item.phase === "finalAnswer" || Boolean(item.completionLineage));
 }
 
 function hasMessageText(item: CodexItem) {
@@ -40,7 +47,8 @@ function finalAgentMessage(items: CodexItem[], allowUnphased: boolean, exceptId?
   let explicit: CodexItem | null = null;
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
-    if ((exceptId !== undefined && item.id === exceptId) || normalizeItemTypeName(item.type) !== "agentMessage" || !hasMessageText(item)) continue;
+    if ((exceptId !== undefined && item.id === exceptId) || normalizeItemTypeName(item.type) !== "agentMessage" ||
+        isAsyncAgentMessage(item) || !hasMessageText(item)) continue;
     // A completion read identifies the answer even when a late native event
     // or an older expanded history places another agent row after it.
     if (item.completionLineage) return item;
@@ -63,15 +71,21 @@ export function getTurnHistoryItems(turn: CodexTurn) {
       (turn.status === "completed" || turn.status === "done" || turn.status === "success")) {
     // Some older clients only sent commentary, even for the last reply.
     finalAgentItem = turn.items.findLast((item) =>
-      normalizeItemTypeName(item.type) === "agentMessage" && item.phase === "commentary" && hasMessageText(item)
+      normalizeItemTypeName(item.type) === "agentMessage" && item.phase === "commentary" &&
+        !isAsyncAgentMessage(item) && hasMessageText(item)
     ) ?? null;
   }
   const userItems: CodexItem[] = [];
+  let dialogueItems: CodexItem[] | null = null;
   const collapsedItems: CodexItem[] = [];
   for (const item of turn.items) {
     const type = normalizeItemTypeName(item.type);
     if (type === "userMessage") {
       userItems.push(item);
+      dialogueItems?.push(item);
+    } else if (isAsyncAgentMessage(item)) {
+      dialogueItems ??= [...userItems];
+      dialogueItems.push(item);
     } else if (item !== finalAgentItem && !internalHistoryItemTypes.has(type)) {
       if (type === "agentMessage") {
         if (!hasMessageText(item)) continue;
@@ -82,7 +96,7 @@ export function getTurnHistoryItems(turn: CodexTurn) {
       collapsedItems.push(item);
     }
   }
-  return { userItems, finalAgentItem, collapsedItems };
+  return { userItems, dialogueItems: dialogueItems ?? userItems, finalAgentItem, collapsedItems };
 }
 
 function normalizeItem(item: CodexItem): CodexItem {
@@ -199,9 +213,58 @@ function alignFinalMessageId(turn: CodexTurn, incoming: CodexItem[], final: Code
   return turn.items.filter((item) => item !== alias).map((item) => item === existing ? mergeItem(alias, item, turn) : item);
 }
 
+// An event_msg-only replay can precede the real call ID. Match each such
+// placeholder once, never two real calls asking an identical question.
+function alignAsyncMessageIds(turn: CodexTurn, incoming: CodexItem[]) {
+  if (!incoming.some(isAsyncAgentMessage)) return { oldRows: turn.items, newRows: incoming };
+  const synthetic = (item: CodexItem) => item.id.startsWith(`${turn.id}:agent:`);
+  const signature = (item: CodexItem) => {
+    if (Array.isArray(item.questions) && item.questions.length) {
+      return JSON.stringify(item.questions.map(q => [q?.title, q?.options ?? null]));
+    }
+    return item.text ? `text:${item.text}` : null;
+  };
+  const oldIds = new Set(turn.items.map(row => row.id));
+  const incomingIds = new Set(incoming.map(row => row.id));
+  const native = new Map<string, number[]>();
+  const replay = new Map<string, number[]>();
+  for (let i = turn.items.length - 1; i >= 0; i--) {
+    const row = turn.items[i];
+    if (!isAsyncAgentMessage(row) || incomingIds.has(row.id)) continue;
+    const key = signature(row);
+    if (!key) continue;
+    const candidates = synthetic(row) ? replay : native;
+    const matches = candidates.get(key);
+    if (matches) matches.push(i);
+    else candidates.set(key, [i]);
+  }
+  let oldRows = turn.items;
+  let newRows = incoming;
+  for (let i = 0; i < incoming.length; i++) {
+    const item = incoming[i];
+    if (!isAsyncAgentMessage(item) || oldIds.has(item.id)) continue;
+    const key = signature(item);
+    if (!key) continue;
+    const index = (synthetic(item) ? native : replay).get(key)?.pop();
+    if (index === undefined) continue;
+    if (synthetic(item)) {
+      if (newRows === incoming) newRows = [...incoming];
+      newRows[i] = { ...item, id: oldRows[index].id };
+    } else {
+      if (oldRows === turn.items) oldRows = [...turn.items];
+      oldRows[index] = { ...oldRows[index], id: item.id };
+    }
+  }
+  return { oldRows, newRows };
+}
+
 function upsertItem(turn: CodexTurn, item: CodexItem, completed = false) {
   const normalizedItem = normalizeItem(item);
-  if (completed && normalizedItem.type === "agentMessage") {
+  if (isAsyncAgentMessage(normalizedItem)) {
+    const { oldRows, newRows } = alignAsyncMessageIds(turn, [normalizedItem]);
+    turn.items = oldRows;
+    normalizedItem.id = newRows[0].id;
+  } else if (completed && normalizedItem.type === "agentMessage") {
     const incoming = [normalizedItem];
     turn.items = alignFinalMessageId(turn, incoming, finalAgentMessage(incoming, terminalHistoryStatuses.has(turn.status)));
   }
@@ -421,6 +484,10 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem,
     ...normalizedExistingItem,
     ...normalizedIncomingItem
   };
+  if (isAsyncAgentMessage(normalizedExistingItem)) {
+    merged.delivery = "async";
+    if (!Array.isArray(merged.questions) || !merged.questions.length) merged.questions = normalizedExistingItem.questions;
+  }
   if (merged.type === "agentMessage" && normalizedExistingItem.phase &&
       (!normalizedIncomingItem.phase || (isExplicitFinal(existingItem) && !isExplicitFinal(incomingItem)))) {
     merged.phase = normalizedExistingItem.phase;
@@ -669,7 +736,9 @@ function mergeTurn(existingTurn: CodexTurn | undefined, incomingTurn: CodexTurn)
   const durationMs = status === "inProgress" ? null : (incomingTurn.durationMs ?? existingTurn.durationMs);
 
   const final = finalAgentMessage(incomingTurn.items, terminalHistoryStatuses.has(incomingTurn.status));
-  const items = mergeTurnItems(alignFinalMessageId(existingTurn, incomingTurn.items, final), incomingTurn.items, final);
+  const { oldRows, newRows } = alignAsyncMessageIds(existingTurn, incomingTurn.items);
+  const aligned = oldRows === existingTurn.items ? existingTurn : { ...existingTurn, items: oldRows };
+  const items = mergeTurnItems(alignFinalMessageId(aligned, newRows, final), newRows, final);
   let detailState = incomingTurn.detailState ?? existingTurn.detailState;
   let hiddenItemCount = incomingTurn.hiddenItemCount ?? existingTurn.hiddenItemCount ?? 0;
   if (existingTurn.detailState === "full" && incomingTurn.detailState !== "full") {
@@ -918,7 +987,8 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
   const { method, params } = event;
 
   if (method === "serverRequest/resolved") {
-    next.pendingRequests = next.pendingRequests.filter((request) => request.id !== String(params.requestId ?? ""));
+    const requestId = String(params.requestId ?? params.request_id ?? "");
+    next.pendingRequests = next.pendingRequests.filter((request) => request.id !== requestId);
     return next;
   }
 

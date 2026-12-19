@@ -374,7 +374,7 @@
   let directoryPayload = $state<DirectoryPayload | null>(null);
   let requestAnswers = $state<Record<string, Record<string, string>>>({});
   let rawRequestResponses = $state<Record<string, string>>({});
-  let pendingSessionEvents = $state<Record<string, StreamEvent[]>>({});
+  let pendingSessionEvents: Record<string, StreamEvent[]> = {};
   let expandedItems = $state<Record<string, boolean>>({});
   let expandedFileChangeEntries = $state<Record<string, boolean>>({});
   let loadingItemDetails = $state<Record<string, boolean>>({});
@@ -1181,11 +1181,21 @@
       : { expectedTurnId: turn.id, afterTurnId: null };
   }
 
-  function refreshCompletedTurn(sessionId: string, event: StreamEvent) {
-    if (event.kind !== "notification" || event.method !== "turn/completed") return;
-    const turn = event.params.turn as { id?: unknown } | undefined;
-    const turnId = String(turn?.id ?? event.params.turnId ?? "").trim();
-    scheduleSelectedSessionCompletionRefresh(sessionId, turnId || null);
+  function applySessionStreamEvent(sessionId: string, current: ConversationState, event: StreamEvent) {
+    if (event.kind === "notification") {
+      if (event.method === "turn/completed") {
+        const turn = event.params.turn as { id?: unknown } | undefined;
+        const turnId = String(turn?.id ?? event.params.turnId ?? "").trim();
+        scheduleSelectedSessionCompletionRefresh(sessionId, turnId || null);
+      } else if (event.method === "thread/status/changed" && typeof event.params.status === "string" &&
+                 !isLiveConversationStatus(event.params.status) && current.activeTurnId &&
+                 !current.activeTurnId.startsWith("realtime:")) {
+        // A reconnect can deliver only the idle notification. Capture the
+        // active ID before applying that event, including during queued replay.
+        scheduleSelectedSessionCompletionRefresh(sessionId, current.activeTurnId);
+      }
+    }
+    return applyStreamEvent(current, event);
   }
 
   function getConversationDisplayTitle(state: ConversationState | null | undefined) {
@@ -1410,10 +1420,7 @@
 
   function queuePendingSessionEvent(sessionId: string, profileId: string | null, payload: StreamEvent) {
     const scopeKey = sessionStateKey(sessionId, profileId);
-    pendingSessionEvents = {
-      ...pendingSessionEvents,
-      [scopeKey]: [...(pendingSessionEvents[scopeKey] ?? []), payload]
-    };
+    (pendingSessionEvents[scopeKey] ??= []).push(payload);
   }
 
   function toggleSessionTurnSearch() {
@@ -1963,7 +1970,7 @@
     }
 
     if (currentConversation.activeTurnId) {
-      const trackedTurn = currentConversation.thread.turns.find((turn) => turn.id === currentConversation.activeTurnId) ?? null;
+      const trackedTurn = currentConversation.thread.turns.findLast((turn) => turn.id === currentConversation.activeTurnId) ?? null;
       if (trackedTurn && String(trackedTurn.status ?? "") === "inProgress") {
         return trackedTurn;
       }
@@ -6818,14 +6825,8 @@
           }
         }
 
-        if (payload.kind === "notification" && payload.method === "thread/status/changed" &&
-            typeof payload.params.status === "string" && !isLiveConversationStatus(payload.params.status) &&
-            conversation.activeTurnId && !conversation.activeTurnId.startsWith("realtime:")) {
-          // An idle notification can arrive without the final item (e.g. after reconnecting).
-          scheduleSelectedSessionCompletionRefresh(sessionId, conversation.activeTurnId);
-        }
         conversation = applyLocalComposerPreferencesToConversation(
-          normalizeConversationExecutionState(applyStreamEvent(conversation, payload))
+          normalizeConversationExecutionState(applySessionStreamEvent(sessionId, conversation, payload))
         );
         markConversationCacheDirty(sessionCacheModeForStreamEvent(payload));
         if (
@@ -6864,7 +6865,6 @@
 
         if (payload.kind === "notification" && payload.method === "turn/completed") {
           updateManualCompactPrompt(sessionId, conversation);
-          refreshCompletedTurn(sessionId, payload);
         }
 
         if (isQueueUpdatedEvent(payload)) {
@@ -6943,14 +6943,9 @@
       return nextConversation;
     }
 
-    const remaining = { ...pendingSessionEvents };
-    delete remaining[scopeKey];
-    pendingSessionEvents = remaining;
-
-    // The next turn may already be running by the time the initial detail loads.
-    for (const event of queued) refreshCompletedTurn(sessionId, event);
+    delete pendingSessionEvents[scopeKey];
     return queued.reduce(
-      (current, event) => (applyComputerFrameEvent(event, sessionId) ? current : applyStreamEvent(current, event)),
+      (current, event) => (applyComputerFrameEvent(event, sessionId) ? current : applySessionStreamEvent(sessionId, current, event)),
       nextConversation
     );
   }

@@ -611,6 +611,55 @@ test("only confirmed turn completion promotes legacy commentary, even for an emp
   }
 });
 
+test("an inferred expansion cannot demote a confirmed legacy answer", () => {
+  const progress = { id: "progress", type: "agentMessage", phase: "commentary", text: "Checking" };
+  const answer = { ...progress, id: "answer", text: "Done" };
+  const current = createConversationState(detailWithItems([answer]));
+  assert.equal(getTurnHistoryItems(current.thread.turns[0]).finalAgentItem, null);
+  for (const status of ["cancelled", "completed"]) {
+    const confirmed = applyStreamEvent(current, {
+      kind: "notification", method: "turn/completed", params: { turn: { id: "turn-1", status, items: [] } }
+    }).thread.turns[0];
+    const expanded = mergeConversationTurnState(confirmed, {
+      ...confirmed, status: "completed", completionInferred: true, detailState: "full", items: [progress, answer]
+    });
+    for (const turn of [confirmed, expanded]) {
+      assert.equal(getTurnHistoryItems(turn).finalAgentItem?.text ?? null, status === "completed" ? "Done" : null);
+    }
+  }
+});
+
+test("a cached replay answer stays visible while the native prefix catches up before a completion read", () => {
+  const replay = { id: "turn-1:agent:17", type: "agentMessage", phase: "final_answer", text: "answer" };
+  const current = createConversationState(detailWithItems([replay], "completed"));
+  const started = applyStreamEvent(current, {
+    kind: "notification", method: "item/started",
+    params: { turnId: "turn-1", item: { ...replay, id: "native", text: "" } }
+  });
+  const partial = applyStreamEvent(started, {
+    kind: "notification", method: "item/agentMessage/delta",
+    params: { turnId: "turn-1", itemId: "native", delta: "an" }
+  });
+  for (const state of [started, partial]) {
+    const view = getTurnHistoryItems(state.thread.turns[0]);
+    assert.equal(view.finalAgentItem?.text, "answer");
+    assert.deepEqual(view.collapsedItems, []);
+  }
+});
+
+test("sparse item events cannot demote a confirmed response to an unknown work item", () => {
+  const reply = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done", completionLineage: "final" };
+  const current = createConversationState(detailWithItems([reply], "completed"));
+  for (const method of ["item/started", "item/completed"]) {
+    for (const params of [{ itemId: reply.id }, { item: { id: reply.id, status: "completed" } }]) {
+      const updated = applyStreamEvent(current, { kind: "notification", method, params: { turnId: "turn-1", ...params } });
+      const view = getTurnHistoryItems(updated.thread.turns[0]);
+      assert.equal(view.finalAgentItem?.text, reply.text);
+      assert.deepEqual(view.collapsedItems, []);
+    }
+  }
+});
+
 test("late empty or partial native events never displace the replayed answer", () => {
   const replay = { id: "turn-1:agent-complete:100", type: "agentMessage", phase: "final_answer", text: "answer", completionLineage: "line" };
   const native = { id: "native", type: "agentMessage", phase: "final_answer", text: "" };
@@ -630,6 +679,76 @@ test("late empty or partial native events never displace the replayed answer", (
   const merged = mergeConversationTurnState(turn, { ...turn, items: [partial] });
   assert.equal(getTurnHistoryItems(merged).finalAgentItem?.text, "answer");
   assert.equal(merged.items.length, 1);
+});
+
+test("replayed deltas and stale snapshots cannot append to or replace a confirmed reply under its native id", () => {
+  const item = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done" };
+  const replay = { ...item, id: "turn-1:agent:80", completionLineage: "confirmed" };
+  const current = createConversationState(detailWithItems([replay], "completed"));
+  const confirmed = applyStreamEvent(current, {
+    kind: "notification", method: "item/completed", params: { turnId: "turn-1", item }
+  });
+  assert.equal(confirmed.thread.turns[0].items[0].id, item.id);
+  const repeated = applyStreamEvent(confirmed, {
+    kind: "notification", method: "item/agentMessage/delta",
+    params: { turnId: "turn-1", itemId: item.id, delta: "one" }
+  });
+  const stale = mergeConversationState(confirmed, detailWithItems([
+    { ...item, text: "Still waiting for the task" }
+  ], "completed"));
+  for (const snapshot of [repeated, stale]) {
+    assert.equal(getTurnHistoryItems(snapshot.thread.turns[0]).finalAgentItem.text, "Done");
+  }
+});
+
+test("a corrected completion can shorten a reply and invalidates its previous translation", () => {
+  const final = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done", completionLineage: "new" };
+  const previous = {
+    ...final, text: "아직 작업 중입니다", originalText: "This is an earlier answer", completionLineage: "old",
+    languageBridgeTranslated: true, languageBridgeOutputLanguage: "Korean"
+  };
+  const current = createConversationState(detailWithItems([previous], "completed"));
+  const corrected = mergeConversationState(current, detailWithItems([final], "completed"));
+  const delayed = applyStreamEvent(corrected, {
+    kind: "notification", method: "codex-webui/languageBridgeResponseTranslated",
+    params: { turnId: "turn-1", itemId: final.id, originalText: previous.originalText, text: previous.text, language: "Korean" }
+  });
+  for (const snapshot of [corrected, delayed]) {
+    const reply = getTurnHistoryItems(snapshot.thread.turns[0]).finalAgentItem;
+    assert.equal(reply.text, final.text);
+    assert.equal(reply.completionLineage, final.completionLineage);
+    assert.equal(reply.originalText, undefined);
+    assert.ok(!reply.languageBridgeTranslated);
+  }
+});
+
+test("a delayed translated snapshot cannot overwrite the corrected original under the same id", () => {
+  const reply = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done", completionLineage: "new" };
+  const previous = {
+    id: reply.id, type: "agentMessage", phase: "final_answer", text: "예전 번역",
+    languageBridgeTranslated: true, originalText: "Old answer", languageBridgeOutputLanguage: "Korean"
+  };
+  const current = createConversationState(detailWithItems([reply], "completed"));
+  const delayed = mergeConversationState(current, detailWithItems([previous], "completed"));
+  const final = getTurnHistoryItems(delayed.thread.turns[0]).finalAgentItem;
+  assert.equal(final.text, reply.text);
+  assert.equal(final.completionLineage, reply.completionLineage);
+  assert.equal(final.originalText, undefined);
+  assert.ok(!final.languageBridgeTranslated);
+});
+
+test("an older expansion cannot restore the previous completion over a corrected answer with a new id", () => {
+  const earlier = { id: "old", type: "agentMessage", phase: "final_answer", text: "Earlier" };
+  const corrected = { ...earlier, id: "new", text: "Corrected", completionLineage: "second" };
+  const turn = detailWithItems([{ ...earlier, completionLineage: "first" }], "completed").thread.turns[0];
+  const confirmed = mergeConversationTurnState(turn, { ...turn, items: [corrected] });
+  const progress = { id: "progress", type: "agentMessage", phase: "commentary", text: "Checking" };
+  const expanded = mergeConversationTurnState(confirmed, { ...turn, detailState: "full", items: [progress, earlier] });
+  for (const snapshot of [confirmed, expanded]) {
+    const view = getTurnHistoryItems(snapshot);
+    assert.equal(view.finalAgentItem?.id, corrected.id);
+    assert.deepEqual(view.collapsedItems.filter((item) => item.phase === "final_answer").map((item) => item.id), [earlier.id]);
+  }
 });
 
 test("the confirmed answer wins over a later stale row and survives expansion with stale phases", () => {

@@ -40,13 +40,17 @@ function finalAgentMessage(items: CodexItem[], allowUnphased: boolean, exceptId?
   let explicit: CodexItem | null = null;
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
-    if (item.id === exceptId || normalizeItemTypeName(item.type) !== "agentMessage" || !hasMessageText(item)) continue;
+    if ((exceptId !== undefined && item.id === exceptId) || normalizeItemTypeName(item.type) !== "agentMessage" || !hasMessageText(item)) continue;
     // A completion read identifies the answer even when a late native event
     // or an older expanded history places another agent row after it.
     if (item.completionLineage) return item;
     if (isExplicitFinal(item)) {
       if (!allowUnphased) return item;
-      explicit ??= item;
+      // During reconnect the cached complete reply can precede a second,
+      // still-streaming native row for the same response.
+      if (!explicit || (explicit.lifecycleStatus === "inProgress" && item.lifecycleStatus !== "inProgress")) {
+        explicit = item;
+      }
     }
     if (allowUnphased && !item.phase && !legacy) legacy = item;
   }
@@ -71,7 +75,8 @@ export function getTurnHistoryItems(turn: CodexTurn) {
     } else if (item !== finalAgentItem && !internalHistoryItemTypes.has(type)) {
       if (type === "agentMessage") {
         if (!hasMessageText(item)) continue;
-        if (finalAgentItem?.completionLineage && !item.completionLineage && isExplicitFinal(item) &&
+        if (finalAgentItem && (finalAgentItem.completionLineage || item.lifecycleStatus === "inProgress") &&
+            !item.completionLineage && isExplicitFinal(item) &&
             originalMessageText(finalAgentItem).startsWith(originalMessageText(item))) continue;
       }
       collapsedItems.push(item);
@@ -391,6 +396,13 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem)
     return normalizedIncomingItem;
   }
   const normalizedExistingItem = normalizeItem(existingItem);
+  if (existingItem.completionLineage && !incomingItem.completionLineage && incomingItem.languageBridgeTranslated &&
+      originalMessageText(existingItem) !== originalMessageText(incomingItem)) {
+    return existingItem;
+  }
+  if (!normalizedIncomingItem.type || normalizedIncomingItem.type === "unknown") {
+    normalizedIncomingItem.type = normalizedExistingItem.type;
+  }
 
   const merged: CodexItem = {
     ...normalizedExistingItem,
@@ -419,11 +431,23 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem)
       ? normalizedIncomingItem.title
       : (normalizedExistingItem.title ?? null);
 
-  if (incomingItem.languageBridgeTranslated && hasMessageText(incomingItem)) {
-    merged.text = incomingItem.text;
-  } else if (existingItem.languageBridgeTranslated && originalMessageText(existingItem).startsWith(originalMessageText(incomingItem))) {
-    // A shorter translation is complete. Replay often still carries the original.
+  // A confirmed completion can correct or shorten the streamed answer. Text
+  // length only measures progress while neither side has a completed reply.
+  const confirmed = normalizedIncomingItem.completionLineage && hasMessageText(normalizedIncomingItem);
+  if (normalizedIncomingItem.languageBridgeTranslated && hasMessageText(normalizedIncomingItem)) {
+    merged.text = normalizedIncomingItem.text;
+  } else if (existingItem.languageBridgeTranslated && (confirmed
+    ? originalMessageText(existingItem) === originalMessageText(normalizedIncomingItem)
+    : originalMessageText(existingItem).startsWith(originalMessageText(normalizedIncomingItem)))) {
     merged.text = existingItem.text;
+  } else if (confirmed) {
+    merged.text = normalizedIncomingItem.text;
+    delete merged.originalText;
+    delete merged.languageBridgeTranslated;
+    delete merged.languageBridgeOutputLanguage;
+  } else if (existingItem.completionLineage && hasMessageText(normalizedExistingItem)) {
+    merged.text = normalizedExistingItem.text;
+    merged.completionLineage = existingItem.completionLineage;
   } else if ("text" in normalizedExistingItem || "text" in normalizedIncomingItem) {
     merged.text = preferProgressiveString(normalizedExistingItem.text, normalizedIncomingItem.text);
   }
@@ -569,7 +593,15 @@ function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], 
       continue;
     }
     if (itemType !== "userMessage") {
-      deduped.push(item);
+      // The tail confirms exactly one reply. A later expansion may reorder
+      // older answers, so they must no longer carry completion authority.
+      if (incomingFinal?.completionLineage && item.completionLineage && item.id !== incomingFinal.id) {
+        const older = { ...item };
+        delete older.completionLineage;
+        deduped.push(older);
+      } else {
+        deduped.push(item);
+      }
       continue;
     }
 
@@ -608,7 +640,9 @@ function mergeTurn(existingTurn: CodexTurn | undefined, incomingTurn: CodexTurn)
     return cloneTurn(incomingTurn);
   }
 
-  const status = mergeTurnStatus(existingTurn.status, incomingTurn.status);
+  const keepTerminalStatus = incomingTurn.completionInferred && !existingTurn.completionInferred &&
+    terminalHistoryStatuses.has(existingTurn.status);
+  const status = keepTerminalStatus ? existingTurn.status : mergeTurnStatus(existingTurn.status, incomingTurn.status);
   const completedAt = status === "inProgress" ? null : (incomingTurn.completedAt ?? existingTurn.completedAt);
   const durationMs = status === "inProgress" ? null : (incomingTurn.durationMs ?? existingTurn.durationMs);
 
@@ -630,7 +664,7 @@ function mergeTurn(existingTurn: CodexTurn | undefined, incomingTurn: CodexTurn)
     ...incomingTurn,
     items,
     status,
-    completionInferred: terminalHistoryStatuses.has(incomingTurn.status)
+    completionInferred: !keepTerminalStatus && terminalHistoryStatuses.has(incomingTurn.status)
       ? incomingTurn.completionInferred
       : existingTurn.completionInferred,
     error: incomingTurn.error ?? existingTurn.error,
@@ -923,6 +957,7 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     const seeded = ensureTurn(next, turnId);
     const final = finalAgentMessage(seeded.turn.items, true);
     const matchingFinal = final && originalMessageText(final) === String(params.originalText ?? "").trim();
+    if (final?.completionLineage && params.originalText && !matchingFinal) return current;
     const existing = seeded.turn.items.find((candidate) => candidate.id === itemId) ??
       (matchingFinal ? final : null) ??
       { id: itemId, type: "agentMessage", text: "" };
@@ -1205,12 +1240,17 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     const seeded = ensureTurn(next, turnId, {
       status: isLiveThreadStatus(next.thread.status) ? "inProgress" : "completed"
     });
-    const streamItem = (params.item as CodexItem) ?? ({ id: String(params.itemId ?? ""), type: "unknown" } satisfies CodexItem);
-    const itemType = normalizeItemTypeName(streamItem.type);
-    const lifecycleStatus =
-      itemType === "contextCompaction" ? (method === "item/started" ? "inProgress" : "completed") : streamItem.lifecycleStatus;
+    const streamItem = params.item as Partial<CodexItem> | undefined;
+    const id = String(streamItem?.id ?? params.itemId ?? "").trim();
+    if (!id) return current;
+    const itemType = normalizeItemTypeName(streamItem?.type ?? "unknown");
+    if (itemType === "unknown" && !seeded.turn.items.some((item) => item.id === id)) return current;
+    const lifecycleStatus = itemType === "contextCompaction" || itemType === "agentMessage"
+      ? (method === "item/started" ? "inProgress" : "completed")
+      : streamItem?.lifecycleStatus;
     upsertItem(seeded.turn, {
       ...streamItem,
+      id,
       type: itemType,
       lifecycleStatus
     }, method === "item/completed");
@@ -1242,6 +1282,11 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     // the growing text and reconcile the same metadata on every token.
     const index = turn.items.findLastIndex((item) => item.id === itemId);
     const existing = turn.items[index];
+    if (method === "item/agentMessage/delta" &&
+        (existing?.completionLineage || existing?.languageBridgeTranslated ||
+         (existing?.lifecycleStatus === "completed" && hasMessageText(existing)))) {
+      return current;
+    }
     const delta = String(params.delta ?? "");
     let item: CodexItem;
     if (method === "item/commandExecution/outputDelta") {

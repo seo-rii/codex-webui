@@ -235,7 +235,9 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();
     notify("item/started", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: "" } }, 4);
     notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "The completed" }, 5);
-    notify("item/completed", { turnId, item: { id: "work", type: "agentMessage", phase: "commentary", text: "Late progress" } }, 6);
+    notify("item/completed", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: answer } }, 6);
+    notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "answer is visible" }, 7);
+    notify("item/completed", { turnId, item: { id: "work", type: "agentMessage", phase: "commentary", text: "Late progress" } }, 8);
     const history = latest.getByRole("button", { name: /1 work item/i });
     await expect(history).toBeVisible();
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();

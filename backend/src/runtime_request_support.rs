@@ -172,14 +172,42 @@ async fn refresh_pending_request_highlight(
     set_session_highlight(state, profile_id, session_id, highlight).await;
 }
 
-async fn remove_pending_server_request(state: &AppState, runtime_key: &str, request_id: &str) {
+fn same_server_request(
+    current: &PendingServerRequestEntry,
+    expected: &PendingServerRequestEntry,
+) -> bool {
+    current.created_at_ms == expected.created_at_ms
+        && current.client_instance_id == expected.client_instance_id
+        && current.process_generation == expected.process_generation
+        && current.handoff_proxy == expected.handoff_proxy
+        && current.client_key == expected.client_key
+        && current.raw_id == expected.raw_id
+        && current.method == expected.method
+        && current.params == expected.params
+}
+
+async fn remove_pending_server_request(
+    state: &AppState,
+    runtime_key: &str,
+    request_id: &str,
+    expected: Option<&PendingServerRequestEntry>,
+) -> bool {
     let mut requests = state.pending_server_requests.lock().await;
-    if let Some(entries) = requests.get_mut(runtime_key) {
-        entries.remove(request_id);
-        if entries.is_empty() {
-            requests.remove(runtime_key);
-        }
+    let Some(entries) = requests.get_mut(runtime_key) else {
+        return false;
+    };
+    if let Some(expected) = expected
+        && !entries
+            .get(request_id)
+            .is_some_and(|entry| same_server_request(entry, expected))
+    {
+        return false;
     }
+    let removed = entries.remove(request_id).is_some();
+    if entries.is_empty() {
+        requests.remove(runtime_key);
+    }
+    removed
 }
 
 pub(crate) async fn handle_server_request_resolved_notification(
@@ -203,7 +231,7 @@ pub(crate) async fn handle_server_request_resolved_notification(
     record_resolved_server_request_tombstone(state, &runtime_key, &request_id, source.as_ref())
         .await;
 
-    remove_pending_server_request(state, &runtime_key, &request_id).await;
+    remove_pending_server_request(state, &runtime_key, &request_id, None).await;
     refresh_pending_request_highlight(state, profile_id, session_id, &runtime_key).await;
 }
 
@@ -535,6 +563,7 @@ async fn handle_profile_server_request_inner(
     }
 
     let created_at_ms = now_unix_ms();
+    let mut auto_resolution = None;
     let (request_was_new, evicted_requests) = {
         let mut pending_requests = state.pending_server_requests.lock().await;
         let entries = pending_requests.entry(runtime_key.clone()).or_default();
@@ -555,6 +584,18 @@ async fn handle_profile_server_request_inner(
                     created_at_ms,
                 },
             );
+            // Bind a legacy timeout to this exact request. A restarted server
+            // may reuse its numeric ID for a blocking question or approval.
+            if request.method == "item/tool/requestUserInput"
+                && request_blocking_mode(&request.params).is_none()
+                && let Some(delay) = request
+                    .params
+                    .get("autoResolutionMs")
+                    .or_else(|| request.params.get("auto_resolution_ms"))
+                    .and_then(Value::as_u64)
+            {
+                auto_resolution = Some((delay, entries[&request_id].clone()));
+            }
             let mut evicted_requests = Vec::new();
             if entries.len() > PENDING_SERVER_REQUEST_MAX_PER_SESSION {
                 let mut ordered = entries
@@ -596,8 +637,6 @@ async fn handle_profile_server_request_inner(
         }
     }
 
-    // Modern requestUserInput clients use isBlocking. autoResolutionMs can
-    // still be present (even zero) and must not submit an unsolicited reply.
     let reason = request_attention_reason(&request.method, &request.params);
     emit_session_notification(
         state,
@@ -640,31 +679,21 @@ async fn handle_profile_server_request_inner(
     .await;
     refresh_pending_request_highlight(state, profile_id, &session_id, &runtime_key).await;
 
-    if request.method == "item/tool/requestUserInput"
-        && request_blocking_mode(&request.params).is_none()
-    {
-        if let Some(auto_resolution_ms) = request
-            .params
-            .get("autoResolutionMs")
-            .or_else(|| request.params.get("auto_resolution_ms"))
-            .and_then(Value::as_u64)
-        {
-            let auto_state = state.clone();
-            let auto_profile_id = profile_id.to_string();
-            let auto_session_id = session_id;
-            let auto_request_id = request_id;
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(auto_resolution_ms)).await;
-                let _ = resolve_server_request_payload(
-                    &auto_state,
-                    &auto_profile_id,
-                    &auto_session_id,
-                    &auto_request_id,
-                    json!({ "answers": {} }),
-                )
-                .await;
-            });
-        }
+    if let Some((delay, pending)) = auto_resolution {
+        let state = state.clone();
+        let profile_id = profile_id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let _ = resolve_pending_server_request(
+                &state,
+                &profile_id,
+                &session_id,
+                &request_id,
+                pending,
+                json!({"answers": {}}),
+            )
+            .await;
+        });
     }
 }
 
@@ -791,8 +820,27 @@ pub(crate) async fn resolve_server_request_payload(
     let Some(pending) = pending else {
         return Err(api_error(StatusCode::NOT_FOUND, "SERVER_REQUEST_NOT_FOUND"));
     };
+    resolve_pending_server_request(state, profile_id, session_id, request_id, pending, result).await
+}
 
-    let client = app_server_client_by_key(state, profile_id, &pending.client_key)
+async fn resolve_pending_server_request(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    request_id: &str,
+    pending: PendingServerRequestEntry,
+    result: Value,
+) -> ApiResult<Value> {
+    let profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
+    let runtime_key = runtime_session_key(&profile_id, session_id);
+    // A slash cannot occur in a session ID. Keep unrelated replies and
+    // session operations independent while serializing this request's send.
+    let key = format!("server-request/{session_id}/{request_id}");
+    let guard = session_operation_lock(state, &profile_id, &key)
+        .await
+        .lock_owned()
+        .await;
+    let client = app_server_client_by_key(state, &profile_id, &pending.client_key)
         .await
         .map_err(|error| {
             api_error(
@@ -807,36 +855,68 @@ pub(crate) async fn resolve_server_request_payload(
         params: pending.params.clone(),
     };
     let observed = observed_request_from_pending(&pending);
-    respond_to_profile_server_request(&client, &request, observed.as_ref(), result)
-        .await
-        .map_err(|error| {
-            api_error(
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to resolve the server request: {error}"),
-            )
-        })?;
-    record_resolved_server_request_tombstone(state, &runtime_key, request_id, observed.as_ref())
+    // The controller writes in a detached task. Keep the guard and cleanup
+    // alive with that write even if the browser disconnects while awaiting it.
+    let state = state.clone();
+    let session_id = session_id.to_string();
+    let request_id = request_id.to_string();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let current = state
+            .pending_server_requests
+            .lock()
+            .await
+            .get(&runtime_key)
+            .and_then(|entries| entries.get(&request_id))
+            .is_some_and(|entry| same_server_request(entry, &pending));
+        if !current {
+            return Err(api_error(StatusCode::NOT_FOUND, "SERVER_REQUEST_NOT_FOUND"));
+        }
+        respond_to_profile_server_request(&client, &request, observed.as_ref(), result)
+            .await
+            .map_err(|error| {
+                api_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to resolve the server request: {error}"),
+                )
+            })?;
+        record_resolved_server_request_tombstone(
+            &state,
+            &runtime_key,
+            &request_id,
+            observed.as_ref(),
+        )
         .await;
 
-    remove_pending_server_request(state, &runtime_key, request_id).await;
+        if !remove_pending_server_request(&state, &runtime_key, &request_id, Some(&pending)).await {
+            return Ok(json!({ "ok": true }));
+        }
 
-    emit_session_notification(
-        state,
-        profile_id,
-        session_id,
-        json!({
-            "kind": "notification",
-            "method": "serverRequest/resolved",
-            "params": {
-                "threadId": session_id,
-                "requestId": request_id
-            }
-        }),
-    )
-    .await;
-    refresh_pending_request_highlight(state, profile_id, session_id, &runtime_key).await;
+        emit_session_notification(
+            &state,
+            &profile_id,
+            &session_id,
+            json!({
+                "kind": "notification",
+                "method": "serverRequest/resolved",
+                "params": {
+                    "threadId": session_id,
+                    "requestId": request_id
+                }
+            }),
+        )
+        .await;
+        refresh_pending_request_highlight(&state, &profile_id, &session_id, &runtime_key).await;
 
-    Ok(json!({ "ok": true }))
+        Ok(json!({ "ok": true }))
+    })
+    .await
+    .map_err(|error| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to finish the server request: {error}"),
+        )
+    })?
 }
 
 pub(crate) async fn send_computer_input_payload(

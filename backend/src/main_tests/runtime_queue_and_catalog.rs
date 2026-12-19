@@ -8341,6 +8341,155 @@ async fn explicit_user_input_mode_outlives_legacy_timeout_and_preserves_each_req
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_request_replies_serialize_only_matching_ids_and_allow_retry() {
+    let sandbox = unique_test_dir("concurrent-request-replies");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], home);
+    app_server_client(&state, "default")
+        .await
+        .unwrap()
+        .request("debug/requestCount", json!({"target":"thread/read"}))
+        .await
+        .unwrap();
+    let session = "thread-replies";
+    let runtime_key = runtime_session_key("default", session);
+    mark_test_session_active(&state, session).await;
+    for (id, method) in [
+        ("question", "item/tool/requestUserInput"),
+        ("approval", "item/commandExecution/requestApproval"),
+    ] {
+        handle_profile_server_request(
+            &state,
+            "default",
+            "default",
+            &backend::codex_app_server::AppServerRequest {
+                id: json!(id),
+                method: method.to_string(),
+                params: json!({"threadId":session, "turnId":"turn-1", "isBlocking":false}),
+            },
+        )
+        .await;
+    }
+    let answer = || {
+        resolve_server_request_payload(
+            &state,
+            "default",
+            session,
+            "question",
+            json!({"answers":{"q":{"answers":["blue"]}}}),
+        )
+    };
+    // Cancel a waiting reply. Another ID must still be resolvable immediately.
+    let lock =
+        session_operation_lock(&state, "default", "server-request/thread-replies/question").await;
+    let guard = lock.lock().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), answer())
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        resolve_server_request_payload(
+            &state,
+            "default",
+            session,
+            "approval",
+            json!({"decision":"decline"}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(guard);
+
+    // An expired client fails the write without consuming the pending entry.
+    {
+        let mut requests = state.pending_server_requests.lock().await;
+        let entry = requests
+            .get_mut(&runtime_key)
+            .unwrap()
+            .get_mut("question")
+            .unwrap();
+        entry.client_instance_id = Some(u64::MAX);
+        entry.process_generation = Some(1);
+    }
+    assert_eq!(answer().await.unwrap_err().status, StatusCode::BAD_GATEWAY);
+    {
+        let mut requests = state.pending_server_requests.lock().await;
+        let entry = requests
+            .get_mut(&runtime_key)
+            .unwrap()
+            .get_mut("question")
+            .unwrap();
+        entry.client_instance_id = None;
+        entry.process_generation = None;
+    }
+    let (left, right) = tokio::join!(answer(), answer());
+    assert_ne!(left.is_ok(), right.is_ok());
+    assert_eq!(
+        left.err().or(right.err()).unwrap().status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        !state
+            .pending_server_requests
+            .lock()
+            .await
+            .contains_key(&runtime_key)
+    );
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_request_replies_ignore_an_old_timeout_after_id_reuse() {
+    let sandbox = unique_test_dir("reused-request-timeout");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], home);
+    app_server_client(&state, "default")
+        .await
+        .unwrap()
+        .request("debug/requestCount", json!({"target":"thread/read"}))
+        .await
+        .unwrap();
+    let session = "thread-reused";
+    mark_test_session_active(&state, session).await;
+    let lock = session_operation_lock(&state, "default", "server-request/thread-reused/7").await;
+    let guard = lock.lock().await;
+    let mut request = backend::codex_app_server::AppServerRequest {
+        id: json!(7),
+        method: "item/tool/requestUserInput".to_string(),
+        params: json!({"threadId":session,"turnId":"old","autoResolutionMs":0}),
+    };
+    handle_profile_server_request(&state, "default", "default", &request).await;
+    // Wait until the old timer is queued behind the test guard.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while Arc::strong_count(&lock) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    clear_session_pending_requests(&state, "default", session).await;
+    request.params =
+        json!({"threadId":session,"turnId":"new","isBlocking":true,"autoResolutionMs":0});
+    handle_profile_server_request(&state, "default", "default", &request).await;
+    drop(guard);
+    let _drained = lock.lock().await;
+    let key = runtime_session_key("default", session);
+    let requests = state.pending_server_requests.lock().await;
+    assert_eq!(requests[&key]["7"].params["turnId"], "new");
+    drop(requests);
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_input_auto_resolution_clears_pending_request() {
     let sandbox = unique_test_dir("request-auto-resolution");
     let workspace = sandbox.join("workspace");

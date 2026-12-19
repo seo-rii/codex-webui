@@ -681,6 +681,53 @@ test("late empty or partial native events never displace the replayed answer", (
   assert.equal(merged.items.length, 1);
 });
 
+test("the confirmed answer stays outside history for every order of replay, work and idle events", () => {
+  const prompt = { id: "u", type: "userMessage", text: "Question" };
+  const native = { id: "native", type: "agentMessage", phase: "final_answer" };
+  const reply = { ...native, id: "turn-1:agent-complete:123", text: "Correct result", completionLineage: "confirmed" };
+  const initial = createConversationState(detailWithItems([prompt]));
+  const snapshot = (items) => (state) => {
+    const incoming = detailWithItems(items, "completed").thread.turns[0];
+    const turn = mergeConversationTurnState(state.thread.turns[0], incoming);
+    return { ...state, thread: { ...state.thread, turns: [turn] } };
+  };
+  const notify = (method, params) => (state) => applyStreamEvent(state, {
+    kind: "notification", method, params: { turnId: "turn-1", ...params }
+  });
+  const events = {
+    confirm: snapshot([reply]),
+    expand: snapshot([prompt, { ...native, id: "old", text: "An earlier answer" }, { id: "work", type: "commandExecution" }]),
+    start: notify("item/started", { item: { ...native, text: "" } }),
+    delta: notify("item/agentMessage/delta", { itemId: native.id, delta: "Correct" }),
+    finish: notify("item/completed", { item: { ...native, text: reply.text } }),
+    progress: notify("item/completed", { item: { id: "late", type: "agentMessage", phase: "commentary", text: "Progress" } }),
+    settle: notify("turn/completed", {}),
+    idle: notify("thread/status/changed", { status: "idle" })
+  };
+
+  // Check every prefix after confirmation so a temporary disappearance fails
+  // even when another notification would eventually repair the answer.
+  function replay(state, remaining, order) {
+    for (const name of remaining) {
+      const next = events[name](state);
+      const path = [...order, name];
+      if (path.includes("confirm")) {
+        const turn = next.thread.turns[0];
+        const view = getTurnHistoryItems(turn);
+        const trace = path.join(" -> ");
+        assert.equal(view.finalAgentItem?.text, reply.text, trace);
+        assert.equal(view.finalAgentItem?.completionLineage, reply.completionLineage, trace);
+        assert.equal(view.userItems.length, 1, trace);
+        assert.equal(view.collapsedItems.some((item) => item.text === reply.text), false, trace);
+        assert.equal(new Set(turn.items.map((item) => item.id)).size, turn.items.length, trace);
+      }
+      replay(next, remaining.filter((key) => key !== name), path);
+    }
+  }
+  replay(initial, Object.keys(events), []);
+  assert.equal(initial.thread.turns[0].items.length, 1);
+});
+
 test("replayed deltas and stale snapshots cannot append to or replace a confirmed reply under its native id", () => {
   const item = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done" };
   const replay = { ...item, id: "turn-1:agent:80", completionLineage: "confirmed" };

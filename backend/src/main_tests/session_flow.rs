@@ -8098,6 +8098,117 @@ async fn session_detail_payload_clears_completed_highlight_on_open() {
     let _ = fs::remove_dir_all(sandbox);
 }
 
+#[tokio::test]
+async fn draft_writes_skip_noops_and_compare_the_entire_saved_revision() {
+    let sandbox = unique_test_dir("draft-conditional-write");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state(workspace.clone(), vec![workspace], home);
+    let session = "thread-draft";
+    let save = |intent| save_session_draft_payload(&state, "default", session, " text ", intent);
+    let clear = || clear_session_draft_payload(&state, "default", session);
+    let persisted = || {
+        let bytes = fs::read(profile_ui_state_path(&state.config, "default")).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["draftsByThreadId"][session].clone()
+    };
+
+    assert_eq!(clear().await.unwrap()["draft"], "");
+    let first = save("message").await.unwrap();
+    assert_eq!(persisted()["draft"], " text ");
+    assert_eq!(save("unknown").await.unwrap(), first);
+    let before = session_draft_before_send(&state, "default", session)
+        .await
+        .unwrap();
+    assert_eq!(save("queue").await.unwrap()["intent"], "queue");
+    let restored = save("message").await.unwrap();
+    assert_ne!(restored["updatedAt"], first["updatedAt"]);
+    clear_sent_session_draft(&state, "default", session, before.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(persisted()["updatedAt"], restored["updatedAt"]);
+    assert_eq!(
+        get_session_draft_payload(&state, "default", session)
+            .await
+            .unwrap(),
+        restored
+    );
+
+    clear().await.unwrap();
+    assert!(persisted().is_null());
+    clear().await.unwrap();
+    let revision = state.ui_state_persistence.lock().await["default"];
+    assert_eq!(revision.revision, 4);
+    assert_eq!(revision.persisted_revision, 4);
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+async fn assert_follow_up_draft_survives(
+    state: &AppState,
+    session: &str,
+    follow_up: &str,
+    request: impl Future<Output = ApiResult<Value>>,
+) -> Value {
+    // Poll the request first, then hold it at the session lock while the next draft is saved.
+    let lock = session_operation_lock(state, "default", session).await;
+    let guard = lock.lock().await;
+    let (response, saved) = tokio::join!(biased; request, async {
+        let saved = save_session_draft_payload(state, "default", session, follow_up, "queue")
+            .await
+            .unwrap();
+        drop(guard);
+        saved
+    });
+    let response = response.unwrap();
+    assert_eq!(
+        get_session_draft_payload(state, "default", session)
+            .await
+            .unwrap(),
+        saved
+    );
+    response
+}
+
+#[tokio::test]
+async fn send_and_steer_preserve_follow_up_drafts_saved_in_flight() {
+    let sandbox = unique_test_dir("turn-draft-in-flight");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], home);
+    let preferences = json!({ "cwd": workspace.display().to_string(), "model": "gpt-5" });
+    let created = create_session_payload(&state, "default", preferences.clone(), None, None)
+        .await
+        .unwrap();
+    let session = created["id"].as_str().unwrap();
+
+    let send = send_turn_payload(
+        &state,
+        "default",
+        session,
+        "First",
+        None,
+        None,
+        preferences,
+        None,
+    );
+    let started = assert_follow_up_draft_survives(&state, session, "Second", send).await;
+    let steer = steer_turn_payload(
+        &state,
+        "default",
+        session,
+        "Second",
+        None,
+        None,
+        started["turnId"].as_str(),
+        None,
+    );
+    assert_follow_up_draft_survives(&state, session, "Third", steer).await;
+    let _ = fs::remove_dir_all(sandbox);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_turn_payload_uses_app_server_and_updates_session_state() {
     let sandbox = unique_test_dir("turn-send-rust");
@@ -8629,7 +8740,7 @@ async fn send_turn_payload_reconciles_an_accepted_start_after_response_timeout()
         .await
         .unwrap();
 
-    let payload = send_turn_payload(
+    let send = send_turn_payload(
         &state,
         "default",
         &session_id,
@@ -8641,9 +8752,8 @@ async fn send_turn_payload_reconciles_an_accepted_start_after_response_timeout()
             "model": "gpt-5"
         }),
         Some("client-ambiguous-turn"),
-    )
-    .await
-    .unwrap();
+    );
+    let payload = assert_follow_up_draft_survives(&state, &session_id, "After timeout", send).await;
     assert_eq!(
         payload.get("responseTimedOut").and_then(Value::as_bool),
         Some(true)

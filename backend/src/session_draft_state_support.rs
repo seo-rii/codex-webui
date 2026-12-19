@@ -56,6 +56,13 @@ pub(crate) async fn get_session_draft_payload_for_role(
     }
 }
 
+fn session_drafts_mut(ui_state: &mut Value) -> ApiResult<&mut serde_json::Map<String, Value>> {
+    ui_state
+        .get_mut("draftsByThreadId")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "draft state is missing"))
+}
+
 pub(crate) async fn save_session_draft_payload(
     state: &AppState,
     profile_id: &str,
@@ -73,33 +80,80 @@ pub(crate) async fn save_session_draft_payload(
         "queue" => "queue",
         _ => "message",
     };
-    let updated_at = now_unix_ms();
-    with_ui_state_write(state, profile_id, |ui_state| {
-        let Some(drafts_by_thread_id) = ui_state
-            .get_mut("draftsByThreadId")
-            .and_then(Value::as_object_mut)
-        else {
-            return Err(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "draft state is missing",
-            ));
+    with_ui_state_write_if_changed(state, profile_id, |ui_state| {
+        let drafts = session_drafts_mut(ui_state)?;
+        let previous = drafts.get(session_id);
+        let previous_time = previous.and_then(|entry| entry["updatedAt"].as_u64());
+        let (updated_at, changed) = if let Some(timestamp) = previous_time
+            && previous.is_some_and(|entry| {
+                entry["draft"] == draft && entry["intent"] == normalized_intent
+            }) {
+            (timestamp, false)
+        } else {
+            // Edits that restore the original text in one millisecond must still count as newer.
+            let timestamp = now_unix_ms().max(previous_time.unwrap_or_default().saturating_add(1));
+            drafts.insert(
+                session_id.to_string(),
+                json!({
+                    "draft": draft,
+                    "intent": normalized_intent,
+                    "updatedAt": timestamp
+                }),
+            );
+            (timestamp, true)
         };
-        drafts_by_thread_id.insert(
-            session_id.to_string(),
+        Ok((
             json!({
+                "sessionId": session_id,
                 "draft": draft,
                 "intent": normalized_intent,
                 "updatedAt": updated_at
             }),
-        );
-        Ok(json!({
-            "sessionId": session_id,
-            "draft": draft,
-            "intent": normalized_intent,
-            "updatedAt": updated_at
-        }))
+            changed,
+        ))
     })
     .await
+}
+
+pub(crate) async fn session_draft_before_send(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+) -> ApiResult<Option<Value>> {
+    with_ui_state_read(state, profile_id, |ui_state| {
+        Ok(ui_state["draftsByThreadId"].get(session_id).cloned())
+    })
+    .await
+}
+
+async fn remove_session_draft_if(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    should_clear: impl FnOnce(&Value) -> bool,
+) -> ApiResult<()> {
+    with_ui_state_write_if_changed(state, profile_id, |ui_state| {
+        let drafts = session_drafts_mut(ui_state)?;
+        let changed = drafts.get(session_id).is_some_and(should_clear);
+        if changed {
+            drafts.remove(session_id);
+        }
+        Ok(((), changed))
+    })
+    .await
+}
+
+pub(crate) async fn clear_sent_session_draft(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    before_send: Option<&Value>,
+) -> ApiResult<()> {
+    let Some(previous) = before_send else {
+        return Ok(());
+    };
+    // Compare and remove under the same profile lock as saves from other requests.
+    remove_session_draft_if(state, profile_id, session_id, |stored| stored == previous).await
 }
 
 pub(crate) async fn clear_session_draft_payload(
@@ -107,23 +161,11 @@ pub(crate) async fn clear_session_draft_payload(
     profile_id: &str,
     session_id: &str,
 ) -> ApiResult<Value> {
-    with_ui_state_write(state, profile_id, |ui_state| {
-        let Some(drafts_by_thread_id) = ui_state
-            .get_mut("draftsByThreadId")
-            .and_then(Value::as_object_mut)
-        else {
-            return Err(api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "draft state is missing",
-            ));
-        };
-        drafts_by_thread_id.remove(session_id);
-        Ok(json!({
-            "sessionId": session_id,
-            "draft": "",
-            "intent": Value::Null,
-            "updatedAt": Value::Null
-        }))
-    })
-    .await
+    remove_session_draft_if(state, profile_id, session_id, |_| true).await?;
+    Ok(json!({
+        "sessionId": session_id,
+        "draft": "",
+        "intent": Value::Null,
+        "updatedAt": Value::Null
+    }))
 }

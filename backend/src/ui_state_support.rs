@@ -636,6 +636,20 @@ pub(crate) async fn with_ui_state_write<R, F>(
 where
     F: FnOnce(&mut Value) -> ApiResult<R>,
 {
+    with_ui_state_write_if_changed(state, profile_id, |ui_state| {
+        writer(ui_state).map(|result| (result, true))
+    })
+    .await
+}
+
+pub(crate) async fn with_ui_state_write_if_changed<R, F>(
+    state: &AppState,
+    profile_id: &str,
+    writer: F,
+) -> ApiResult<R>
+where
+    F: FnOnce(&mut Value) -> ApiResult<(R, bool)>,
+{
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id)
         .0
         .to_string();
@@ -658,15 +672,16 @@ where
         })?;
     let (result, snapshot) = {
         let mut ui_state = cached.lock().await;
-        let result = writer(&mut ui_state);
-        let snapshot = result.as_ref().ok().map(|_| ui_state.clone());
-        (result, snapshot)
+        match writer(&mut ui_state) {
+            Ok((result, false)) => return Ok(result),
+            Ok((result, true)) => (result, ui_state.clone()),
+            Err(error) => {
+                drop(ui_state);
+                schedule_ui_state_write(state, &resolved_profile_id).await;
+                return Err(error);
+            }
+        }
     };
-    let Some(snapshot) = snapshot else {
-        schedule_ui_state_write(state, &resolved_profile_id).await;
-        return result;
-    };
-    let result = result?;
     let revision = mark_ui_state_dirty(state, &resolved_profile_id).await;
     if let Err(error) = write_profile_ui_state(&state.config, &resolved_profile_id, &snapshot).await
     {

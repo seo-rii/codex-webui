@@ -1863,6 +1863,7 @@ pub(crate) async fn send_turn_payload(
             }));
         }
     }
+    let draft_before_send = session_draft_before_send(state, profile_id, session_id).await?;
     clear_stale_session_runtime_activity_if_app_server_missing(
         state,
         profile_id,
@@ -2137,7 +2138,7 @@ pub(crate) async fn send_turn_payload(
                 )
                 .await?;
             }
-            clear_session_draft_payload(state, profile_id, session_id).await?;
+            clear_sent_session_draft(state, profile_id, session_id, draft_before_send.as_ref()).await?;
 
             let cached_turn = state.active_turns.lock().await.get(&runtime_key).cloned();
             if let Some(turn_id) = cached_turn {
@@ -2204,7 +2205,7 @@ pub(crate) async fn send_turn_payload(
         remember_language_bridge_output_language(state, profile_id, session_id, output_language)
             .await?;
     }
-    clear_session_draft_payload(state, profile_id, session_id).await?;
+    clear_sent_session_draft(state, profile_id, session_id, draft_before_send.as_ref()).await?;
     settle_accepted_turn_start(
         state,
         profile_id,
@@ -2524,6 +2525,7 @@ pub(crate) async fn steer_turn_payload(
     let client_user_message_id = normalize_client_user_message_id(client_user_message_id);
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let runtime_key = runtime_session_key(&resolved_profile_id, session_id);
+    let draft_before_send = session_draft_before_send(state, profile_id, session_id).await?;
     let session_lock = session_operation_lock(state, &resolved_profile_id, session_id).await;
     let _session_guard = session_lock.lock().await;
     if let Some(client_id) = client_user_message_id.as_deref() {
@@ -2659,7 +2661,7 @@ pub(crate) async fn steer_turn_payload(
         .await
         .insert(runtime_key, active_turn_id.clone());
     if !question_reply {
-        clear_session_draft_payload(state, profile_id, session_id).await?;
+        clear_sent_session_draft(state, profile_id, session_id, draft_before_send.as_ref()).await?;
     }
     Ok(json!({
         "ok": true,

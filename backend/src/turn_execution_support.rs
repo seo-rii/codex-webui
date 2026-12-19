@@ -114,9 +114,10 @@ async fn settle_accepted_turn_start(
     } else if !is_live_thread_status(status) {
         state.active_turns.lock().await.remove(runtime_key);
     }
-    state.pending_turn_starts.lock().await.remove(runtime_key);
+    // Readers treat a cleared pending start as confirmation that status is current.
     set_runtime_session_status(state, profile_id, session_id, status).await;
-    set_session_highlight(state, profile_id, session_id, None).await;
+    state.pending_turn_starts.lock().await.remove(runtime_key);
+    refresh_pending_request_highlight(state, profile_id, session_id, runtime_key).await;
     emit_session_notification(
         state,
         profile_id,
@@ -170,10 +171,17 @@ fn spawn_ambiguous_turn_start_reconciliation(
                 return;
             }
 
-            if let Some(turn_id) = state.active_turns.lock().await.get(&runtime_key).cloned() {
+            let cached_turn = state.active_turns.lock().await.get(&runtime_key).cloned();
+            if let Some(turn_id) = cached_turn {
                 let session_lock = session_operation_lock(&state, &profile_id, &session_id).await;
                 let _session_guard = session_lock.lock().await;
-                if session_assignment_fence_is_current(&state, &assignment_fence).await {
+                if session_assignment_fence_is_current(&state, &assignment_fence).await
+                    && state
+                        .pending_turn_starts
+                        .lock()
+                        .await
+                        .contains(&runtime_key)
+                {
                     let _ = settle_accepted_turn_start(
                         &state,
                         &profile_id,
@@ -244,7 +252,13 @@ fn spawn_ambiguous_turn_start_reconciliation(
                     let session_lock =
                         session_operation_lock(&state, &profile_id, &session_id).await;
                     let _session_guard = session_lock.lock().await;
-                    if session_assignment_fence_is_current(&state, &assignment_fence).await {
+                    if session_assignment_fence_is_current(&state, &assignment_fence).await
+                        && state
+                            .pending_turn_starts
+                            .lock()
+                            .await
+                            .contains(&runtime_key)
+                    {
                         let _ = settle_accepted_turn_start(
                             &state,
                             &profile_id,
@@ -2125,7 +2139,8 @@ pub(crate) async fn send_turn_payload(
             }
             clear_session_draft_payload(state, profile_id, session_id).await?;
 
-            if let Some(turn_id) = state.active_turns.lock().await.get(&runtime_key).cloned() {
+            let cached_turn = state.active_turns.lock().await.get(&runtime_key).cloned();
+            if let Some(turn_id) = cached_turn {
                 settle_accepted_turn_start(
                     state,
                     profile_id,

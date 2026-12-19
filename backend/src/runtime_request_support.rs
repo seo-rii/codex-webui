@@ -148,7 +148,7 @@ fn request_attention_reason(method: &str, params: &Value) -> &'static str {
 
 // A voluntary question can coexist with a command approval. Keep the
 // blocking request prominent until it's resolved, then show what remains.
-async fn refresh_pending_request_highlight(
+pub(crate) async fn refresh_pending_request_highlight(
     state: &AppState,
     profile_id: &str,
     session_id: &str,

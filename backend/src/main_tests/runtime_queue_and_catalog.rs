@@ -8341,6 +8341,76 @@ async fn explicit_user_input_mode_outlives_legacy_timeout_and_preserves_each_req
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_start_publishes_running_status_before_releasing_a_pending_question() {
+    let sandbox = unique_test_dir("question-during-turn-start");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], home);
+    let session_id = "early-question";
+    let key = runtime_session_key("default", session_id);
+    state.pending_turn_starts.lock().await.insert(key.clone());
+    set_runtime_session_status(&state, "default", session_id, "starting").await;
+    handle_profile_server_request(
+        &state,
+        "default",
+        "default",
+        &backend::codex_app_server::AppServerRequest {
+            id: json!(7),
+            method: "item/tool/requestUserInput".to_string(),
+            params: json!({
+                "threadId":session_id, "turnId":"turn-1", "isBlocking":false,
+                "questions":[{"id":"color", "question":"Color?"}]
+            }),
+        },
+    )
+    .await;
+
+    // Hold the status write itself, not a timer. A reader observing the
+    // active turn must still see a pending start until the write finishes.
+    let lock = ui_state_lock(&state, "default").await;
+    let guard = lock.lock().await;
+    let task = tokio::spawn({
+        let state = state.clone();
+        async move {
+            handle_profile_runtime_notification(
+                &state,
+                "default",
+                &AppServerNotification {
+                    method: "turn/started".to_string(),
+                    params: json!({"threadId": session_id, "turnId": "turn-1"}),
+                },
+            )
+            .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !state.active_turns.lock().await.contains_key(&key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("turn should be registered while publication is blocked");
+    let pending_during_publication = state.pending_turn_starts.lock().await.contains(&key);
+    drop(guard);
+    task.await.unwrap();
+    assert!(pending_during_publication);
+    assert!(!state.pending_turn_starts.lock().await.contains(&key));
+    with_ui_state_read(&state, "default", |ui| {
+        assert_eq!(
+            ui["runtimeStatusByThreadId"][session_id]["status"],
+            "running"
+        );
+        assert_eq!(ui["highlightsByThreadId"][session_id]["reason"], "question");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_request_replies_serialize_only_matching_ids_and_allow_retry() {
     let sandbox = unique_test_dir("concurrent-request-replies");
     let workspace = sandbox.join("workspace");

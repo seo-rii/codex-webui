@@ -1595,7 +1595,6 @@ pub(crate) async fn handle_profile_runtime_notification(
 
     match notification.method.as_str() {
         "turn/started" => {
-            state.pending_turn_starts.lock().await.remove(&runtime_key);
             if let Some(turn_id) = notification_turn_id(&notification.params) {
                 state
                     .active_turns
@@ -1605,8 +1604,10 @@ pub(crate) async fn handle_profile_runtime_notification(
             }
             set_authoritative_runtime_session_status(state, profile_id, &session_id, "running")
                 .await;
+            state.pending_turn_starts.lock().await.remove(&runtime_key);
             cancel_scheduled_shutdown_for_activity(state, profile_id).await;
-            set_session_highlight(state, profile_id, &session_id, None).await;
+            // A request can arrive while turn/start is still in flight.
+            refresh_pending_request_highlight(state, profile_id, &session_id, &runtime_key).await;
         }
         "turn/completed" => {
             let turn_id = notification_turn_id(&notification.params);

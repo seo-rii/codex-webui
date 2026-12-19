@@ -22,9 +22,13 @@ const terminalHistoryStatuses = new Set([
   "completed", "done", "success", "failed", "error", "systemError", "interrupted", "cancelled", "canceled", "aborted"
 ]);
 
+function hasAsyncQuestions(item: CodexItem) {
+  return Array.isArray(item.questions) && item.questions.length > 0;
+}
+
 // Both async tools emit phase=final_answer while the turn keeps running.
 export function isAsyncAgentMessage(item: CodexItem) {
-  return (item.delivery === "async" || (Array.isArray(item.questions) && item.questions.length > 0))
+  return (item.delivery === "async" || hasAsyncQuestions(item))
     && normalizeItemTypeName(item.type) === "agentMessage";
 }
 
@@ -84,6 +88,7 @@ export function getTurnHistoryItems(turn: CodexTurn) {
       userItems.push(item);
       dialogueItems?.push(item);
     } else if (isAsyncAgentMessage(item)) {
+      if (!hasMessageText(item) && !hasAsyncQuestions(item)) continue;
       dialogueItems ??= [...userItems];
       dialogueItems.push(item);
     } else if (item !== finalAgentItem && !internalHistoryItemTypes.has(type)) {
@@ -206,9 +211,13 @@ function alignFinalMessageId(turn: CodexTurn, incoming: CodexItem[], final: Code
     (canBePartial && (text.startsWith(previous) || previous.startsWith(text))));
   if (!sameLineage && !sameText) return turn.items;
 
+  // A sparse native completion may omit delivery and questions. Its known
+  // identity still prevents it from absorbing a matching final answer.
+  const existing = turn.items.find((item) => item.id === final.id);
+  if (existing && isAsyncAgentMessage(existing)) return turn.items;
+
   // The native placeholder may already exist. Carry the replay's complete
   // text and provenance across the ID change before dropping that row.
-  const existing = turn.items.find((item) => item.id === final.id);
   if (!existing) return turn.items.map((item) => item === alias ? { ...item, id: final.id } : item);
   return turn.items.filter((item) => item !== alias).map((item) => item === existing ? mergeItem(alias, item, turn) : item);
 }
@@ -222,15 +231,21 @@ function alignAsyncMessageIds(turn: CodexTurn, incoming: CodexItem[]) {
     if (Array.isArray(item.questions) && item.questions.length) {
       return JSON.stringify(item.questions.map(q => [q?.title, q?.options ?? null]));
     }
-    return item.text ? `text:${item.text}` : null;
+    return hasMessageText(item) ? `text:${item.text}` : null;
   };
-  const oldIds = new Set(turn.items.map(row => row.id));
+  const oldIndices = new Map<string, number>();
   const incomingIds = new Set(incoming.map(row => row.id));
   const native = new Map<string, number[]>();
   const replay = new Map<string, number[]>();
+  const aliases = new Map<string, number>();
   for (let i = turn.items.length - 1; i >= 0; i--) {
     const row = turn.items[i];
+    oldIndices.set(row.id, i);
     if (!isAsyncAgentMessage(row) || incomingIds.has(row.id)) continue;
+    if (typeof row.asyncMessageAlias === "string" && incomingIds.has(row.asyncMessageAlias)) {
+      aliases.set(row.asyncMessageAlias, i);
+      continue;
+    }
     const key = signature(row);
     if (!key) continue;
     const candidates = synthetic(row) ? replay : native;
@@ -240,21 +255,31 @@ function alignAsyncMessageIds(turn: CodexTurn, incoming: CodexItem[]) {
   }
   let oldRows = turn.items;
   let newRows = incoming;
+  const placeholders = new Set<number>();
   for (let i = 0; i < incoming.length; i++) {
     const item = incoming[i];
-    if (!isAsyncAgentMessage(item) || oldIds.has(item.id)) continue;
+    if (!isAsyncAgentMessage(item)) continue;
+    const existingIndex = oldIndices.get(item.id);
+    if (existingIndex !== undefined) {
+      const existing = turn.items[existingIndex];
+      if (normalizeItemTypeName(existing.type) !== "agentMessage" || hasMessageText(existing) || hasAsyncQuestions(existing)) continue;
+    }
     const key = signature(item);
     if (!key) continue;
-    const index = (synthetic(item) ? native : replay).get(key)?.pop();
+    const index = aliases.get(item.id) ?? (synthetic(item) ? native : replay).get(key)?.pop();
     if (index === undefined) continue;
+    // A blank item/started row can already own the ID of the matching
+    // item/completed. Keep the visible row's position and drop just that stub.
+    if (existingIndex !== undefined) placeholders.add(existingIndex);
     if (synthetic(item)) {
       if (newRows === incoming) newRows = [...incoming];
       newRows[i] = { ...item, id: oldRows[index].id };
     } else {
       if (oldRows === turn.items) oldRows = [...turn.items];
-      oldRows[index] = { ...oldRows[index], id: item.id };
+      oldRows[index] = { ...oldRows[index], id: item.id, asyncMessageAlias: oldRows[index].id };
     }
   }
+  if (placeholders.size) oldRows = oldRows.filter((_, index) => !placeholders.has(index));
   return { oldRows, newRows };
 }
 
@@ -640,12 +665,60 @@ function mergeTurnStatus(existingStatus: string | null | undefined, incomingStat
   return incoming;
 }
 
+function userMessageSignature(item: CodexItem) {
+  const firstText = (...values: unknown[]) =>
+    values.find((value): value is string => typeof value === "string" && Boolean(value.trim())) ?? "";
+  const normalize = (text: string) => text.replace(/\s+/gu, " ").trim();
+  const text = normalize(firstText(item.text, item.message, item.value));
+  const content = Array.isArray(item.content)
+    ? normalize(item.content.map(part => firstText(part?.text, part?.content, part?.value, part)).join("\n\n"))
+    : "";
+  // A rollout can repeat the entire content in text. Preserve repeated parts
+  // within content and keep distinct top-level text in the comparison.
+  return text && content && text !== content ? `${text} ${content}` : content || text;
+}
+
+// Partial snapshots can omit a question but contain its reply. Keep missing
+// dialogue rows after the last user or question shared with the snapshot.
+function restoreMissingDialogue(existing: CodexItem[], incoming: CodexItem[], incomingById: Map<string, CodexItem>) {
+  const userIds = new Map<string, string>();
+  for (const item of incoming) {
+    if (normalizeItemTypeName(item.type) !== "userMessage") continue;
+    const signature = userMessageSignature(item);
+    if (signature) userIds.set(signature, item.id);
+  }
+  let anchor: string | undefined;
+  const after = new Map<string | undefined, CodexItem[]>();
+  for (const item of existing) {
+    const user = normalizeItemTypeName(item.type) === "userMessage";
+    if (!user && !isAsyncAgentMessage(item)) continue;
+    const sharedId = incomingById.has(item.id) ? item.id : user ? userIds.get(userMessageSignature(item)) : undefined;
+    if (sharedId !== undefined) {
+      anchor = sharedId;
+    } else {
+      const group = after.get(anchor);
+      if (group) group.push(item);
+      else after.set(anchor, [item]);
+    }
+  }
+  const rows = after.get(undefined) ?? [];
+  for (const item of incoming) {
+    rows.push(item);
+    for (const retained of after.get(item.id) ?? []) rows.push(retained);
+  }
+  return rows;
+}
+
 function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], incomingFinal: CodexItem | null) {
   if (incomingItems.length === 0) return existingItems;
   const existingById = new Map(existingItems.map((item) => [item.id, item] as const));
   const incomingById = new Map(incomingItems.map((item) => [item.id, item] as const));
   const incomingSubsetOfExisting = incomingItems.every((item) => existingById.has(item.id));
-  const orderedBase = incomingSubsetOfExisting && existingItems.length >= incomingItems.length ? existingItems : incomingItems;
+  const keepExistingOrder = incomingSubsetOfExisting && existingItems.length >= incomingItems.length;
+  let orderedBase = keepExistingOrder ? existingItems : incomingItems;
+  if (!keepExistingOrder && existingItems.some(item => !incomingById.has(item.id) && isAsyncAgentMessage(item))) {
+    orderedBase = restoreMissingDialogue(existingItems, incomingItems, incomingById);
+  }
   const merged = orderedBase.map((baseItem) => {
     const incoming = incomingById.get(baseItem.id);
     return incoming ? mergeItem(existingById.get(baseItem.id), incoming) : baseItem;
@@ -654,7 +727,7 @@ function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], 
 
   // Rows retained from the previous view can include an older answer. Keep
   // them before the current snapshot's final response when combining orders.
-  const finalIndex = incomingFinal && (orderedBase === incomingItems || incomingFinal.completionLineage)
+  const finalIndex = incomingFinal && (!keepExistingOrder || incomingFinal.completionLineage)
     ? merged.findIndex((item) => item.id === incomingFinal.id)
     : -1;
   const tail = finalIndex >= 0 ? merged.splice(finalIndex, incomingFinal?.completionLineage ? 1 : merged.length) : [];
@@ -694,23 +767,7 @@ function mergeTurnItems(existingItems: CodexItem[], incomingItems: CodexItem[], 
       continue;
     }
 
-    const fragments: string[] = [];
-    for (const key of ["text", "message", "value"]) {
-      const value = item[key];
-      if (typeof value === "string" && value.trim()) {
-        fragments.push(value);
-      }
-    }
-    const content = Array.isArray(item.content) ? (item.content as Array<Record<string, unknown>>) : [];
-    for (const entry of content) {
-      for (const key of ["text", "content", "value"]) {
-        const value = entry[key];
-        if (typeof value === "string" && value.trim()) {
-          fragments.push(value);
-        }
-      }
-    }
-    const signature = fragments.join("\n\n").replace(/\s+/gu, " ").trim();
+    const signature = userMessageSignature(item);
     if (signature && userMessageSignatures.has(signature)) {
       continue;
     }

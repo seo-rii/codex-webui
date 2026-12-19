@@ -1059,9 +1059,94 @@ test("native async IDs win over synthetic replay IDs without merging two indepen
   for (const [left, right] of [[first, replay], [replay, first]]) {
     const state = mergeConversationState(createConversationState(detailWithItems([left])), detailWithItems([right]));
     assert.deepEqual(state.thread.turns[0].items.map(item => item.id), ["call-a"]);
+    assert.equal(state.thread.turns[0].items[0].asyncMessageAlias, left === replay ? replay.id : undefined);
     const updated = applyStreamEvent(state, { kind: "notification", method: "item/completed",
       params: { turnId: "turn-1", item: second } });
     assert.deepEqual(updated.thread.turns[0].items.map(item => item.id), ["call-a","call-b"]);
+  }
+});
+
+test("async placeholders promote a replay once without exposing blank messages or rekeying a native row", () => {
+  const call = { id: "call-a", type: "agentMessage", delivery: "async", phase: "final_answer",
+    text: "Choose", questions: [{ title: "Choose", options: ["A", "B"] }] };
+  const replay = { ...call, id: "turn-1:agent:17" };
+  const second = { ...call, id: "call-b" };
+  for (const [first, next] of [[replay, call], [call, replay]]) {
+    const alias = first === replay ? replay.id : undefined;
+    for (const method of ["item/completed", "snapshot"]) {
+      for (const delivery of [null, "async"]) {
+        const blank = { ...next, text: "", delivery, questions: null };
+        const initial = createConversationState(detailWithItems([first, second]));
+        const notify = (state, method, item) => applyStreamEvent(state, {
+          kind: "notification", method, params: { turnId: "turn-1", item }
+        });
+        const started = notify(initial, "item/started", blank);
+        const pending = getTurnHistoryItems(started.thread.turns[0]);
+        assert.deepEqual(pending.dialogueItems.map(item => item.id), [first.id, second.id]);
+        assert.deepEqual(pending.collapsedItems, []);
+        let state = method === "snapshot"
+          ? mergeConversationState(started, detailWithItems([next, second]))
+          : notify(started, method, next);
+        for (const refresh of [null, call, replay]) {
+          if (refresh) state = mergeConversationState(state, detailWithItems([refresh, second]));
+          const turn = state.thread.turns[0];
+          assert.deepEqual(turn.items.map(item => item.id), [call.id, second.id]);
+          assert.equal(turn.items[0].asyncMessageAlias, alias);
+          assert.equal(turn.items[1].asyncMessageAlias, undefined);
+          assert.deepEqual(turn.items[0].questions, call.questions);
+          assert.equal(getTurnHistoryItems(turn).finalAgentItem, null);
+        }
+        assert.equal(initial.thread.turns[0].items[0].id, first.id);
+      }
+    }
+  }
+});
+
+test("a sparse async completion cannot consume a matching authoritative final answer", () => {
+  const question = { id: "call", type: "agentMessage", delivery: "async", phase: "final_answer",
+    text: "Which?", questions: [{ title: "Which?" }] };
+  const final = { id: "turn-1:agent:20", type: "agentMessage", phase: "final_answer",
+    text: "Which?", completionLineage: "confirmed" };
+  const sparse = { ...question, delivery: null, questions: null };
+  const state = createConversationState(detailWithItems([question, final], "completed"));
+  for (const merged of [
+    mergeConversationState(state, detailWithItems([sparse], "completed")),
+    applyStreamEvent(state, { kind: "notification", method: "item/completed",
+      params: { turnId: "turn-1", item: sparse } })
+  ]) {
+    const history = getTurnHistoryItems(merged.thread.turns[0]);
+    assert.equal(history.finalAgentItem?.id, final.id);
+    assert.deepEqual(history.dialogueItems.map(item => item.id), [question.id]);
+    assert.equal(history.dialogueItems[0].completionLineage, undefined);
+  }
+});
+
+test("a partial completion keeps earlier async questions before their replies across user ID changes", () => {
+  const prompt = { id: "prompt", type: "userMessage", text: "Build" };
+  const question = { id: "call", type: "agentMessage", delivery: "async", questions: [{ title: "Theme?" }] };
+  const reply = { id: "reply", type: "userMessage", content: [{ type: "text", text: "Dark" }] };
+  const replay = { ...reply, id: "turn-1:user:80", text: "Dark" };
+  const final = { id: "final", type: "agentMessage", phase: "final_answer", text: "Done", completionLineage: "confirmed" };
+  const before = detailWithItems([prompt, question, reply]).thread.turns[0];
+  for (const items of [[reply, final], [prompt, replay, final], [replay, final]]) {
+    const merged = mergeConversationTurnState(before, detailWithItems(items, "completed").thread.turns[0]);
+    const view = getTurnHistoryItems(merged);
+    assert.deepEqual(view.dialogueItems.map(item => item.id), [prompt.id, question.id, items.at(-2).id]);
+    assert.equal(view.finalAgentItem.id, final.id);
+    assert.deepEqual(view.collapsedItems, []);
+  }
+});
+
+test("replaying a user message with text also present in content produces a single user bubble", () => {
+  const text = { type: "text", text: "A" };
+  const native = { id: "native", type: "userMessage", content: [text] };
+  const replay = { ...native, id: "replay", text: "A" };
+  const repeated = { ...native, id: "repeat", content: [text, text] };
+  for (const [left, right] of [[native, replay], [replay, native]]) {
+    const before = detailWithItems([left]).thread.turns[0];
+    const after = detailWithItems([right, repeated]).thread.turns[0];
+    assert.deepEqual(getTurnHistoryItems(mergeConversationTurnState(before, after)).userItems.map(item => item.id),
+      [right.id, repeated.id]);
   }
 });
 
@@ -1086,6 +1171,14 @@ test("equal async questions from two clients reconcile once per call with stable
   for (const [left, right] of [[calls, replays], [replays, calls]]) {
     const state = mergeConversationState(createConversationState(detailWithItems(left)), detailWithItems(right));
     assert.deepEqual(state.thread.turns[0].items.map(item => item.id), calls.map(item => item.id));
+    assert.deepEqual(state.thread.turns[0].items.map(item => item.asyncMessageAlias),
+      replays.map(item => left === replays ? item.id : undefined));
+    if (left === replays) {
+      const subset = mergeConversationState(state, detailWithItems([{ ...replays[23], text: "Refreshed" }]));
+      const changed = subset.thread.turns[0].items.filter(item => item.text === "Refreshed");
+      assert.deepEqual(changed.map(item => item.id), [calls[23].id]);
+      assert.equal(changed[0].asyncMessageAlias, replays[23].id);
+    }
   }
 });
 

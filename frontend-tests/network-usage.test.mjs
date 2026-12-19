@@ -22,7 +22,9 @@ test("completion-tail refresh keeps the detail cache boundary separate", async (
   assert.notEqual(applyEnd, -1, "completion-tail apply function should have a stable boundary");
   const applyCompletion = source.slice(applyStart, applyEnd);
 
-  assert.match(applyCompletion, /sessionCompletionVersionsByTurnId/u);
+  assert.match(applyCompletion, /completionVersionsByTurn\.set\(appliedTurn,/u);
+  assert.match(applyCompletion, /completionVersionsByTurn\.get\(knownTurn\) !== payload\.completionVersion/u);
+  assert.match(applyCompletion, /sessionEventRevisions\.set\(scopeKey,/u);
   assert.doesNotMatch(applyCompletion, /sessionTurnVersionsById\s*=/u);
   assert.doesNotMatch(applyCompletion, /sessionDetail(?:CacheVersion|StateHash|MetadataVersion)\s*=\s*null/u);
 

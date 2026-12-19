@@ -174,6 +174,28 @@ test("a stale live snapshot cannot reopen a turn completed while the request was
   assert.equal(merged.activeTurnId, null);
 });
 
+test("a stale detail cannot settle a new turn that started after the read", () => {
+  const previous = detailWithItems([], "completed");
+  const turn = { ...previous.thread.turns[0], id: "new", startedAt: 3, completedAt: null, status: "inProgress" };
+  const current = applyStreamEvent(createConversationState(previous), {
+    kind: "notification", method: "turn/started", params: { turn }
+  });
+  const merged = mergeConversationState(current, previous);
+  assert.equal(merged.activeTurnId, "new");
+  assert.equal(merged.thread.status, "running");
+  assert.equal(merged.thread.turns.at(-1).status, "inProgress");
+});
+
+test("a replayed start does not reopen a completed turn", () => {
+  const previous = detailWithItems([], "completed");
+  const turn = { ...previous.thread.turns[0], status: "inProgress", completedAt: null };
+  const merged = applyStreamEvent(createConversationState(previous), {
+    kind: "notification", method: "turn/started", params: { turn }
+  });
+  assert.equal(merged.activeTurnId, null);
+  assert.equal(merged.thread.status, "completed");
+});
+
 test("a running status received before turn started keeps an existing conversation non-terminal", () => {
   const current = createConversationState(detailWithItems([], "completed"));
 
@@ -487,6 +509,119 @@ test("collapsed history exposes prompts and the final response across current an
   assert.equal(getTurnHistoryItems(old).finalAgentItem, legacy);
   assert.equal(getTurnHistoryItems({ ...old, status: "inProgress" }).finalAgentItem, null);
   assert.deepEqual(getTurnHistoryItems({ ...old, items: [prompt, commentary], status: "interrupted" }).collapsedItems, [commentary]);
+});
+
+test("a successful turn exposes the last usable commentary only as a fallback", () => {
+  const progress = { id: "progress", type: "agentMessage", phase: "commentary", text: "Checking" };
+  const answer = { ...progress, id: "answer", text: "All done." };
+  const placeholder = { ...answer, id: "empty", text: "  ", phase: "final_answer" };
+  const command = { id: "command", type: "commandExecution" };
+  const turn = detailWithItems([progress, command, answer, placeholder], "completed").thread.turns[0];
+  for (const status of ["completed", "done", "success"]) {
+    const view = getTurnHistoryItems({ ...turn, status });
+    assert.equal(view.finalAgentItem, answer);
+    assert.deepEqual(view.collapsedItems, [progress, command]);
+  }
+  for (const status of ["inProgress", "interrupted", "failed", "aborted", "cancelled"]) {
+    assert.equal(getTurnHistoryItems({ ...turn, status }).finalAgentItem, null);
+  }
+  assert.equal(getTurnHistoryItems({ ...turn, completionInferred: true }).finalAgentItem, null);
+  assert.equal(getTurnHistoryItems({ ...turn, error: { message: "failed" } }).finalAgentItem, null);
+  const real = { ...answer, phase: "final_answer" };
+  assert.equal(getTurnHistoryItems({ ...turn, items: [progress, real, placeholder] }).finalAgentItem, real);
+});
+
+test("only confirmed turn completion promotes legacy commentary, even for an empty completion notification", () => {
+  const answer = { id: "answer", type: "agentMessage", phase: "commentary", text: "Done" };
+  const current = createConversationState(detailWithItems([answer]));
+  const inferred = applyStreamEvent(current, {
+    kind: "notification", method: "thread/status/changed", params: { status: "idle" }
+  });
+  assert.equal(getTurnHistoryItems(inferred.thread.turns[0]).finalAgentItem, null);
+  for (const params of [{ turnId: "turn-1" }, { turn: { id: "turn-1", status: "completed", items: [] } }]) {
+    const confirmed = applyStreamEvent(inferred, { kind: "notification", method: "turn/completed", params });
+    assert.equal(getTurnHistoryItems(confirmed.thread.turns[0]).finalAgentItem?.text, "Done");
+    assert.equal(confirmed.activeTurnId, null);
+  }
+});
+
+test("late empty or partial native events never displace the replayed answer", () => {
+  const replay = { id: "turn-1:agent-complete:100", type: "agentMessage", phase: "final_answer", text: "answer", completionLineage: "line" };
+  const native = { id: "native", type: "agentMessage", phase: "final_answer", text: "" };
+  let current = createConversationState(detailWithItems([replay], "completed"));
+  for (const [method, params] of [
+    ["item/started", { item: native }],
+    ["item/agentMessage/delta", { itemId: native.id, delta: "ans" }],
+    ["item/completed", { item: { ...native, text: "answer" } }]
+  ]) {
+    current = applyStreamEvent(current, { kind: "notification", method, params: { turnId: "turn-1", ...params } });
+    const view = getTurnHistoryItems(current.thread.turns[0]);
+    assert.equal(view.finalAgentItem?.text, "answer", method);
+    assert.deepEqual(view.collapsedItems, [], method);
+  }
+  const partial = { ...native, text: "ans" };
+  const turn = detailWithItems([partial, replay], "completed").thread.turns[0];
+  const merged = mergeConversationTurnState(turn, { ...turn, items: [partial] });
+  assert.equal(getTurnHistoryItems(merged).finalAgentItem?.text, "answer");
+  assert.equal(merged.items.length, 1);
+});
+
+test("the confirmed answer wins over a later stale row and survives expansion with stale phases", () => {
+  const answer = { id: "one", type: "agentMessage", phase: "commentary", text: "Correct answer" };
+  const old = { id: "two", type: "agentMessage", phase: "final_answer", text: "Earlier answer" };
+  const turn = detailWithItems([answer, old], "completed").thread.turns[0];
+  const final = { ...answer, phase: "final_answer", completionLineage: "canonical" };
+  const confirmed = mergeConversationTurnState(turn, { ...turn, items: [final] });
+  const expanded = mergeConversationTurnState(confirmed, { ...turn, detailState: "full" });
+  for (const snapshot of [confirmed, expanded]) {
+    const view = getTurnHistoryItems(snapshot);
+    assert.equal(view.finalAgentItem?.id, "one");
+    assert.deepEqual(view.collapsedItems.map((item) => item.id), ["two"]);
+  }
+  const withPhase = { ...answer, phase: "final_answer" };
+  const merged = mergeConversationTurnState({ ...turn, items: [withPhase] }, { ...turn, items: [answer] });
+  assert.equal(getTurnHistoryItems(merged).finalAgentItem?.phase, "final_answer");
+});
+
+test("native, legacy and multi-part replies are normalized before choosing the visible response", () => {
+  for (const item of [
+    { type: "agent_message", message: "done" },
+    { type: "assistantMessage", value: "done" },
+    { type: "assistant_message", text: "", content: [{ type: "output_text", text: "done" }] }
+  ]) {
+    const reply = { ...item, id: "reply", phase: "final_answer" };
+    const initial = createConversationState(detailWithItems([reply]));
+    const live = applyStreamEvent(createConversationState(detailWithItems([])), {
+      kind: "notification", method: "item/completed", params: { turnId: "turn-1", item: reply }
+    });
+    for (const state of [initial, live]) {
+      const view = getTurnHistoryItems(state.thread.turns[0]);
+      assert.equal(view.finalAgentItem?.text, "done");
+      assert.equal(view.finalAgentItem?.type, "agentMessage");
+    }
+  }
+});
+
+test("translated answers stay visible across native and replay ids even when shorter than the original", () => {
+  const originalText = "Here is the final response in English.";
+  const text = "확인했습니다.";
+  const native = { id: "native", type: "agentMessage", phase: "final_answer", text: originalText };
+  const replay = { ...native, id: "turn-1:agent:100", completionLineage: "confirmed" };
+  const progress = { ...native, id: "progress", phase: "commentary" };
+  for (const answer of [native, replay]) {
+    const current = createConversationState(detailWithItems([progress, answer], "completed"));
+    const translated = applyStreamEvent(current, {
+      kind: "notification", method: "codex-webui/languageBridgeResponseTranslated",
+      params: { turnId: "turn-1", itemId: native.id, originalText, text, language: "Korean" }
+    });
+    const refreshed = mergeConversationState(translated, detailWithItems([replay], "completed"));
+    for (const state of [translated, refreshed]) {
+      const view = getTurnHistoryItems(state.thread.turns[0]);
+      assert.equal(view.finalAgentItem?.text, text);
+      assert.equal(view.finalAgentItem?.originalText, originalText);
+      assert.deepEqual(view.collapsedItems.map((item) => item.id), ["progress"]);
+    }
+  }
 });
 
 test("history refreshes merge a streamed final and its rollout row without swallowing equal commentary", () => {

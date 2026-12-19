@@ -233,6 +233,7 @@ export type CodexTurn = {
   id: string;
   items: CodexItem[];
   status: string;
+  completionInferred?: boolean;
   error: { message?: string } | null;
   startedAt: number | null;
   completedAt: number | null;

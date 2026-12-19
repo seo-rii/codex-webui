@@ -169,7 +169,7 @@
   } from "$lib/types";
 
   const SESSION_LIST_BROWSER_CACHE_SCHEMA_VERSION = 2;
-  const SESSION_DETAIL_BROWSER_CACHE_SCHEMA_VERSION = 3;
+  const SESSION_DETAIL_BROWSER_CACHE_SCHEMA_VERSION = 4;
   const SESSION_DETAIL_CACHE_HEAD_START_MS = 50;
   const SESSION_LIST_VERSION_HINT_LIMIT = 240;
   const SESSION_DETAIL_VERSION_HINT_LIMIT = 5_000;
@@ -318,7 +318,9 @@
   let sessionsCursor = $state<string | null>(null);
   let sessionsHasMore = $state(false);
   let sessionsLoadingMore = $state(false);
-  let conversation = $state<ConversationState | null>(null);
+  // Turn updates replace snapshots. Keep object identity for render and
+  // completion validators without proxying every historic item and delta.
+  let conversation = $state.raw<ConversationState | null>(null);
   let selectedSessionId = $state<string | null>(null);
   let selectedSessionProfileId = $state<string | null>(null);
   let sessionProfileIdsBySessionId = $state<Record<string, string>>({});
@@ -501,7 +503,8 @@
   let sessionDetailMetadataVersion = $state<string | null>(null);
   let sessionDetailSourceUpdatedAt = $state(0);
   let sessionTurnVersionsById = $state<Record<string, string>>({});
-  let sessionCompletionVersionsByTurnId = $state<Record<string, string>>({});
+  // A validator belongs to the merged turn, not every snapshot with that id.
+  const completionVersionsByTurn = new WeakMap<CodexTurn, string>();
   const readOnlyRole = $derived(webRole === "viewer");
 
   $effect(() => {
@@ -1169,17 +1172,19 @@
     if (!turn || !requireNewerTurn) {
       return { expectedTurnId: null, afterTurnId: null };
     }
-    const hasFinalResponse =
-      String(turn.status ?? "") !== "inProgress" &&
-      turn.items.some(
-        (item) =>
-          item.type === "agentMessage" &&
-          String(item.phase ?? "") !== "commentary" &&
-          Boolean(normalizeSessionSummaryPreviewText(getUserText(item as Record<string, unknown>)))
-      );
+    const answer = getTurnRenderModel(turn).finalAgentItem;
+    const hasFinalResponse = turn.status !== "inProgress" && answer &&
+      (answer.phase !== "commentary" || answer.completionLineage);
     return hasFinalResponse
       ? { expectedTurnId: null, afterTurnId: turn.id }
       : { expectedTurnId: turn.id, afterTurnId: null };
+  }
+
+  function refreshCompletedTurn(sessionId: string, event: StreamEvent) {
+    if (event.kind !== "notification" || event.method !== "turn/completed") return;
+    const turn = event.params.turn as { id?: unknown } | undefined;
+    const turnId = String(turn?.id ?? event.params.turnId ?? "").trim();
+    scheduleSelectedSessionCompletionRefresh(sessionId, turnId || null);
   }
 
   function getConversationDisplayTitle(state: ConversationState | null | undefined) {
@@ -5540,6 +5545,14 @@
           ...nextConversation.thread.turns.slice(insertionIndex)
         ];
       }
+      // A detail request issued before this response must merge rather than
+      // replace the window, even if no other WebSocket events have arrived.
+      const scopeKey = sessionStateKey(sessionId, profileId);
+      sessionEventRevisions.set(scopeKey, (sessionEventRevisions.get(scopeKey) ?? 0) + 1);
+      if (payload.completionVersion) {
+        const appliedTurn = turns.find((turn) => turn.id === payloadTurnId);
+        if (appliedTurn) completionVersionsByTurn.set(appliedTurn, payload.completionVersion);
+      }
       const currentActiveTurnId = nextConversation.activeTurnId;
       const currentActiveTurnRepresentsPayload =
         currentActiveTurnId === payloadTurnId || (replaceRealtimeTurn && currentActiveTurnId === activeTurn?.id);
@@ -5570,6 +5583,11 @@
         }
       };
     } else {
+      const knownTurn = nextConversation.thread.turns.find((turn) => turn.id === payloadTurnId);
+      if (!payload.notModified || !payload.completionVersion || !knownTurn ||
+          completionVersionsByTurn.get(knownTurn) !== payload.completionVersion) {
+        return false;
+      }
       const currentActiveTurnId = nextConversation.activeTurnId;
       const canSettleThread =
         (!currentActiveTurnId || currentActiveTurnId === payloadTurnId) &&
@@ -5595,12 +5613,6 @@
     conversation = applyLocalComposerPreferencesToConversation(
       normalizeConversationExecutionState(nextConversation)
     );
-    if (payload.turnId && payload.completionVersion) {
-      sessionCompletionVersionsByTurnId = {
-        ...sessionCompletionVersionsByTurnId,
-        [payload.turnId]: payload.completionVersion
-      };
-    }
     if (payload.turn || payload.notModified) {
       scheduleSessionDetailCachePersist(sessionDetailCacheVersion, "terminal");
       applySessionSummaryUpdate(buildSessionSummaryFromConversation(conversation));
@@ -5618,18 +5630,9 @@
     baselineCompletionVersion: string | null,
     requireCompletionVersionChange: boolean
   ) {
-    const latestTurn = conversation?.thread.id === sessionId ? conversation.thread.turns.at(-1) : null;
-    const expectedTurnIsLoaded = Boolean(
-      expectedTurnId &&
-      conversation?.thread.id === sessionId &&
-      conversation.thread.turns.some((turn) => turn.id === expectedTurnId)
-    );
-    const knownCompletionVersion =
-      expectedTurnId && expectedTurnIsLoaded
-        ? (sessionCompletionVersionsByTurnId[expectedTurnId] ?? null)
-        : expectedTurnId
-          ? null
-          : (latestTurn ? (sessionCompletionVersionsByTurnId[latestTurn.id] ?? null) : null);
+    const turns = conversation?.thread.id === sessionId ? conversation.thread.turns : [];
+    const target = expectedTurnId ? turns.findLast((turn) => turn.id === expectedTurnId) : turns.at(-1);
+    const knownCompletionVersion = target ? completionVersionsByTurn.get(target) ?? null : null;
     const requestActiveTurnId = conversation?.thread.id === sessionId ? conversation.activeTurnId : null;
     const scopeKey = sessionStateKey(sessionId, profileId);
     const requestStreamCursor = sessionStreamCursors.get(scopeKey) ?? null;
@@ -5868,7 +5871,6 @@
     sessionDetailMetadataVersion = null;
     sessionDetailSourceUpdatedAt = 0;
     sessionTurnVersionsById = {};
-    sessionCompletionVersionsByTurnId = {};
     loadingDetail = false;
     sessionsBusy = false;
     sending = false;
@@ -6295,7 +6297,7 @@
           sessionId,
           null,
           null,
-          latestTurn ? (sessionCompletionVersionsByTurnId[latestTurn.id] ?? null) : null
+          latestTurn ? (completionVersionsByTurn.get(latestTurn) ?? null) : null
         );
       }
       return true;
@@ -6405,7 +6407,6 @@
     sessionDetailMetadataVersion = null;
     sessionDetailSourceUpdatedAt = 0;
     sessionTurnVersionsById = {};
-    sessionCompletionVersionsByTurnId = {};
     pendingSteerResume = null;
     optimisticMessage = null;
     sendIntent = null;
@@ -6512,7 +6513,7 @@
           sessionId,
           completionAnchors.expectedTurnId,
           completionAnchors.afterTurnId,
-          latestTurn ? (sessionCompletionVersionsByTurnId[latestTurn.id] ?? null) : null,
+          latestTurn ? (completionVersionsByTurn.get(latestTurn) ?? null) : null,
           detailNeedsCompletionUpdate,
           true
         );
@@ -6671,7 +6672,6 @@
     sessionDetailMetadataVersion = null;
     sessionDetailSourceUpdatedAt = 0;
     sessionTurnVersionsById = {};
-    sessionCompletionVersionsByTurnId = {};
     syncSelectedSessionInUrl(sessionId);
     draftPersistencePaused = previousDraftPersistencePaused;
 
@@ -6821,6 +6821,12 @@
           }
         }
 
+        if (payload.kind === "notification" && payload.method === "thread/status/changed" &&
+            typeof payload.params.status === "string" && !isLiveConversationStatus(payload.params.status) &&
+            conversation.activeTurnId && !conversation.activeTurnId.startsWith("realtime:")) {
+          // An idle notification can arrive without the final item (e.g. after reconnecting).
+          scheduleSelectedSessionCompletionRefresh(sessionId, conversation.activeTurnId);
+        }
         conversation = applyLocalComposerPreferencesToConversation(
           normalizeConversationExecutionState(applyStreamEvent(conversation, payload))
         );
@@ -6861,9 +6867,7 @@
 
         if (payload.kind === "notification" && payload.method === "turn/completed") {
           updateManualCompactPrompt(sessionId, conversation);
-          const completedTurn = payload.params.turn as { id?: unknown } | undefined;
-          const completedTurnId = String(completedTurn?.id ?? payload.params.turnId ?? "").trim() || null;
-          scheduleSelectedSessionCompletionRefresh(sessionId, completedTurnId);
+          refreshCompletedTurn(sessionId, payload);
         }
 
         if (isQueueUpdatedEvent(payload)) {
@@ -6946,6 +6950,8 @@
     delete remaining[scopeKey];
     pendingSessionEvents = remaining;
 
+    // The next turn may already be running by the time the initial detail loads.
+    for (const event of queued) refreshCompletedTurn(sessionId, event);
     return queued.reduce(
       (current, event) => (applyComputerFrameEvent(event, sessionId) ? current : applyStreamEvent(current, event)),
       nextConversation
@@ -7733,7 +7739,7 @@
               summary.id,
               summaryIsNewer ? completionAnchors.expectedTurnId : (latestTurn?.id ?? null),
               summaryIsNewer ? completionAnchors.afterTurnId : null,
-              latestTurn ? (sessionCompletionVersionsByTurnId[latestTurn.id] ?? null) : null,
+              latestTurn ? (completionVersionsByTurn.get(latestTurn) ?? null) : null,
               summaryIsNewer,
               summaryClaimsTerminal
             );

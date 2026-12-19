@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 
 const DEV_BYPASS_COOKIE = {
   name: "dev_bypass_waf",
@@ -73,19 +73,36 @@ test("serves the static shell under a base path and keeps login state after relo
   await expect(page.getByTestId("workspace-shell")).toBeVisible();
 });
 
-test("loads historical commands only when their rows are opened", async ({ page, baseURL }, testInfo) => {
+async function login(page: Page) {
+  await page.goto("/");
+  await page.getByTestId("login-password").fill(process.env.CODEX_WEBUI_E2E_PASSWORD ?? "test");
+  await page.getByTestId("login-submit").click();
+  await expect(page.getByTestId("workspace-shell")).toBeVisible();
+}
+
+function writeSession(codexHome: string, events: unknown[][]) {
   const timestamp = Date.parse("2026-05-03T00:00:00Z").toString(16).padStart(12, "0");
   const sessionId = `${timestamp.slice(0, 8)}-${timestamp.slice(8)}-7${crypto.randomUUID().slice(15)}`;
-  const codexHome = testInfo.config.metadata.codexHome as string;
   const directory = path.join(codexHome, "sessions", "2026", "05", "03");
   const rollout = path.join(directory, `rollout-2026-05-03T00-00-00-${sessionId}.jsonl`);
+  const records = [
+    ["session_meta", { id: sessionId, cwd: process.cwd(), timestamp: "2026-05-03T00:00:00Z" }],
+    ...events
+  ];
+  fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(rollout, records.map(([type, payload], i) =>
+    JSON.stringify({ timestamp: new Date(Date.UTC(2026, 4, 3, 0, 0, i)).toISOString(), type, payload })
+  ).join("\n") + "\n");
+  return { sessionId, rollout };
+}
+
+test("loads historical commands only when their rows are opened", async ({ page, baseURL }, testInfo) => {
   const prompt = "Inspect the historical request";
   const final = "Finished checking the historical request";
   const progress = "Checking the recorded command";
   const command = "echo history-marker";
   const output = "recorded command output";
-  const records = [
-    ["session_meta", { id: sessionId, cwd: process.cwd(), timestamp: "2026-05-03T00:00:00Z" }],
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
     ["event_msg", { type: "task_started", turn_id: "history-turn" }],
     ["event_msg", { type: "user_message", message: prompt }],
     ["event_msg", { type: "agent_message", phase: "commentary", message: progress }],
@@ -93,11 +110,7 @@ test("loads historical commands only when their rows are opened", async ({ page,
     ["response_item", { type: "function_call_output", call_id: "history-call", output }],
     ["response_item", { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: final }] }],
     ["event_msg", { type: "task_complete", turn_id: "history-turn" }]
-  ];
-  fs.mkdirSync(directory, { recursive: true });
-  fs.writeFileSync(rollout, records.map(([type, payload], i) =>
-    JSON.stringify({ timestamp: `2026-05-03T00:00:0${i}Z`, type, payload })
-  ).join("\n") + "\n");
+  ]);
 
   const reads: string[] = [];
   page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
@@ -109,10 +122,7 @@ test("loads historical commands only when their rows are opened", async ({ page,
     }
   }));
   try {
-    await page.goto("/");
-    await page.getByTestId("login-password").fill(process.env.CODEX_WEBUI_E2E_PASSWORD ?? "test");
-    await page.getByTestId("login-submit").click();
-    await expect(page.getByTestId("workspace-shell")).toBeVisible();
+    await login(page);
     await page.goto(`${baseURL}/?session=${sessionId}`);
     const turn = page.locator('[data-turn-id="history-turn"]');
     await expect(turn.getByText(final, { exact: true })).toBeVisible();
@@ -140,6 +150,99 @@ test("loads historical commands only when their rows are opened", async ({ page,
     await expect(history).toBeVisible();
     await expect(row).toHaveCount(0);
     expect(reads).toEqual(["session/turn/get", "session/itemDetail/get"]);
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});
+
+test("a delayed reconnect snapshot and partial stream cannot hide the completed reply", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "legacy" }],
+    ["event_msg", { type: "user_message", message: "Check the results" }],
+    ["event_msg", { type: "agent_message", phase: "commentary", message: "Still checking" }],
+    ["event_msg", { type: "agent_message", phase: "commentary", message: "Legacy answer" }],
+    ["event_msg", { type: "task_complete", turn_id: "legacy", last_agent_message: null }]
+  ]);
+  const turnId = "reconnected-turn";
+  const answer = "The completed answer is visible";
+  const turn = { id: turnId, status: "completed", error: null, startedAt: Date.now(), items: [] };
+  const final = { id: `${turnId}:agent-complete:100`, type: "agentMessage",
+    phase: "final_answer", completionLineage: "confirmed", text: answer };
+  let client: WebSocketRoute;
+  let initialDetail: Record<string, unknown>;
+  let delayedRead: string | undefined;
+  let reconnect = false;
+  const notify = (method: string, params: Record<string, unknown>, sequence: number) => {
+    client.send(JSON.stringify({ kind: "event", sessionId, event: {
+      kind: "notification", method, params, streamEpoch: "reconnected", streamSequence: sequence
+    }}));
+  };
+
+  // Keep authentication and the first history read real. Control only the order
+  // of the two replies normally racing after a stream gap.
+  await page.addInitScript(() => { Object.defineProperty(window, "DecompressionStream", { value: undefined }); });
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
+    const server = socket.connectToServer();
+    let initialReadId: string;
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message));
+      if (request.params?.sessionId === sessionId) {
+        client = socket;
+        if (request.method === "session/get") {
+          if (reconnect) {
+            delayedRead = request.id;
+            return;
+          }
+          initialReadId = request.id;
+        }
+        if (reconnect && request.method === "session/latestCompletedTurn/get" && request.params.expectedTurnId === turnId) {
+          socket.send(JSON.stringify({ kind: "response", id: request.id, ok: true, result: {
+            turnId, turn: { ...turn, items: [final] }, turnPosition: 1, completionVersion: "done",
+            threadStatus: "completed", threadUpdatedAt: Date.now(), sourceStable: true, settled: true, expectedTurnReady: true
+          }}));
+          return;
+        }
+      }
+      server.send(message);
+    });
+    server.onMessage((message) => {
+      const response = JSON.parse(String(message));
+      if (initialReadId && response.id === initialReadId) initialDetail = response.result;
+      socket.send(message);
+    });
+  });
+  try {
+    await page.goto(`${baseURL}/?session=${sessionId}`);
+    const legacy = page.locator('[data-turn-id="legacy"]');
+    await expect(legacy.getByText("Legacy answer", { exact: true })).toBeVisible();
+    await expect(legacy.getByText("Still checking")).toHaveCount(0);
+    await expect.poll(() => Boolean(initialDetail)).toBe(true);
+    reconnect = true;
+    notify("turn/completed", { turn }, 1);
+    notify("thread/tokenUsage/updated", {}, 3);
+    const latest = page.locator(`[data-turn-id="${turnId}"]`);
+    await expect(latest.getByText(answer, { exact: true })).toBeVisible();
+    await expect.poll(() => delayedRead).toBeTruthy();
+    client!.send(JSON.stringify({ kind: "response", id: delayedRead, ok: true, result: {
+      ...initialDetail!, streamEpoch: "reconnected", streamSequence: 3,
+      thread: { ...(initialDetail!.thread as object), turns: [
+        { ...turn, items: [{ type: "userMessage", id: "question", text: "Reconnected prompt" }] }
+      ] }
+    }}));
+    await expect(latest.getByText("Reconnected prompt")).toBeVisible();
+    await expect(latest.getByText(answer, { exact: true })).toBeVisible();
+    notify("item/started", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: "" } }, 4);
+    notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "The completed" }, 5);
+    notify("item/completed", { turnId, item: { id: "work", type: "agentMessage", phase: "commentary", text: "Late progress" } }, 6);
+    const history = latest.getByRole("button", { name: /1 work item/i });
+    await expect(history).toBeVisible();
+    await expect(latest.getByText(answer, { exact: true })).toBeVisible();
+    await history.click();
+    await expect(latest.getByText("Late progress", { exact: true })).toBeVisible();
+    await expect(latest.locator(".turn-card-expand").getByText(answer)).toHaveCount(0);
+    await history.click();
+    await expect(latest.getByText(answer, { exact: true })).toBeVisible();
   } finally {
     fs.unlinkSync(rollout);
   }

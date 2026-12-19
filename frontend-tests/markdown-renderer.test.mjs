@@ -114,3 +114,29 @@ test("escapes raw html and blocks unsafe links", () => {
   assert.doesNotMatch(html, /href="javascript:/u);
   assert.match(html, /&lt;script&gt;/u);
 });
+
+test("late reference definitions update earlier paragraphs, table cells and list items together", () => {
+  const body = [
+    "See [the guide][doc].",
+    "| File | Status |\n| --- | --- |\n| [readme][doc] | pending |",
+    "- **Open** [this file][doc]\n- Unrelated text"
+  ].join("\n\n");
+  const initial = renderMarkdown(body, "Copy");
+  assert.doesNotMatch(initial, /<a /u);
+  assert.match(initial, /<td>\[readme\]\[doc\]<\/td>/u);
+  const resolved = renderMarkdown(body + "\n\n[doc]: ./README.md", "Copy");
+  assert.equal(resolved.match(/href="\.\/README\.md"/gu)?.length, 3);
+  assert.match(resolved, /<li><strong>Open<\/strong> <a /u);
+  const unsafe = renderMarkdown(body + "\n\n[doc]: javascript:alert(1)", "Copy");
+  assert.doesNotMatch(unsafe, /href=|javascript:/u);
+});
+
+test("a fence keeps apparent reference definitions and raw HTML literal until it closes", () => {
+  const open = "[manual][doc]\n\n~~~js\n[doc]: ./wrong.md\n<script>bad()</script>";
+  const partial = renderMarkdown(open, "Copy");
+  assert.doesNotMatch(partial, /href=|<script>/u);
+  assert.match(partial, /&lt;script&gt;bad\(\)&lt;\/script&gt;/u);
+  const complete = renderMarkdown(open + "\n~~~\n\n[doc]: ./right.md", "Copy");
+  assert.match(complete, /href="\.\/right\.md"/u);
+  assert.doesNotMatch(complete, /href="\.\/wrong\.md"|<script>/u);
+});

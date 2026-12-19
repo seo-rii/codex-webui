@@ -155,10 +155,6 @@ const marked = new Marked({
 });
 
 function sanitizeRenderedMarkdown(parsed: string) {
-  if (typeof document === "undefined") {
-    return parsed;
-  }
-
   const template = document.createElement("template");
   template.innerHTML = parsed;
   const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_ELEMENT);
@@ -176,8 +172,12 @@ function sanitizeRenderedMarkdown(parsed: string) {
       continue;
     }
 
+    if (!element.hasAttributes()) continue;
     const tagAttributes = markdownTagAttributes.get(tagName);
-    for (const attribute of Array.from(element.attributes)) {
+    // The attribute list is live. Traverse backwards when removing entries.
+    const attributes = element.attributes;
+    for (let index = attributes.length - 1; index >= 0; index--) {
+      const attribute = attributes[index];
       const name = attribute.name.toLowerCase();
       const value = attribute.value;
       let keep = markdownGlobalAttributes.has(name) || Boolean(tagAttributes?.has(name));
@@ -209,13 +209,22 @@ function sanitizeRenderedMarkdown(parsed: string) {
   return template.content;
 }
 
-export function renderMarkdown(text: string, copyLabel: string) {
-  if (!text.trim()) {
-    return "";
-  }
+// Lex the full document so later definitions, list continuations and closing
+// fences can still change earlier blocks. Compare the actual rendered HTML,
+// since unchanged Markdown source need not produce the same links.
+function renderedBlocks(text: string, copyLabel: string) {
+  if (!text.trim()) return [];
+  const tokens = marked.lexer(text, { ...marked.defaults });
+  const parser = new marked.Parser(marked.defaults);
   const escapedCopyLabel = escapeHtml(copyLabel);
-  const parsed = (marked.parse(text) as string).replaceAll(copyLabelMarker, () => escapedCopyLabel);
-  return sanitizeRenderedMarkdown(parsed);
+  return tokens.map(token =>
+    parser.parse([token]).replaceAll(copyLabelMarker, () => escapedCopyLabel)
+  ).filter(Boolean);
+}
+
+export function renderMarkdown(text: string, copyLabel: string) {
+  const html = renderedBlocks(text, copyLabel).join("");
+  return !html || typeof document === "undefined" ? html : sanitizeRenderedMarkdown(html);
 }
 
 export type MarkdownCodeBlock = {
@@ -243,4 +252,42 @@ export function prepareCodeBlocks(fragment: DocumentFragment | string, previous:
     }
   }
   return blocks;
+}
+
+// Reuse the unchanged prefix of this message only. Group the initial history
+// into one fragment and keep the last, usually growing block separate. Even a
+// long first render then needs at most two trips through the DOM sanitizer.
+export function createMarkdownView(element: HTMLElement) {
+  let previous: { parts: string[]; end: ChildNode | null; code: MarkdownCodeBlock[] }[] = [];
+  return (text: string, copyLabel: string) => {
+    const blocks = renderedBlocks(text, copyLabel);
+    let keep = 0;
+    let offset = 0;
+    for (const group of previous) {
+      if (!group.parts.every((part, index) => part === blocks[offset + index])) break;
+      offset += group.parts.length;
+      keep++;
+    }
+
+    const boundary = previous[keep - 1]?.end ?? null;
+    const next = previous.slice(0, keep);
+    const changes = document.createDocumentFragment();
+    const added = blocks.slice(offset);
+    const last = added.pop();
+    for (const parts of [added, last ? [last] : []]) {
+      if (!parts.length) continue;
+      const fragment = sanitizeRenderedMarkdown(parts.join(""));
+      const code = prepareCodeBlocks(fragment, previous[next.length]?.code ?? []);
+      changes.append(fragment);
+      next.push({ parts, code, end: changes.lastChild ?? boundary });
+    }
+    if (!boundary) {
+      element.replaceChildren(changes);
+    } else {
+      while (element.lastChild && element.lastChild !== boundary) element.lastChild.remove();
+      element.append(changes);
+    }
+    previous = next;
+    return next.flatMap(group => group.code);
+  };
 }

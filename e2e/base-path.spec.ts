@@ -295,6 +295,20 @@ test("streaming paints a burst once, saves drafts during activity and never repa
     delta(" still writing");
     await page.clock.runFor(400);
 
+    delta("\n\n[late][doc]\n\n~~~js\nconst n = 42;\n~~~\n\nTail");
+    await page.clock.runFor(32);
+    await expect(reply.locator("pre")).toContainText("const n = 42;");
+    const firstParagraph = await reply.locator("p").first().elementHandle();
+    const codeBlock = await reply.locator("pre").elementHandle();
+    delta(" update");
+    await page.clock.runFor(32);
+    await expect(reply).toContainText("Tail update");
+    expect(await firstParagraph!.evaluate(node => node.isConnected)).toBe(true);
+    expect(await codeBlock!.evaluate(node => node.isConnected)).toBe(true);
+    delta("\n\n[doc]: ./README.md");
+    await page.clock.runFor(32);
+    await expect(reply.getByRole("link", { name: "late" })).toHaveAttribute("href", "./README.md");
+
     // Complete while a partial update is waiting for the next animation frame.
     delta(" obsolete");
     const complete = { ...item, text: "Confirmed final answer" };

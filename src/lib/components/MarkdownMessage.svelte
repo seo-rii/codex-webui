@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-  import { isLocalFileLink, prepareCodeBlocks, renderMarkdown, type MarkdownCodeBlock } from "$lib/markdown-renderer";
+  import { createMarkdownView, isLocalFileLink } from "$lib/markdown-renderer";
   import { m } from "$lib/paraglide/messages.js";
 
   let {
@@ -35,12 +35,9 @@
   );
 
   function renderMessage(element: HTMLDivElement) {
-    let previous: MarkdownCodeBlock[] = [];
+    const update = createMarkdownView(element);
     $effect(() => {
-      const fragment = renderMarkdown(visibleText, m.copy_code());
-      const blocks = prepareCodeBlocks(fragment, previous);
-      previous = blocks;
-      element.replaceChildren(fragment);
+      const blocks = update(visibleText, m.copy_code());
       if (!blocks.some((block) => !block.ready)) return;
 
       // Show code immediately and coalesce token bursts before running grammars.

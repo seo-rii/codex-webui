@@ -888,3 +888,68 @@ test("delayed session reads cannot reopen answered questions or discard newer on
     fs.unlinkSync(rollout);
   }
 });
+
+test("sidebar keeps the selected profile and visible row when another profile has the same session ID", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "sidebar" }],
+    ["event_msg", { type: "user_message", message: "Primary session" }],
+    ["event_msg", { type: "task_complete", turn_id: "sidebar", last_agent_message: "Ready" }]
+  ]);
+  let client: WebSocketRoute;
+  const profiles: string[] = [];
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message));
+      if (request.method === "session/subscribe" && request.params.sessionId === sessionId) client = socket;
+      if (request.method === "session/organization/update" && request.params.sessionId === sessionId) {
+        profiles.push(request.params.profileId);
+        socket.send(JSON.stringify({ id: request.id, kind: "response", ok: true,
+          result: { meta: { pinned: true, tags: [] }, knownTags: [], sessionFolders: [] } }));
+        return;
+      }
+      server.send(message);
+    });
+  });
+  const now = Date.now();
+  const update = (id: string, index: number, extra: object = {}) => client.send(JSON.stringify({
+    kind: "globalEvent", event: { kind: "notification", method: "codex-webui/sessionSummaryUpdated", params: {
+      profileId: "other",
+      session: {
+        id, name: "Other copy", preview: "", status: "completed", archived: false,
+        cwd: process.cwd(), createdAt: now, updatedAt: now - index, tags: [], pinned: false, ...extra
+      }
+    }}
+  }));
+  try {
+    await page.goto(baseURL + "/?session=" + sessionId);
+    await expect(page.locator('[data-turn-id="sidebar"] .final-reply')).toContainText("Ready");
+    await expect.poll(() => Boolean(client)).toBe(true);
+    for (let i = 0; i < 46; i++) update("sidebar-" + i, i, { name: "Row " + i });
+    update(sessionId, 18, { highlight: { kind: "attention", reason: "failed", at: now } });
+    const copies = page.locator('[data-session-id="' + sessionId + '"]');
+    await expect(copies).toHaveCount(2);
+    const other = copies.filter({ hasText: "Other copy" });
+    await expect(copies.locator('[aria-current="true"]')).toHaveCount(1);
+    await expect(other.locator('[aria-current="true"]')).toHaveCount(0);
+    await expect(other.locator(".session-attention-pill--failed")).toHaveCount(1);
+    await expect(copies.locator(".session-attention-pill--failed")).toHaveCount(1);
+    const row = page.locator('[data-session-id="sidebar-30"]');
+    await row.evaluate((el) => {
+      const list = el.parentElement!;
+      list.style.overflowAnchor = "none";
+      list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top - 4;
+    });
+    const offset = () => row.evaluate(el => el.getBoundingClientRect().top - el.parentElement!.getBoundingClientRect().top);
+    const before = await offset();
+    update("sidebar-new", -1, { name: "Top" });
+    await expect(page.locator('[data-session-id="sidebar-new"]')).toHaveCount(1);
+    await expect.poll(async () => Math.abs(await offset() - before)).toBeLessThan(2);
+    await other.hover();
+    await other.getByRole("button", { name: /pin thread/i }).click();
+    await expect.poll(() => profiles).toEqual(["other"]);
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});

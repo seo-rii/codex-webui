@@ -42,7 +42,7 @@
   import { m } from "$lib/paraglide/messages.js";
   import { getLocale } from "$lib/paraglide/runtime.js";
   import { anchoredPopoverStyle } from "$lib/popover-position";
-  import { getDisplayThreadTitle } from "$lib/session-pages";
+  import { captureSessionListScroll, findSelectedSessionSummary, getDisplayThreadTitle } from "$lib/session-pages";
   import type { ResolvedTheme, ThemeMode } from "$lib/theme";
   import type {
     AppNotification,
@@ -67,8 +67,9 @@
     notifications,
     notificationsBusy,
     notificationsUnreadCount,
-    sessionHighlights,
+    shouldSuppressAttentionReason,
     selectedId,
+    selectedProfileId,
     sessionsBusy,
     sessionsHasMore,
     sessionsLoadingMore,
@@ -157,8 +158,9 @@
     notifications: AppNotification[];
     notificationsBusy: boolean;
     notificationsUnreadCount: number;
-    sessionHighlights: Record<string, { kind: "completed" | "attention"; at: number; reason?: string }>;
+    shouldSuppressAttentionReason: (sessionId: string, reason: string, profileId: string | null) => boolean;
     selectedId: string | null;
+    selectedProfileId: string | null;
     sessionsBusy: boolean;
     sessionsHasMore: boolean;
     sessionsLoadingMore: boolean;
@@ -275,8 +277,6 @@
   let sessionFoldersCollapsed = $state(true);
   let boundedAutoloadPasses = $state(0);
   let loadMoreOrigin = $state<"manual" | "auto" | null>(null);
-  let lastSessionListSignature = "";
-  let pendingSessionListScrollAnchor: { sessionId: string; offset: number } | null = null;
   let serverAuthJsonPath = $state("");
   let serverAuthJsonCreateProfile = $state(false);
   let serverAuthJsonProfileLabel = $state("");
@@ -403,8 +403,10 @@
     };
   });
 
-  const selectedSession = $derived(sessions.find((session) => session.id === selectedId) ?? null);
-  const runningSessionCount = $derived(sessions.filter((session) => isSessionRunning(session)).length);
+  const selectedSession = $derived(findSelectedSessionSummary(sessions, selectedId, selectedProfileId));
+  const runningSessionCount = $derived(sessions.reduce((count, session) => count + Number(isSessionRunning(session)), 0));
+  const activeProfile = $derived(profiles.find((profile) => profile.active));
+  const profileLabels = $derived(new Map(profiles.map((profile) => [profile.id, profile.label])));
   const displayedQuotaLimits = $derived(quotaLimitsForDisplay(quota));
 
   function getDateLocale() {
@@ -440,24 +442,16 @@
     if (profiles.length <= 1) {
       return "";
     }
-    return profiles.find((profile) => profile.id === session.profileId)?.label ?? "";
+    return session.profileId ? profileLabels.get(session.profileId) ?? "" : "";
   }
 
-  function shouldShowSessionAccountBadge(session: SessionSummary) {
-    return profiles.length > 1 || Boolean(session.accountEmail || session.profileLabel);
-  }
-
-  function moveSessionProfileOptions(session: SessionSummary) {
-    const currentProfileId = session.profileId ?? profiles.find((profile) => profile.active)?.id ?? null;
-    return profiles.filter((profile) => profile.id !== currentProfileId);
+  function canMoveSession(session: SessionSummary) {
+    const currentProfileId = session.profileId ?? activeProfile?.id;
+    return profiles.some((profile) => profile.id !== currentProfileId);
   }
 
   function requestMoveSessionProfile(session: SessionSummary) {
-    if (readOnly) {
-      return;
-    }
-    const options = moveSessionProfileOptions(session);
-    if (options.length === 0) {
+    if (readOnly || !canMoveSession(session)) {
       return;
     }
     onRequestMoveSessionProfile(session);
@@ -626,7 +620,6 @@
   }
 
   function accountSubLabel() {
-    const activeProfile = profiles.find((profile) => profile.active) ?? null;
     if (account?.planType) {
       return activeProfile ? `${account.planType} · ${activeProfile.label}` : account.planType;
     }
@@ -729,8 +722,7 @@
       : "session-attention-pill--needs-input bg-amber-100 text-amber-700";
   }
 
-  function sessionCardHighlightClass(sessionId: string) {
-    const highlight = sessionHighlights[sessionId];
+  function sessionCardHighlightClass(highlight: SessionSummary["highlight"]) {
     if (highlight?.kind === "attention") {
       return isFailedAttention(highlight)
         ? "session-card--attention-failed bg-red-50 border border-red-200/80 ring-1 ring-red-200/60"
@@ -758,44 +750,6 @@
       loadMoreOrigin = "auto";
       onLoadMore();
     }
-  }
-
-  function sessionListSignature() {
-    return sessions.map((session) => session.id).join("\u001f");
-  }
-
-  function captureSessionListScrollAnchor() {
-    if (!listElement || listElement.scrollTop <= 0) {
-      return null;
-    }
-    const containerTop = listElement.getBoundingClientRect().top;
-    const sessionRows = Array.from(listElement.querySelectorAll<HTMLElement>("[data-session-id]"));
-    for (const row of sessionRows) {
-      const sessionId = row.dataset.sessionId;
-      if (!sessionId) {
-        continue;
-      }
-      const offset = row.getBoundingClientRect().top - containerTop;
-      if (offset >= -4) {
-        return { sessionId, offset };
-      }
-    }
-    return null;
-  }
-
-  function restoreSessionListScrollAnchor(anchor: { sessionId: string; offset: number }) {
-    if (!listElement) {
-      return;
-    }
-    const containerTop = listElement.getBoundingClientRect().top;
-    const target = Array.from(listElement.querySelectorAll<HTMLElement>("[data-session-id]")).find(
-      (row) => row.dataset.sessionId === anchor.sessionId
-    );
-    if (!target) {
-      return;
-    }
-    const nextOffset = target.getBoundingClientRect().top - containerTop;
-    listElement.scrollTop += nextOffset - anchor.offset;
   }
 
   function loadMoreByButton() {
@@ -862,25 +816,15 @@
   });
 
   $effect.pre(() => {
-    const signature = sessionListSignature();
-    if (signature === lastSessionListSignature) {
-      return;
-    }
-    pendingSessionListScrollAnchor = captureSessionListScrollAnchor();
-  });
-
-  $effect(() => {
-    const signature = sessionListSignature();
-    if (signature === lastSessionListSignature) {
-      return;
-    }
-    lastSessionListSignature = signature;
-    const anchor = pendingSessionListScrollAnchor;
-    pendingSessionListScrollAnchor = null;
-    if (!anchor) {
-      return;
-    }
-    void tick().then(() => restoreSessionListScrollAnchor(anchor));
+    sessions;
+    if (!listElement) return;
+    const restore = captureSessionListScroll(listElement);
+    if (!restore) return;
+    let cancelled = false;
+    void tick().then(() => {
+      if (!cancelled) restore();
+    });
+    return () => { cancelled = true; };
   });
 
   $effect(() => {
@@ -1590,12 +1534,18 @@
 
       {#each sessions as session (`${session.profileId ?? ""}:${session.id}`)}
         {@const title = displaySessionTitle(session)}
+        {@const selected = session === selectedSession}
+        {@const badgeLabel = sessionAccountBadgeLabel(session)}
+        {@const movable = canMoveSession(session)}
+        {@const highlight = session.highlight && !shouldSuppressAttentionReason(session.id, session.highlight.reason ?? "", session.profileId ?? null)
+          ? session.highlight
+          : null}
         <div class="group relative" data-session-id={session.id}>
           <button
             class={`session-row relative w-full rounded-xl px-3 py-2.5 text-left transition-colors ${
-              session.id === selectedId ? "selected" : sessionCardHighlightClass(session.id)
+              selected ? "selected" : sessionCardHighlightClass(highlight)
             }`}
-            aria-current={session.id === selectedId ? "true" : undefined}
+            aria-current={selected ? "true" : undefined}
             {title}
             onclick={() => onSelect(session.id, session.profileId ?? null)}
             type="button"
@@ -1619,7 +1569,7 @@
                 <p class="truncate text-xs text-gray-500">{session.preview}</p>
               {/if}
 
-              {#if session.queueCount > 0 || sessionHighlights[session.id]}
+              {#if session.queueCount > 0 || highlight}
                 <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                   {#if session.queueCount > 0}
                     <span class="inline-flex items-center gap-1 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-slate-600">
@@ -1627,9 +1577,9 @@
                       <span>{session.queueCount}</span>
                     </span>
                   {/if}
-                  {#if sessionHighlights[session.id]?.kind === "attention"}
-                    <span class="text-[9px] px-1.5 py-0.5 rounded-full {attentionPillClass(sessionHighlights[session.id])} font-bold uppercase tracking-widest">{attentionLabel(sessionHighlights[session.id])}</span>
-                  {:else if sessionHighlights[session.id]?.kind === "completed"}
+                  {#if highlight?.kind === "attention"}
+                    <span class="text-[9px] px-1.5 py-0.5 rounded-full {attentionPillClass(highlight)} font-bold uppercase tracking-widest">{attentionLabel(highlight)}</span>
+                  {:else if highlight?.kind === "completed"}
                     <span class="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold uppercase tracking-widest">{ui.done}</span>
                   {/if}
                 </div>
@@ -1655,14 +1605,14 @@
                   <span class="shrink-0 text-[11px] text-gray-500">
                     {formatUpdated(session.updatedAt)}
                   </span>
-                  {#if shouldShowSessionAccountBadge(session) && sessionAccountBadgeLabel(session)}
-                    {#if moveSessionProfileOptions(session).length > 0 && !readOnly}
+                  {#if badgeLabel}
+                    {#if movable && !readOnly}
                       <span
                         aria-label={ui.moveSessionToAccount}
                         class="session-account-badge session-account-badge--button inline-flex min-w-0 max-w-[8.5rem] items-center gap-1 rounded-full border border-gray-200 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-gray-500"
                         role="button"
                         tabindex="0"
-                        title={`${ui.moveSessionToAccount}: ${session.profileCodexHome ?? sessionAccountBadgeLabel(session)}`}
+                        title={`${ui.moveSessionToAccount}: ${session.profileCodexHome ?? badgeLabel}`}
                         onclick={(event) => {
                           event.stopPropagation();
                           requestMoveSessionProfile(session);
@@ -1677,15 +1627,15 @@
                         }}
                       >
                         <User size={9} class="shrink-0" />
-                        <span class="truncate">{sessionAccountBadgeLabel(session)}</span>
+                        <span class="truncate">{badgeLabel}</span>
                       </span>
                     {:else}
                       <span
                         class="session-account-badge inline-flex min-w-0 max-w-[8.5rem] items-center gap-1 rounded-full border border-gray-200 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-gray-500"
-                        title={session.profileCodexHome ?? sessionAccountBadgeLabel(session)}
+                        title={session.profileCodexHome ?? badgeLabel}
                       >
                         <User size={9} class="shrink-0" />
-                        <span class="truncate">{sessionAccountBadgeLabel(session)}</span>
+                        <span class="truncate">{badgeLabel}</span>
                       </span>
                     {/if}
                   {/if}
@@ -1715,7 +1665,7 @@
           >
             <Pin size={14} />
           </button>
-          {#if moveSessionProfileOptions(session).length > 0}
+          {#if movable}
             <button
               aria-label={ui.moveSessionToAccount}
               class={`absolute right-16 top-2 z-10 rounded-lg border border-gray-200 bg-white/95 p-1.5 text-gray-400 shadow-sm transition-all ${

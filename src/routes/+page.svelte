@@ -96,6 +96,7 @@
     type SessionCachePersistMode
   } from "$lib/session-cache-policy";
   import {
+    findSelectedSessionSummary,
     getDisplayThreadTitle,
     isHiddenSessionSummary,
     isPlaceholderThreadTitle,
@@ -343,7 +344,7 @@
   let defaultLanguageBridgeBusy = $state(false);
   let computerInputStatus = $state<string | null>(null);
   let dismissedRemoteControlErrorAt = $state(0);
-  let sessions = $state<SessionSummary[]>([]);
+  let sessions = $state.raw<SessionSummary[]>([]);
   let notifications = $state<AppNotification[]>([]);
   let sessionsCursor = $state<string | null>(null);
   let sessionsHasMore = $state(false);
@@ -532,7 +533,7 @@
   let sessionListStateHash = $state<string | null>(null);
   let sessionListWindowKey = $state<string | null>(null);
   let sessionListRequestedLimit = $state(sessionPageSize);
-  let sessionSummaryVersionsById = $state<Record<string, string>>({});
+  let sessionSummaryVersionsById = $state.raw<Record<string, string>>({});
   let sessionDetailCacheVersion = $state<string | null>(null);
   let sessionDetailStateHash = $state<string | null>(null);
   let sessionDetailMetadataVersion = $state<string | null>(null);
@@ -2025,12 +2026,7 @@
     const matchingConversation = currentConversation?.thread.id === sessionId ? currentConversation : null;
     const scopeKey = sessionStateKey(sessionId, selectedSessionProfileId);
     const cachedQueue = sessionQueueSnapshotsBySessionId[scopeKey] ?? null;
-    const selectedSummaryQueueCount =
-      sessions.find(
-        (session) =>
-          session.id === sessionId &&
-          (!selectedSessionProfileId || !session.profileId || session.profileId === selectedSessionProfileId)
-      )?.queueCount ?? 0;
+    const selectedSummaryQueueCount = selectedSessionSummary?.queueCount ?? 0;
     const hasCachedQueuedWork =
       (matchingConversation?.queue.items.length ?? 0) > 0 ||
       (cachedQueue?.items.length ?? 0) > 0 ||
@@ -2277,22 +2273,7 @@
     return readOnlyRole || sending || startingMessage || submitComposerBusy || uploading;
   });
   const selectedSessionSummary = $derived(
-    sessions.find(
-      (session) =>
-        session.id === selectedSessionId &&
-        (!selectedSessionProfileId || !session.profileId || session.profileId === selectedSessionProfileId)
-    ) ??
-      sessions.find((session) => session.id === selectedSessionId) ??
-      null
-  );
-  const sessionHighlights = $derived.by(() =>
-    Object.fromEntries(
-      sessions.flatMap((session) =>
-        session.highlight && !shouldSuppressAttentionReason(session.id, String(session.highlight.reason ?? ""))
-          ? ([[session.id, session.highlight]] as const)
-          : []
-      )
-    )
+    findSelectedSessionSummary(sessions, selectedSessionId, selectedSessionProfileId)
   );
   const selectedSessionQueue = $derived.by(() => {
     const sessionId = selectedSessionId ?? conversation?.thread.id ?? null;
@@ -5003,18 +4984,28 @@
   }
 
   function reuseUnchangedSessionSummaries(nextSessions: SessionSummary[], nextSummaryVersions: Record<string, string> | null | undefined) {
-    const enrichedNextSessions = nextSessions.map(enrichSessionSummaryContext);
-    if (!nextSummaryVersions || Object.keys(sessionSummaryVersionsById).length === 0) {
-      return enrichedNextSessions;
+    if (!nextSummaryVersions || !sessionListStateHash) {
+      return nextSessions.map(enrichSessionSummaryContext);
     }
-    const currentByKey = new Map(sessions.map((session) => [sessionSummaryKey(session), session]));
-    return enrichedNextSessions.map((session) => {
-      const existing = currentByKey.get(sessionSummaryKey(session));
+    // The server versions summaries by bare ID. Reuse a row only when that
+    // hint is unambiguous in both windows, including cross-profile imports.
+    const previous = new Map<string, SessionSummary | null>();
+    for (const session of sessions) {
+      previous.set(session.id, previous.has(session.id) ? null : session);
+    }
+    const seen = new Set<string>();
+    for (const session of nextSessions) {
+      if (seen.has(session.id)) previous.delete(session.id);
+      seen.add(session.id);
+    }
+    return nextSessions.map((session) => {
       const nextVersion = nextSummaryVersions[session.id];
-      if (existing && nextVersion && sessionSummaryVersionsById[session.id] === nextVersion) {
+      const existing = previous.get(session.id);
+      if (existing && nextVersion && sessionSummaryVersionsById[session.id] === nextVersion &&
+          sessionSummaryKey(existing) === sessionSummaryKey(session)) {
         return enrichSessionSummaryContext(existing);
       }
-      return session;
+      return enrichSessionSummaryContext(session);
     });
   }
 
@@ -5069,14 +5060,15 @@
     const summaryProfileId = summary.profileId ?? cachedProfileId ?? null;
     const profile = summaryProfileId ? config?.profiles.find((entry) => entry.id === summaryProfileId) : null;
     const isActiveProfile = Boolean(summaryProfileId && summaryProfileId === activeProfileId);
-    return {
-      ...summary,
-      profileId: summaryProfileId,
-      profileLabel: summary.profileLabel ?? profile?.label ?? null,
-      profileCodexHome: summary.profileCodexHome ?? profile?.codexHome ?? null,
-      accountEmail: summary.accountEmail ?? (isActiveProfile ? (config?.account.email ?? null) : null),
-      accountType: summary.accountType ?? (isActiveProfile ? (config?.account.type ?? null) : null)
-    };
+    const profileLabel = summary.profileLabel ?? profile?.label ?? null;
+    const profileCodexHome = summary.profileCodexHome ?? profile?.codexHome ?? null;
+    const accountEmail = summary.accountEmail ?? (isActiveProfile ? (config?.account.email ?? null) : null);
+    const accountType = summary.accountType ?? (isActiveProfile ? (config?.account.type ?? null) : null);
+    if (summary.profileId === summaryProfileId && summary.profileLabel === profileLabel &&
+        summary.profileCodexHome === profileCodexHome && summary.accountEmail === accountEmail && summary.accountType === accountType) {
+      return summary;
+    }
+    return { ...summary, profileId: summaryProfileId, profileLabel, profileCodexHome, accountEmail, accountType };
   }
 
   function mergeSessionPage(payload: SessionListPayload, pinnedSession: SessionSummary | null, append = false) {
@@ -5125,7 +5117,8 @@
       return false;
     }
 
-    const deduped = reuseUnchangedSessionSummaries(pageSessions, patch.summaryVersions);
+    // resolveSessionListPatch already retains the untouched rows by identity.
+    const deduped = pageSessions.map(enrichSessionSummaryContext);
     sessionProfileIdsBySessionId = rememberPageProfiles(sessionProfileIdsBySessionId, deduped);
     if (
       shouldPinSession(pinnedSession) &&
@@ -5238,12 +5231,8 @@
 
   function buildSessionSummaryFromConversation(state: ConversationState): SessionSummary {
     const preview = deriveConversationSummaryPreview(state.thread.preview, state.thread.turns);
-    const existingSummary =
-      sessions.find(
-        (session) =>
-          session.id === state.thread.id &&
-          (!selectedSessionProfileId || !session.profileId || session.profileId === selectedSessionProfileId)
-      ) ?? null;
+    const boundProfileId = state.profileId ?? (selectedSessionId === state.thread.id ? selectedSessionProfileId : null);
+    const existingSummary = findSelectedSessionSummary(sessions, state.thread.id, boundProfileId);
     const status = state.thread.status;
     const updatedAt = Math.max(
       normalizeSessionTimestamp(state.thread.updatedAt),
@@ -5254,10 +5243,9 @@
 
     const activeProfile = activeProfileConfig();
     const summaryProfileId =
-      selectedSessionSummary?.profileId ??
+      boundProfileId ??
       existingSummary?.profileId ??
       sessionProfileIdsBySessionId[state.thread.id] ??
-      (selectedSessionId === state.thread.id ? selectedSessionProfileId : null) ??
       activeProfile?.id ??
       activeProfileId ??
       null;
@@ -5266,18 +5254,18 @@
     return {
       id: state.thread.id,
       profileId: summaryProfileId,
-      profileLabel: selectedSessionSummary?.profileLabel ?? existingSummary?.profileLabel ?? summaryProfile?.label ?? null,
-      profileCodexHome: selectedSessionSummary?.profileCodexHome ?? existingSummary?.profileCodexHome ?? summaryProfile?.codexHome ?? null,
-      accountEmail: selectedSessionSummary?.accountEmail ?? existingSummary?.accountEmail ?? null,
-      accountType: selectedSessionSummary?.accountType ?? existingSummary?.accountType ?? null,
+      profileLabel: existingSummary?.profileLabel ?? state.profileLabel ?? summaryProfile?.label ?? null,
+      profileCodexHome: existingSummary?.profileCodexHome ?? state.profileCodexHome ?? summaryProfile?.codexHome ?? null,
+      accountEmail: existingSummary?.accountEmail ?? state.accountEmail ?? null,
+      accountType: existingSummary?.accountType ?? state.accountType ?? null,
       name: getDisplayThreadTitle(state.thread.name, preview, getDefaultThreadTitle()),
       preview,
       queueCount: state.queue.items.length,
-      highlight: selectedSessionSummary?.highlight ?? null,
-      pinned: selectedSessionSummary?.pinned ?? false,
-      tags: [...(selectedSessionSummary?.tags ?? [])],
+      highlight: existingSummary?.highlight ?? null,
+      pinned: existingSummary?.pinned ?? false,
+      tags: [...(existingSummary?.tags ?? [])],
       cwd: state.thread.cwd,
-      archived: selectedSessionSummary?.archived ?? showArchivedSessions,
+      archived: existingSummary?.archived ?? showArchivedSessions,
       createdAt: Math.max(
         normalizeSessionTimestamp(state.thread.createdAt),
         normalizeSessionTimestamp(existingSummary?.createdAt ?? 0)
@@ -6202,14 +6190,7 @@
       return true;
     }
 
-    const matchingSummaries = sessions.filter((session) => session.id === sessionId);
-    const summaryForSelection =
-      (profileId
-        ? matchingSummaries.find((session) => session.profileId === profileId) ??
-          (matchingSummaries.length === 1 && !matchingSummaries[0].profileId ? matchingSummaries[0] : null)
-        : null) ??
-      matchingSummaries[0] ??
-      null;
+    const summaryForSelection = findSelectedSessionSummary(sessions, sessionId, profileId);
     const resolvedProfileId = profileId ?? summaryForSelection?.profileId ?? sessionProfileIdsBySessionId[sessionId] ?? activeProfileId;
     const selectionScopeKey = sessionStateKey(sessionId, resolvedProfileId);
     const selectionVersion = sessionSelectionVersion + 1;
@@ -9991,11 +9972,11 @@
     }
     try {
       if (showArchivedSessions || session.archived) {
-        const response = await api.unarchiveSession(session.id, profileIdForSession(session.id));
+        const response = await api.unarchiveSession(session.id, session.profileId ?? profileIdForSession(session.id));
         applySessionSummaryUpdate(response.session);
         noticeText = m.session_restored_notice();
       } else {
-        await api.archiveSession(session.id, profileIdForSession(session.id));
+        await api.archiveSession(session.id, session.profileId ?? profileIdForSession(session.id));
         applySessionSummaryUpdate({
           ...session,
           archived: true,
@@ -10130,7 +10111,7 @@
         {
           pinned: nextPinned
         },
-        profileIdForSession(session.id)
+        session.profileId ?? profileIdForSession(session.id)
       );
       applySessionSummaryUpdate({
         ...session,
@@ -14320,7 +14301,8 @@
       {themeMode}
       {resolvedTheme}
       {sessions}
-      {sessionHighlights}
+      {shouldSuppressAttentionReason}
+      selectedProfileId={selectedSessionProfileId}
       {sessionsBusy}
       {sessionsHasMore}
       {sessionsLoadingMore}

@@ -68,6 +68,49 @@ export function getDisplayThreadTitle(
   return inferDisplayThreadTitle(text ?? "") ?? explicitTitle;
 }
 
+export function findSelectedSessionSummary(
+  sessions: readonly SessionSummary[],
+  selectedId: string | null,
+  selectedProfileId: string | null
+) {
+  if (!selectedId) return null;
+  let unprofiled: SessionSummary | null = null;
+  for (const session of sessions) {
+    if (session.id !== selectedId) continue;
+    if (!selectedProfileId || session.profileId === selectedProfileId) return session;
+    if (!session.profileId) unprofiled ??= session;
+  }
+  return unprofiled;
+}
+
+// The sidebar's direct children are vertically ordered rows followed by pagination controls.
+// A keyed row retains its DOM node when it moves, even if another profile has the same ID.
+export function captureSessionListScroll(list: HTMLElement) {
+  if (list.scrollTop <= 0) return null;
+  const children = list.children;
+  const top = list.getBoundingClientRect().top;
+  let low = 0;
+  let high = children.length;
+  let offset = 0;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    const rowOffset = children[mid].getBoundingClientRect().top - top;
+    if (rowOffset < -4) {
+      low = mid + 1;
+    } else {
+      high = mid;
+      offset = rowOffset;
+    }
+  }
+  const row = children[low];
+  if (!row?.hasAttribute("data-session-id")) return null;
+  return () => {
+    if (row.parentElement !== list) return;
+    const delta = row.getBoundingClientRect().top - list.getBoundingClientRect().top - offset;
+    if (delta) list.scrollTop += delta;
+  };
+}
+
 // Preserve the first occurrence and the original references across page boundaries.
 export function mergePageByKey<T>(first: T[], second: T[], key: (item: T) => string) {
   const result: T[] = [];

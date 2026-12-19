@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  captureSessionListScroll,
+  findSelectedSessionSummary,
   getDisplayThreadTitle,
   inferDisplayThreadTitle,
   isHiddenSessionSummary,
@@ -11,6 +13,64 @@ import {
   rememberPageProfiles,
   resolveSessionListPatch
 } from "../src/lib/session-pages.ts";
+
+test("session selection respects profiles and uses a legacy unprofiled row only as a fallback", () => {
+  const first = { id: "same", profileId: "a", tags: ["one"] };
+  const second = { id: "same", profileId: "b", tags: ["two"] };
+  const legacy = { id: "same" };
+  assert.equal(findSelectedSessionSummary([first, legacy, second], "same", "b"), second);
+  assert.equal(findSelectedSessionSummary([first, second], "same", "other"), null);
+  assert.equal(findSelectedSessionSummary([first, legacy], "same", "b"), legacy);
+  assert.equal(findSelectedSessionSummary([first, second], "same", null), first);
+  assert.equal(findSelectedSessionSummary([first], null, null), null);
+});
+
+test("deep sidebar scrolling preserves the exact row with logarithmic geometry reads", () => {
+  let reads = 0;
+  const list = { scrollTop: 0, getBoundingClientRect: () => ({ top: 42 }) };
+  let top = 0;
+  list.children = Array.from({ length: 4096 }, (_, i) => {
+    const row = {
+      parentElement: list,
+      dataset: { sessionId: String(i % 2048) },
+      hasAttribute: (key) => key === "data-session-id",
+      top,
+      getBoundingClientRect() {
+        reads++;
+        return { top: 42 + this.top - list.scrollTop };
+      }
+    };
+    top += 64 + i % 3 * 20;
+    return row;
+  });
+  assert.equal(captureSessionListScroll(list), null);
+  assert.equal(reads, 0);
+
+  const target = list.children[4011];
+  const before = target.top - 10;
+  list.scrollTop = before;
+  const restore = captureSessionListScroll(list);
+  for (let i = 4011; i < list.children.length; i++) list.children[i].top += 85;
+  restore();
+  assert.equal(list.scrollTop, before + 85);
+  assert.ok(reads <= 14, `expected at most 14 row reads, got ${reads}`);
+
+  const removed = captureSessionListScroll(list);
+  target.parentElement = null;
+  target.top = 0;
+  removed();
+  assert.equal(list.scrollTop, before + 85);
+});
+
+test("pagination controls and empty lists cannot become the sidebar scroll anchor", () => {
+  const list = { scrollTop: 150, children: [], getBoundingClientRect: () => ({ top: 20 }) };
+  assert.equal(captureSessionListScroll(list), null);
+  list.children.push(
+    { getBoundingClientRect: () => ({ top: 15 }), hasAttribute: () => true },
+    { getBoundingClientRect: () => ({ top: 60 }), hasAttribute: () => false }
+  );
+  assert.equal(captureSessionListScroll(list), null);
+});
 
 test("subagents stay hidden with either normalized metadata or native thread lineage", () => {
   for (const metadata of [

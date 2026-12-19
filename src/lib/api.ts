@@ -159,15 +159,23 @@ async function request<T>(input: string, init?: RequestInit) {
   return (await response.json()) as T;
 }
 
-async function downloadRequest(input: string) {
+type DownloadOptions = { preview?: boolean; signal?: AbortSignal };
+
+async function downloadRequest(input: string, { preview, signal }: DownloadOptions) {
   const response = await fetch(input, {
     credentials: "include",
-    method: "GET"
+    method: "GET",
+    signal
   });
 
+  // Older gateways may ignore the preview flag and return the entire download.
+  if (preview && (response.status === 413 || Number(response.headers.get("content-length")) > 32 * 1024 * 1024)) {
+    await response.body?.cancel();
+    throw new RangeError("The selected file is too large to preview.");
+  }
   if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || `${response.status} ${response.statusText}`);
+    const error = await response.json().catch(() => null);
+    throw new Error(error?.message || `${response.status} ${response.statusText}`);
   }
 
   const disposition = response.headers.get("content-disposition") ?? "";
@@ -492,8 +500,9 @@ export const api = {
     return ws.request<EditableFilePayload>("editor/file/get", { filePath });
   },
 
-  downloadEditableFile(filePath: string) {
-    return downloadRequest(apiPath(`/editor/download?filePath=${encodeURIComponent(filePath)}`));
+  downloadEditableFile(filePath: string, options: DownloadOptions = {}) {
+    const url = apiPath(`/editor/download?filePath=${encodeURIComponent(filePath)}`);
+    return downloadRequest(options.preview ? `${url}&preview=1` : url, options);
   },
 
   saveEditableFile(filePath: string, content: string) {

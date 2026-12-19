@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 
@@ -245,5 +246,85 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();
   } finally {
     fs.unlinkSync(rollout);
+  }
+});
+
+test("opens local media on demand and keeps the original download and source available", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const directory = fs.mkdtempSync(path.resolve(".data", "media-"));
+  const href = (name: string) => pathToFileURL(path.join(directory, name)).pathname;
+  const png = "테스트 #1.png";
+  const icon = fs.readFileSync(path.resolve("static/icon-512.png"));
+  fs.writeFileSync(path.join(directory, png), icon);
+  fs.writeFileSync(path.join(directory, "guide.md"), "![Vector](./chart.svg)");
+  fs.writeFileSync(path.join(directory, "chart.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500"></svg>');
+  fs.writeFileSync(path.join(directory, "damaged.png"), "not an image");
+  const large = path.join(directory, "large.png");
+  fs.writeFileSync(large, "");
+  fs.truncateSync(large, 33 * 1024 * 1024);
+  // 100 ms of 8-bit mono PCM at 8 kHz.
+  fs.writeFileSync(path.join(directory, "sample.wav"), Buffer.concat([
+    Buffer.from("524946464403000057415645666d74201000000001000100401f0000401f0000010008006461746120030000", "hex"),
+    Buffer.alloc(800, 128)
+  ]));
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "media" }],
+    ["event_msg", { type: "user_message", message: "Inspect these files" }],
+    ["event_msg", { type: "agent_message", phase: "final_answer", message: [
+      `![Picture](${href(png)})`, `[Guide](${href("guide.md")})`, `[Audio](${href("sample.wav")})`,
+      `[Damaged](${href("damaged.png")})`, `[Large](${href("large.png")})`
+    ].join(" ") }],
+    ["event_msg", { type: "task_complete", turn_id: "media" }]
+  ]);
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/editor/download")) requests.push(url.searchParams.get("preview") ?? "download");
+  });
+  const viewer = page.getByTestId("file-workspace");
+  const image = viewer.getByTestId("file-preview-image");
+  const close = viewer.getByRole("button", { name: "Close", exact: true });
+  const open = (name: string) => page.getByRole("link", { name, exact: true }).click();
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${baseURL}/?session=${sessionId}`);
+    await expect(page.getByRole("link", { name: "Picture" })).toBeVisible();
+    expect(requests).toEqual([]);
+    await open("Picture");
+    await expect(image).toHaveJSProperty("naturalWidth", 512);
+    await expect(viewer.getByTestId("file-edit-mode")).toHaveCount(0);
+    await expect.poll(() => image.evaluate((node) => node.clientWidth)).toBeLessThan(390);
+    await viewer.getByTestId("file-preview-actual-size").click();
+    await expect(image).toHaveJSProperty("clientWidth", 512);
+    await viewer.getByTestId("file-preview-fit").click();
+    await expect.poll(() => image.evaluate((node) => node.clientWidth)).toBeLessThan(390);
+    const downloaded = page.waitForEvent("download");
+    await viewer.getByTestId("file-download").click();
+    const file = await downloaded;
+    expect(file.suggestedFilename()).toBe(png);
+    expect(fs.readFileSync(await file.path()).equals(icon)).toBe(true);
+    expect(requests).toEqual(["1"]);
+    await close.click();
+    await open("Audio");
+    await expect(viewer.getByTestId("file-preview-audio")).toHaveJSProperty("duration", 0.1);
+    await close.click();
+    await open("Damaged");
+    await expect(viewer.getByTestId("file-preview-error")).toBeVisible();
+    await expect(viewer.getByTestId("file-download")).toBeEnabled();
+    await close.click();
+    await open("Large");
+    await expect(viewer.getByTestId("file-preview-error")).toContainText("too large");
+    await expect(viewer.getByTestId("file-download")).toBeEnabled();
+    await close.click();
+    await open("Guide");
+    await open("Vector");
+    await expect(image).toHaveJSProperty("naturalWidth", 1200);
+    await viewer.getByTestId("file-source-mode").click();
+    await expect(viewer.locator(".monaco-editor")).toBeVisible();
+    await viewer.getByTestId("file-preview-mode").click();
+    await expect(image).toHaveJSProperty("naturalHeight", 500);
+  } finally {
+    fs.unlinkSync(rollout);
+    fs.rmSync(directory, { recursive: true });
   }
 });

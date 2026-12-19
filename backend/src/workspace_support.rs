@@ -48,9 +48,9 @@ pub(crate) struct EditableFilePayload {
     pub(crate) writable: bool,
 }
 
-pub(crate) struct EditableFileDownloadPayload {
+pub(crate) struct EditableFileDownload {
     pub(crate) display_name: String,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) reader: tokio::io::Take<tokio_fs::File>,
 }
 
 fn directory_entry_payload(path: &Path) -> DirectoryEntryPayload {
@@ -435,11 +435,12 @@ pub(crate) async fn read_editable_file_payload(
     .expect("editable file payload should serialize"))
 }
 
-pub(crate) async fn read_editable_file_download_payload(
+pub(crate) async fn open_editable_file_download(
     state: &AppState,
     profile_id: &str,
     file_path: &str,
-) -> ApiResult<EditableFileDownloadPayload> {
+    preview: bool,
+) -> ApiResult<EditableFileDownload> {
     let resolved_path = resolve_editable_file_path(state, profile_id, file_path).await?;
     let canonical_path = tokio_fs::canonicalize(&resolved_path)
         .await
@@ -478,6 +479,12 @@ pub(crate) async fn read_editable_file_download_payload(
             "The selected path is not a file.",
         ));
     }
+    if preview && metadata.len() > MEDIA_FILE_PREVIEW_LIMIT_BYTES {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "The selected file is too large to preview.",
+        ));
+    }
     if metadata.len() > EDITOR_FILE_DOWNLOAD_LIMIT_BYTES {
         return Err(api_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -485,21 +492,21 @@ pub(crate) async fn read_editable_file_download_payload(
         ));
     }
 
-    let bytes = tokio_fs::read(&canonical_path).await.map_err(|_| {
+    let file = tokio_fs::File::open(&canonical_path).await.map_err(|_| {
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to read the selected file.",
         )
     })?;
 
-    Ok(EditableFileDownloadPayload {
+    Ok(EditableFileDownload {
         display_name: canonical_path
             .file_name()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| canonical_path.display().to_string()),
-        bytes,
+        reader: file.take(metadata.len()),
     })
 }
 

@@ -1,7 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderMarkdown } from "../src/lib/markdown-renderer.ts";
+import { isLocalFileLink, renderMarkdown, resolveLocalFileLink } from "../src/lib/markdown-renderer.ts";
+
+test("local images use the file viewer while remote Markdown images stay embedded", () => {
+  const html = renderMarkdown("![Diagram](/tmp/one%20two.png) ![Icon](./icon.svg) ![Remote](https://example.org/logo.png)", "Copy");
+  assert.match(html, /href="\/tmp\/one%20two.png"/u);
+  assert.match(html, /href="\.\/icon.svg"/u);
+  assert.doesNotMatch(html, /src="\/tmp/u);
+  assert.match(html, /src="https:\/\/example.org\/logo.png"/u);
+  assert.equal(isLocalFileLink("//example.org/image.png"), false);
+  assert.equal(isLocalFileLink("../assets/icon.png"), true);
+  assert.equal(resolveLocalFileLink("/tmp/%23%ED%95%9C%20%2520.png?size=2#L1", "/etc"), "/tmp/#한 %20.png");
+  assert.equal(resolveLocalFileLink("./100%.svg:42:1", "/tmp/docs/"), "/tmp/docs/100%.svg");
+  assert.equal(resolveLocalFileLink("/C:/Project/a.png", ""), "C:/Project/a.png");
+});
 
 test("renders explicit code languages with shared lowlight highlighting", () => {
   const html = renderMarkdown("```js\nconst value = 1;\n```", "Copy code");

@@ -51,9 +51,10 @@ pub(crate) async fn handle_editor_download_api_http(
     }
 
     let file_path = query_param_value(request.uri().query(), "filePath").unwrap_or_default();
-    match read_editable_file_download_payload(&state, &auth.profile_id, &file_path).await {
+    let preview = query_param_value(request.uri().query(), "preview").as_deref() == Some("1");
+    match open_editable_file_download(&state, &auth.profile_id, &file_path, preview).await {
         Ok(payload) => {
-            let content_length = payload.bytes.len().to_string();
+            let content_length = payload.reader.limit().to_string();
             let safe_name = payload
                 .display_name
                 .chars()
@@ -64,8 +65,10 @@ pub(crate) async fn handle_editor_download_api_http(
                 })
                 .collect::<String>();
             let disposition = format!("attachment; filename=\"{safe_name}\"");
-            let mut response = Response::new(Body::from(payload.bytes));
+            let stream = tokio_util::io::ReaderStream::with_capacity(payload.reader, 64 * 1024);
+            let mut response = Response::new(Body::from_stream(stream));
             let headers = response.headers_mut();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),

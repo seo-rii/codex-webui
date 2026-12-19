@@ -197,12 +197,15 @@ async fn downloads_oversized_editable_files_without_previewing() {
         .expect_err("large files should not be loaded into editor preview");
     assert_eq!(preview_error.status, StatusCode::PAYLOAD_TOO_LARGE);
 
-    let download =
-        read_editable_file_download_payload(&state, "default", large_path.to_str().unwrap())
+    let mut download =
+        open_editable_file_download(&state, "default", large_path.to_str().unwrap(), false)
             .await
             .expect("large preview-rejected files should still be downloadable");
     assert_eq!(download.display_name, "large.bin");
-    assert_eq!(download.bytes, bytes);
+    let mut body = Vec::new();
+    download.reader.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, bytes);
+    drop(download);
 
     let _ = fs::remove_dir_all(sandbox);
 }
@@ -250,12 +253,15 @@ async fn downloads_binary_editable_files_without_previewing() {
             .expect_err("binary files should not be loaded into editor preview");
     assert_eq!(preview_error.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
-    let download =
-        read_editable_file_download_payload(&state, "default", binary_path.to_str().unwrap())
+    let mut download =
+        open_editable_file_download(&state, "default", binary_path.to_str().unwrap(), false)
             .await
             .expect("binary preview-rejected files should still be downloadable");
     assert_eq!(download.display_name, "image.bin");
-    assert_eq!(download.bytes, bytes);
+    let mut body = Vec::new();
+    download.reader.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, bytes);
+    drop(download);
 
     let _ = fs::remove_dir_all(sandbox);
 }

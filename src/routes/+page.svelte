@@ -48,6 +48,7 @@
   import { portal } from "$lib/actions/portal";
   import { extractAttachmentPaths, stripAttachmentPreamble } from "$lib/attachments";
   import { api } from "$lib/api";
+  import { resolveLocalFileLink } from "$lib/markdown-renderer";
   import {
     applyStreamEvent,
     createConversationState,
@@ -11140,8 +11141,8 @@
     return `file:${encodeURIComponent(filePath)}`;
   }
 
-  function openFileTab(filePath: string) {
-    const cleanPath = extractLocalFilePath(filePath);
+  function openFileTab(cleanPath: string) {
+    if (!cleanPath) return;
     const id = fileTabId(cleanPath);
     const existing = fileTabs.find((tab) => tab.id === id);
 
@@ -11226,12 +11227,12 @@
     return lineMatch?.[1] ?? cleanHref;
   }
 
-  function openFileFromMessage(href: string) {
-    openFileTab(extractLocalFilePath(href));
+  function openFileFromMessage(href: string, directory = conversation?.thread.cwd ?? "") {
+    openFileTab(resolveLocalFileLink(href, directory));
   }
 
   async function resolveGitFileForPath(filePath: string) {
-    const resolved = await api.resolveGitFile(extractLocalFilePath(filePath));
+    const resolved = await api.resolveGitFile(filePath);
     if ((viewerGitRepoPath ?? conversation?.preferences.gitRepoPath ?? null) !== resolved.repoPath) {
       handleRepoSelect(resolved.repoPath);
     }
@@ -16230,7 +16231,7 @@
             onClose={() => closeFileTab(activeFileTab.id)}
             onOpenDiff={(filePath) => void openGitDiffFromPath(filePath)}
             onOpenGit={(filePath) => void openGitWorkspaceFileFromPath(filePath)}
-            onOpenLocalPath={(href) => openFileFromMessage(href)}
+            onOpenLocalPath={(href) => openFileFromMessage(href, activeFileTab?.path.replace(/[^\\/]*$/u, ""))}
           />
         {:else}
           <div class="workspace-loading-card h-full">
@@ -17438,7 +17439,7 @@
             </div>
             {#if location}
               <div class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
-                <button class="min-w-0 max-w-full truncate rounded-md border border-orange-100 bg-orange-50 px-2 py-1 text-left font-mono text-[10px] font-semibold text-orange-700 hover:bg-orange-100" onclick={() => openFileTab(findingPath || location)} type="button">{location}</button>
+                <button class="min-w-0 max-w-full truncate rounded-md border border-orange-100 bg-orange-50 px-2 py-1 text-left font-mono text-[10px] font-semibold text-orange-700 hover:bg-orange-100" onclick={() => openFileTab(findingPath || extractLocalFilePath(location))} type="button">{location}</button>
                 {#if findingPath}
                   <button class="rounded-md border border-gray-200 bg-white px-2 py-1 text-[10px] font-bold text-gray-600 hover:bg-gray-50" onclick={() => void openGitDiffFromPath(findingPath)} type="button">{m.diff()}</button>
                 {/if}

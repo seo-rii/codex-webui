@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { renderMarkdown } from "$lib/markdown-renderer";
+  import { isLocalFileLink, renderMarkdown } from "$lib/markdown-renderer";
   import { m } from "$lib/paraglide/messages.js";
 
   let {
@@ -125,7 +125,7 @@
     }
 
     const href = anchor.getAttribute("href")?.trim() ?? "";
-    if (!href.startsWith("/")) {
+    if (!isLocalFileLink(href)) {
       return;
     }
 
@@ -156,6 +156,35 @@
 
   .markdown-body :global(p:last-child) {
     margin-bottom: 0;
+  }
+
+  .markdown-body :global(.markdown-file-link) {
+    display: inline-flex;
+    max-width: 100%;
+    align-items: center;
+    gap: 0.375rem;
+    padding: 0.125rem 0.5rem;
+    border: 1px solid var(--line);
+    border-radius: 0.5rem;
+    background: var(--panel-soft);
+    color: var(--ink-strong);
+    font-weight: 500;
+    overflow-wrap: anywhere;
+    vertical-align: middle;
+  }
+
+  .markdown-body :global(.markdown-file-link)::before {
+    content: "";
+    flex: none;
+    width: 1rem;
+    height: 1rem;
+    background: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' fill='none' stroke='black' stroke-width='2' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='3'/%3E%3Ccircle cx='8.5' cy='8.5' r='1.5'/%3E%3Cpath d='m21 15-5-5L5 21'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+
+  .markdown-body :global(.markdown-file-link:hover) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
 
   .markdown-body__expand {

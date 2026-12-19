@@ -72,6 +72,22 @@ function safeHref(value: string) {
   return null;
 }
 
+export function isLocalFileLink(href: string) {
+  return /^(?:\/(?![\\/])|\.{1,2}\/)/u.test(href);
+}
+
+export function resolveLocalFileLink(href: string, directory: string) {
+  const raw = href.split(/[?#]/u, 1)[0].replace(/:\d+(?::\d+)?$/u, "");
+  let path = raw;
+  try {
+    path = decodeURIComponent(raw);
+  } catch {
+    // A literal '%' is valid in a file name.
+  }
+  if (path.startsWith("/")) return path.replace(/^\/(?=[A-Za-z]:\/)/u, "");
+  return directory ? `${directory.replace(/[\\/]+$/u, "")}/${path.replace(/^\.\//u, "")}` : path;
+}
+
 const renderer = new Renderer();
 
 renderer.code = function ({ text: code, lang }) {
@@ -109,7 +125,7 @@ renderer.link = function ({ href, title, tokens }) {
     return `<span>${body}</span>`;
   }
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-  const isLocal = safe.startsWith("/");
+  const isLocal = isLocalFileLink(safe);
   const classes = isLocal
     ? "text-amber-600 font-medium hover:underline decoration-amber-500/30 underline-offset-4"
     : "text-amber-600 font-medium hover:underline decoration-amber-500/30 underline-offset-4 inline-flex items-center gap-0.5";
@@ -125,6 +141,12 @@ renderer.image = function ({ href, title, text: altText }) {
     return "";
   }
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+  if (isLocalFileLink(safe)) {
+    // Files on the gateway are not public web paths. Open through the
+    // authenticated viewer on demand instead of issuing an image GET.
+    const label = altText || safe.split("/").at(-1) || safe;
+    return `<a href="${escapeHtml(safe)}" class="markdown-file-link" rel="noreferrer"${titleAttr}>${escapeHtml(label)}</a>`;
+  }
   return `<div class="my-4 overflow-hidden rounded-xl border border-gray-200 shadow-sm"><img alt="${escapeHtml(altText || "")}" class="w-full h-auto block" loading="lazy" src="${escapeHtml(safe)}"${titleAttr} /></div>`;
 };
 

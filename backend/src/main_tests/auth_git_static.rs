@@ -1558,6 +1558,7 @@ async fn health_readiness_and_metrics_endpoints_report_gateway_state() {
     assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
     assert!(csp.contains("connect-src 'self' https://hcaptcha.com https://*.hcaptcha.com;"));
     assert!(csp.contains("img-src 'self' data: blob:;"));
+    assert!(csp.contains("media-src 'self' blob:;"));
     assert!(!csp.contains("ws:"));
     assert!(!csp.contains("wss:"));
     assert!(!csp.contains("img-src 'self' data: blob: http: https:"));
@@ -1914,6 +1915,10 @@ async fn viewer_http_routes_match_websocket_authorization_policy() {
         (Method::GET, "/api/config"),
         (Method::GET, "/api/editor?filePath=README.md"),
         (Method::GET, "/api/editor/download?filePath=README.md"),
+        (
+            Method::GET,
+            "/api/editor/download?filePath=photo.jpg&preview=1",
+        ),
         (Method::GET, "/api/directories"),
         (Method::GET, "/api/catalog"),
         (Method::GET, "/api/git/status?repoPath=/tmp/repo"),
@@ -1991,6 +1996,54 @@ async fn editor_download_http_requires_admin_and_returns_bytes() {
         .await
         .unwrap();
     assert_eq!(body.as_ref(), &[0, 1, 2, 3, 4]);
+
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test]
+async fn editor_media_preview_streams_bounded_bytes_with_a_lower_limit_than_downloads() {
+    let sandbox = unique_test_dir("editor-media-preview");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let path = workspace.join("image.png");
+    fs::write(&path, [0, 1, 2, 3]).unwrap();
+    let mut state = test_state(workspace.clone(), vec![workspace], codex_home);
+    let mut config = (*state.config).clone();
+    config.password = Some("admin-secret".to_string());
+    state.config = Arc::new(config);
+    let jar = issue_auth_cookie(&state.config, CookieJar::new(), false, UserRole::Admin).unwrap();
+    let request = |query: &str| {
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/editor/download?filePath=image.png{query}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let preview = handle_http(State(state.clone()), jar.clone(), request("&preview=1")).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(preview.headers()[header::CONTENT_LENGTH], "4");
+    assert_eq!(
+        preview.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(preview.headers()[header::CACHE_CONTROL], "no-store");
+    // Growing the file after opening it must not send more than the checked size.
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(MEDIA_FILE_PREVIEW_LIMIT_BYTES + 1).unwrap();
+    let body = to_bytes(preview.into_body(), 4).await.unwrap();
+    assert_eq!(body.as_ref(), &[0, 1, 2, 3]);
+    let large_preview = handle_http(State(state.clone()), jar.clone(), request("&preview=1")).await;
+    assert_eq!(large_preview.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let download = handle_http(State(state.clone()), jar.clone(), request("")).await;
+    assert_eq!(download.status(), StatusCode::OK);
+    drop(download);
+    file.set_len(EDITOR_FILE_DOWNLOAD_LIMIT_BYTES + 1).unwrap();
+    drop(file);
+    let large_download = handle_http(State(state), jar, request("")).await;
+    assert_eq!(large_download.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     let _ = fs::remove_dir_all(sandbox);
 }
@@ -3857,6 +3910,7 @@ async fn static_asset_handler_rewrites_base_path_and_uses_spa_fallbacks() {
     assert!(content_security_policy.contains("'sha256-"));
     assert!(!content_security_policy.contains("script-src 'self' 'unsafe-inline'"));
     assert!(content_security_policy.contains("img-src 'self' data: blob:;"));
+    assert!(content_security_policy.contains("media-src 'self' blob:;"));
     assert!(
         content_security_policy
             .contains("connect-src 'self' https://hcaptcha.com https://*.hcaptcha.com;")

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown } from "lucide-svelte";
+  import { ChevronDown, Globe, Terminal } from "lucide-svelte";
 
   import type { LoginHcaptchaConfig } from "$lib/types";
 
@@ -9,7 +9,6 @@
   };
 
   type UiCopy = {
-    privateGateway: string;
     appTitle: string;
     loginLede: string;
     language: string;
@@ -45,39 +44,31 @@
   } = $props();
 </script>
 
-<div class="ui-scrim ui-scrim--soft absolute inset-0"></div>
-<div class="absolute inset-0 z-10 flex items-center justify-center p-4 sm:p-6">
-  <div class="auth-dialog-card w-full max-w-xl rounded-[2rem] border border-white/70 bg-white/92 p-6 shadow-[0_32px_90px_rgba(15,23,42,0.24)] backdrop-blur-2xl sm:p-8">
-    <div class="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
-      <div class="space-y-3">
-        <p class="text-[11px] font-bold uppercase tracking-[0.28em] text-amber-700">{ui.privateGateway}</p>
-        <div>
-          <h1 class="text-3xl font-semibold tracking-tight text-gray-950 sm:text-4xl">{ui.appTitle}</h1>
-          <p class="mt-3 max-w-md text-sm leading-7 text-gray-500">{ui.loginLede}</p>
-        </div>
-      </div>
-      <label class="flex min-w-[12rem] flex-col gap-1.5">
-        <span class="text-[10px] font-bold uppercase tracking-[0.18em] text-gray-400">{ui.language}</span>
-        <div class="relative">
-          <select
-            aria-label={ui.language}
-            class="auth-dialog-select w-full appearance-none rounded-2xl border border-gray-200 bg-white px-3.5 py-2.5 pr-9 text-sm font-semibold text-gray-700 shadow-sm outline-none transition focus:border-amber-400 focus:ring-4 focus:ring-amber-100"
-            onchange={(event) => onLocaleChange((event.currentTarget as HTMLSelectElement).value)}
-            value={activeLocale}
-          >
-            {#each localeOptions as option (option.value)}
-              <option value={option.value}>{option.label}</option>
-            {/each}
-          </select>
-          <div class="pointer-events-none absolute inset-y-0 right-3 flex items-center text-gray-400">
-            <ChevronDown size={16} />
-          </div>
-        </div>
+<main class="login-page absolute inset-0 z-10 flex flex-col items-center overflow-y-auto p-3 sm:p-6">
+  <div class="auth-dialog-card my-auto w-full max-w-[26rem] rounded-3xl border p-5 sm:p-8">
+    <div class="mb-6 flex items-center justify-between gap-4">
+      <span class="codex-mark" aria-hidden="true"><Terminal size={24} strokeWidth={2.5} /></span>
+      <label class="relative flex min-w-0 items-center">
+        <Globe size={15} class="pointer-events-none absolute left-2.5" />
+        <select
+          aria-label={ui.language}
+          class="auth-dialog-select max-w-full appearance-none rounded-xl border py-2 pl-8 pr-7 text-[13px] font-medium"
+          onchange={(event) => onLocaleChange(event.currentTarget.value)}
+          value={activeLocale}
+        >
+          {#each localeOptions as option (option.value)}
+            <option value={option.value}>{option.label}</option>
+          {/each}
+        </select>
+        <ChevronDown size={14} class="pointer-events-none absolute right-2" />
       </label>
     </div>
 
+    <h1 class="text-2xl font-semibold tracking-tight">{ui.appTitle}</h1>
+    <p class="mt-1.5 text-sm leading-relaxed">{ui.loginLede}</p>
+
     <form
-      class="mt-8 space-y-5"
+      class="mt-6 space-y-4"
       data-testid="login-form"
       onsubmit={(event) => {
         event.preventDefault();
@@ -89,9 +80,10 @@
         <input
           bind:value={loginPassword}
           autocomplete="current-password"
-          class="auth-dialog-input w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 text-sm text-gray-900 shadow-sm outline-none transition focus:border-amber-500 focus:ring-4 focus:ring-amber-100"
+          class="auth-dialog-input block w-full rounded-xl border px-3 py-2.5 text-base"
           data-testid="login-password"
-          placeholder={ui.password}
+          required
+          name="password"
           type="password"
         />
       </label>
@@ -99,12 +91,12 @@
       {#if loginHcaptcha.enabled && loginHcaptcha.siteKey}
         <div
           bind:this={loginHcaptchaContainer}
-          class="auth-dialog-hcaptcha min-h-[82px] overflow-hidden rounded-2xl border border-gray-200 bg-white px-3 py-3 shadow-sm"
+          class="auth-dialog-hcaptcha min-h-[82px] overflow-x-auto"
         ></div>
       {/if}
 
       <button
-        class="inline-flex min-w-32 items-center justify-center rounded-2xl bg-amber-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-amber-200/70 transition hover:bg-amber-700 disabled:cursor-not-allowed disabled:bg-amber-300"
+        class="w-full rounded-xl px-5 py-3 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60"
         data-testid="login-submit"
         disabled={loginBusy || (loginHcaptcha.enabled && !loginHcaptchaToken)}
         type="submit"
@@ -114,7 +106,50 @@
     </form>
 
     {#if loginMessage}
-      <p class="auth-dialog-message mt-4 rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm text-red-700">{loginMessage}</p>
+      <p role="alert" class="auth-dialog-message mt-4 rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm text-red-700">{loginMessage}</p>
     {/if}
   </div>
-</div>
+</main>
+
+<style>
+  .login-page {
+    background: radial-gradient(ellipse at 50% 15%, var(--accent-soft), transparent 60%), var(--bg);
+    color: var(--ink-strong);
+  }
+
+  .auth-dialog-card {
+    background: var(--panel-strong);
+    border-color: var(--line);
+    box-shadow: 0 18px 50px -26px var(--shadow-color);
+  }
+
+  .codex-mark {
+    width: 2.625rem;
+    height: 2.625rem;
+    border-radius: 0.875rem;
+  }
+
+  h1 + p, label {
+    color: var(--muted);
+  }
+
+  select, input {
+    border-color: var(--line);
+    background-color: var(--panel-soft);
+    color: var(--ink-strong);
+  }
+
+  :is(input, select, button):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  button {
+    background: var(--ink-strong);
+    color: var(--panel-strong);
+  }
+
+  button:hover:not(:disabled) {
+    background: var(--ink);
+  }
+</style>

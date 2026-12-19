@@ -124,6 +124,12 @@
     onCreateTerminalTab: () => void | Promise<void>;
   } = $props();
 
+  const threadActions = $derived([
+    { icon: ArrowRightLeft, label: ui.handoffToNewThread, run: onForkHandoff },
+    { icon: Pin, label: selectedSessionSummary?.pinned ? m.unpin_thread() : m.pin_thread(), run: onTogglePinned, active: selectedSessionSummary?.pinned },
+    { icon: showArchivedSessions ? RotateCcw : Archive, label: showArchivedSessions ? ui.restoreThread : ui.archiveThread, run: onToggleArchive }
+  ]);
+
   let workspaceMenuTriggerElement = $state<HTMLButtonElement>();
   let workspaceMenuElement = $state<HTMLDivElement>();
   let workspaceMenuStyle = $state("");
@@ -197,20 +203,42 @@
   }
 </script>
 
-<header class="sticky top-0 z-40 flex items-center justify-between border-b border-gray-100 bg-white/80 px-6 py-3 backdrop-blur-md">
-  <div class="flex min-w-0 items-center gap-4">
+{#snippet renderThreadActions(inMenu: boolean)}
+  {#each threadActions as action (action.run)}
+    <button
+      class={inMenu ? "workspace-open-menu__item flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm" : "thread-action"}
+      class:active={action.active}
+      disabled={readOnly}
+      aria-label={action.label}
+      title={action.label}
+      onclick={() => {
+        if (inMenu) workspaceMenuOpen = false;
+        void action.run();
+      }}
+      type="button"
+    >
+      <action.icon size={inMenu ? 16 : 17} />
+      {#if inMenu}<span>{action.label}</span>{/if}
+    </button>
+  {/each}
+{/snippet}
+
+<header class="sticky top-0 z-40 flex min-h-14 items-center justify-between gap-2 px-3 py-2 sm:gap-4 sm:px-5 sm:py-2.5">
+  <div class="flex min-w-0 flex-1 items-center gap-2">
     {#if isMobileLayout}
-      <button class="-ml-2 rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900" onclick={onOpenMobileSidebar} type="button">
+      <button class="-ml-2 rounded-lg p-2 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900" aria-label={m.theme_token_sidebar()} onclick={onOpenMobileSidebar} type="button">
         <Menu size={20} />
       </button>
     {/if}
 
-    <div class="flex min-w-0 flex-col">
+    <div class="flex min-w-0 flex-1 flex-col">
       <div class="flex min-w-0 items-center gap-2">
         <input
           bind:this={titleInputElement}
           bind:value={titleDraft}
-          class="w-full max-w-md truncate border-none bg-transparent p-0 text-sm font-semibold placeholder-gray-400 focus:ring-0"
+          class="thread-title min-w-0 flex-1 truncate rounded border-none bg-transparent p-0 text-base font-semibold placeholder-gray-400 sm:text-[15px]"
+          aria-label={ui.threadTitle}
+          title={titleDraft || ui.threadTitle}
           onblur={() => void onSaveTitle()}
           onkeydown={(event) => {
             if (event.key !== "Enter") {
@@ -231,7 +259,7 @@
         {/if}
       </div>
       {#if selectedSessionSummary}
-        <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+        <div class="thread-meta mt-1 flex min-w-0 items-center gap-1.5 overflow-x-auto scrollbar-none">
           {#if selectedSessionSummary.pinned}
             <span class="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-700">
               <Pin size={10} />
@@ -282,7 +310,7 @@
     </div>
   </div>
 
-  <div class="app-header-actions flex min-w-0 shrink-0 items-center gap-1 sm:gap-1.5">
+  <div class="app-header-actions flex shrink-0 items-center gap-0.5 sm:gap-1">
     {#if tokenCountLabel || contextUsage}
       <div class="mr-1.5 hidden items-center gap-1.5 lg:flex">
         {#if tokenCountLabel}
@@ -320,61 +348,33 @@
     {#if selectedSessionId && activeWorkspaceTabId === "chat"}
       <button
         bind:this={searchTriggerElement}
-        class={`ui-animated-button ui-animated-button--icon inline-flex h-8 w-8 items-center justify-center rounded-lg p-0 transition-all sm:h-9 sm:w-9 ${
-          sessionSearchOpen ? "bg-amber-50 text-amber-600 hover:bg-amber-100" : "text-gray-400 hover:bg-amber-50 hover:text-amber-600"
-        }`}
+        class="thread-action"
+        class:active={sessionSearchOpen}
+        aria-expanded={sessionSearchOpen}
+        aria-label={searchOpenLabel}
         onclick={onToggleSearch}
         title={searchOpenLabel}
         type="button"
       >
         <Search size={18} />
       </button>
-      <button
-        class="ui-animated-button ui-animated-button--icon inline-flex h-8 w-8 items-center justify-center rounded-lg p-0 text-gray-400 transition-all hover:bg-amber-50 hover:text-amber-600 disabled:cursor-not-allowed disabled:opacity-50 sm:h-9 sm:w-9"
-        disabled={readOnly}
-        onclick={() => void onForkHandoff()}
-        title={ui.handoffToNewThread}
-        type="button"
-      >
-        <ArrowRightLeft size={18} />
-      </button>
-      <button
-        class={`ui-animated-button ui-animated-button--icon inline-flex h-8 w-8 items-center justify-center rounded-lg p-0 transition-all sm:h-9 sm:w-9 ${
-          selectedSessionSummary?.pinned ? "bg-amber-50 text-amber-600 hover:bg-amber-100" : "text-gray-400 hover:bg-amber-50 hover:text-amber-600"
-        }`}
-        disabled={readOnly}
-        onclick={() => void onTogglePinned()}
-        title={selectedSessionSummary?.pinned ? m.unpin_thread() : m.pin_thread()}
-        type="button"
-      >
-        <Pin size={18} />
-      </button>
-      <button
-        class="ui-animated-button ui-animated-button--icon inline-flex h-8 w-8 items-center justify-center rounded-lg p-0 text-gray-400 transition-all hover:bg-amber-50 hover:text-amber-600 disabled:cursor-not-allowed disabled:opacity-50 sm:h-9 sm:w-9"
-        disabled={readOnly}
-        onclick={() => void onToggleArchive()}
-        title={showArchivedSessions ? ui.restoreThread : ui.archiveThread}
-        type="button"
-      >
-        {#if showArchivedSessions}
-          <RotateCcw size={18} />
-        {:else}
-          <Archive size={18} />
-        {/if}
-      </button>
+      {#if !isMobileLayout}
+        {@render renderThreadActions(false)}
+        <div class="mx-1 h-4 w-px bg-gray-200"></div>
+      {/if}
     {/if}
-
-    <div class="mx-0.5 h-4 w-px bg-gray-200"></div>
 
     <div class="relative">
       <button
         bind:this={workspaceMenuTriggerElement}
-        class="workspace-open-trigger surface-contrast-button ui-animated-button ui-animated-button--strong flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-[11px] font-bold shadow-sm transition-all active:scale-95 sm:h-9 sm:px-3 sm:text-xs"
+        class="workspace-open-trigger surface-contrast-button ui-animated-button ui-animated-button--strong flex h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-xl px-2.5 text-[11px] font-bold shadow-sm transition-all active:scale-95 sm:px-3 sm:text-xs"
         onclick={() => (workspaceMenuOpen = !workspaceMenuOpen)}
+        aria-expanded={workspaceMenuOpen}
+        aria-label={ui.open}
         title={ui.open}
         type="button"
       >
-        <Plus size={14} />
+        <Plus size={16} />
         <span class="hidden xl:inline">{ui.open}</span>
         <ChevronDown size={12} class={workspaceMenuOpen ? "rotate-180" : ""} />
       </button>
@@ -400,6 +400,9 @@
               <MessageSquare size={16} class="text-gray-400 group-hover:text-amber-600" />
               <span>{ui.newThread}</span>
             </button>
+            {#if selectedSessionId && activeWorkspaceTabId === "chat"}
+              {@render renderThreadActions(true)}
+            {/if}
             <div class="workspace-open-menu__divider mx-2 my-1 h-px"></div>
           {/if}
           <button class="workspace-open-menu__item ui-animated-button ui-animated-button--soft group flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm transition-colors" onclick={() => { workspaceMenuOpen = false; onOpenTasksTab(); }} type="button">
@@ -445,6 +448,54 @@
 </header>
 
 <style>
+  header {
+    background: var(--panel-strong);
+    border-bottom: 1px solid var(--line);
+    color: var(--ink-strong);
+  }
+
+  .thread-title:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .thread-meta > :is(button, span) {
+    flex: none;
+    max-width: 12rem;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: 0.6875rem;
+    font-weight: 500;
+  }
+
+  .thread-meta > .session-title-account-badge {
+    max-width: min(12rem, 55%);
+  }
+
+  .thread-action {
+    display: grid;
+    place-items: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 0.625rem;
+    color: var(--muted);
+    transition: color 120ms, background 120ms;
+  }
+
+  .thread-action:hover:not(:disabled), .thread-action.active {
+    background: var(--accent-soft);
+    color: color-mix(in srgb, var(--accent) 75%, var(--ink-strong));
+  }
+
+  .thread-action:disabled, .workspace-open-menu__item:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .workspace-open-menu__item {
+    min-height: 2.5rem;
+  }
+
   .workspace-open-trigger {
     border: 1px solid rgba(15, 23, 42, 0.08);
     background: linear-gradient(180deg, #111827, #1f2937);

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { Activity, Brain, FileDiff, FileText, GitBranch, History, Layout, MessageSquare, Monitor, Settings, Terminal, X } from "lucide-svelte";
 
+  import { m } from "$lib/paraglide/messages.js";
+
   type WorkspaceTab = {
     id: string;
     label: string;
@@ -19,65 +21,109 @@
     onClose: (tabId: string, kind: WorkspaceTab["kind"]) => void | Promise<void>;
   } = $props();
 
-  function closeTab(event: MouseEvent | KeyboardEvent, tab: WorkspaceTab) {
-    event.preventDefault();
-    event.stopPropagation();
-    void onClose(tab.id, tab.kind);
-  }
+  const icons = {
+    chat: MessageSquare,
+    tasks: History,
+    git: GitBranch,
+    settings: Settings,
+    computer: Monitor,
+    diagnostics: Activity,
+    memory: Brain,
+    "git-diff": FileDiff,
+    "code-diff": Layout,
+    file: FileText,
+    terminal: Terminal
+  };
+
+  let strip = $state<HTMLDivElement>();
+
+  $effect(() => {
+    const index = tabs.findIndex((tab) => tab.id === activeTabId);
+    strip?.children[index]?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  });
 </script>
 
-<div class="workspace-tab-strip flex items-center gap-1 overflow-x-auto border-b border-gray-200 bg-gray-50 px-4 py-1.5 scrollbar-none">
+<div class="workspace-tab-strip flex items-stretch gap-1 overflow-x-auto px-2 sm:px-4 scrollbar-none" bind:this={strip}>
   {#each tabs as tab (tab.id)}
-    <button
-      class={`ui-animated-button ui-animated-button--soft flex items-center gap-2 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
-        activeTabId === tab.id
-          ? "border border-gray-200 bg-white text-gray-900 shadow-sm"
-          : "text-gray-500 hover:bg-gray-100/50 hover:text-gray-700"
-      }`}
-      onclick={() => onActivate(tab.id)}
-      type="button"
-    >
-      {#if tab.kind === "chat"}
-        <MessageSquare size={14} />
-      {:else if tab.kind === "tasks"}
-        <History size={14} />
-      {:else if tab.kind === "git"}
-        <GitBranch size={14} />
-      {:else if tab.kind === "settings"}
-        <Settings size={14} />
-      {:else if tab.kind === "computer"}
-        <Monitor size={14} />
-      {:else if tab.kind === "diagnostics"}
-        <Activity size={14} />
-      {:else if tab.kind === "memory"}
-        <Brain size={14} />
-      {:else if tab.kind === "git-diff"}
-        <FileDiff size={14} />
-      {:else if tab.kind === "code-diff"}
-        <Layout size={14} />
-      {:else if tab.kind === "file"}
-        <FileText size={14} />
-      {:else if tab.kind === "terminal"}
-        <Terminal size={14} />
-      {/if}
-      <span>{tab.label}</span>
+    {@const Icon = icons[tab.kind]}
+    <div class="tab" class:active={activeTabId === tab.id}>
+      <button
+        type="button"
+        class="tab-label"
+        aria-pressed={activeTabId === tab.id}
+        onclick={() => onActivate(tab.id)}
+        title={tab.label}
+      >
+        <Icon size={15} class="shrink-0" />
+        <span class="truncate">{tab.label}</span>
+      </button>
       {#if tab.id !== "chat"}
-        <span
-          aria-label={`Close ${tab.label}`}
-          class="ml-1 rounded p-0.5 transition-colors hover:bg-gray-200"
-          onclick={(event) => closeTab(event, tab)}
-          onkeydown={(event) => {
-            if (event.key !== "Enter" && event.key !== " ") {
-              return;
-            }
-            closeTab(event, tab);
-          }}
-          role="button"
-          tabindex="0"
+        <button
+          type="button"
+          class="tab-close"
+          aria-label={`${m.close()} ${tab.label}`}
+          title={m.close()}
+          onclick={() => void onClose(tab.id, tab.kind)}
         >
-          <X size={10} />
-        </span>
+          <X size={14} />
+        </button>
       {/if}
-    </button>
+    </div>
   {/each}
 </div>
+
+<style>
+  .workspace-tab-strip {
+    flex: none;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel-soft);
+  }
+
+  .tab, button {
+    display: flex;
+    align-items: center;
+  }
+
+  .tab {
+    flex: none;
+    max-width: min(16rem, 68vw);
+    color: var(--muted);
+  }
+
+  .tab.active {
+    background: var(--panel-strong);
+    box-shadow: inset 0 -2px var(--accent);
+    color: var(--ink-strong);
+  }
+
+  .tab-label {
+    min-width: 0;
+    height: 2.625rem;
+    gap: 0.5rem;
+    padding-inline: 0.75rem;
+    font-size: 0.8125rem;
+    font-weight: 550;
+  }
+
+  button:hover {
+    color: var(--ink-strong);
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .tab-close {
+    flex: none;
+    justify-content: center;
+    width: 1.875rem;
+    height: 1.875rem;
+    margin-right: 0.25rem;
+    border-radius: 0.5rem;
+  }
+
+  .tab-close:hover {
+    background: var(--line);
+  }
+</style>

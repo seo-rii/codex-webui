@@ -28,6 +28,7 @@
     ExternalLink,
     AlertCircle,
     FileText,
+    Folder,
     ListTodo,
     MessageSquare,
     Pin,
@@ -174,8 +175,8 @@
   const SESSION_DETAIL_CACHE_HEAD_START_MS = 50;
   const SESSION_LIST_VERSION_HINT_LIMIT = 240;
   const SESSION_DETAIL_VERSION_HINT_LIMIT = 5_000;
-  const transcriptTurnEstimatedHeight = 420;
-  const transcriptTurnGap = 48;
+  const transcriptTurnEstimatedHeight = 320;
+  const transcriptTurnGap = 24;
   const transcriptTurnOverscan = 1_200;
   const transcriptTurnMountLimit = 48;
 
@@ -593,7 +594,6 @@
     return {
       appTitle: m.app_title(),
       loginTitle: m.login_page_title(),
-      privateGateway: m.private_gateway(),
       loginLede: m.login_lede(),
       password: m.password(),
       signIn: m.sign_in(),
@@ -1800,7 +1800,7 @@
   let transcriptDockResizeObserver: ResizeObserver | null = null;
   let composerToolbarResizeObserver: ResizeObserver | null = null;
   let composerToolbarCompact = $state(true);
-  let transcriptDockReservePx = $state(196);
+  let transcriptDockReservePx = $state(152);
   let transcriptScrollGeneration = 0;
   let transcriptUserScrollIntentUntil = 0;
   let transcriptProgrammaticScrollUntil = 0;
@@ -12360,7 +12360,7 @@
     const nextHeight = Math.max(minHeight, Math.min(textarea.scrollHeight, maxHeight));
     textarea.style.height = `${nextHeight}px`;
     textarea.style.overflowY = textarea.scrollHeight > maxHeight ? "auto" : "hidden";
-    syncTranscriptDockReserve();
+    if (!transcriptDockResizeObserver) syncTranscriptDockReserve();
   }
 
   function syncTranscriptDockReserve() {
@@ -12369,9 +12369,8 @@
       return;
     }
 
-    const textareaHeight = composerTextareaElement?.offsetHeight ?? composerTextareaMinHeight;
-    const overlap = Math.max(0, textareaHeight - composerTextareaMinHeight);
-    const nextReserve = Math.max(152, Math.round(dock.offsetHeight - overlap));
+    // Reserve the full dock, including multiline drafts and attachments.
+    const nextReserve = dock.offsetHeight + 8;
 
     if (Math.abs(nextReserve - transcriptDockReservePx) <= 1) {
       return;
@@ -14130,7 +14129,7 @@
 
 {#if authenticated !== true}
   <div class="relative flex h-[100dvh] min-h-[100dvh] w-full overflow-hidden bg-[radial-gradient(circle_at_top,_rgba(251,191,36,0.18),_transparent_28%),linear-gradient(180deg,_#fffaf1_0%,_#ffffff_58%,_#f8fafc_100%)] text-gray-900">
-    <div class={`flex h-full w-full transition-all duration-300 ${authenticated === false ? "scale-[0.995] blur-md saturate-[0.9]" : ""}`}>
+    <div class="h-full w-full" class:hidden={authenticated === false} class:flex={authenticated !== false} aria-hidden="true">
       <aside class="hidden h-full w-[18.5rem] shrink-0 border-r border-white/70 bg-white/70 px-4 py-5 lg:flex lg:flex-col">
         <div class="mb-5 flex items-center justify-between gap-3">
           <div class="space-y-2">
@@ -14291,10 +14290,10 @@
   <aside
     class:hidden={!mobileSidebarOpen && isMobileLayout}
     class={[
-      "h-full border-r border-gray-200 transition-all duration-300",
+      "h-full",
       isMobileLayout
         ? "fixed inset-y-0 left-0 z-[130] w-[min(22rem,calc(100vw-1.5rem))] max-w-[calc(100vw-1.5rem)] shadow-2xl"
-        : "w-[22rem] min-w-[22rem] max-w-[24rem] flex-shrink-0"
+        : "w-[clamp(17rem,22vw,20rem)] shrink-0"
     ]}
   >
     <SessionSidebar
@@ -14569,11 +14568,11 @@
         <div class="h-full flex flex-col relative bg-white">
           <div
             bind:this={transcriptElement}
-            class="chat-transcript flex-1 overflow-y-auto pt-8 pb-8"
+            class="chat-transcript flex-1 overflow-y-auto pt-4 sm:pt-6"
             onscroll={handleTranscriptScroll}
-            style={`padding-bottom: calc(${transcriptDockReservePx}px + env(safe-area-inset-bottom));`}
+            style:padding-bottom={`${transcriptDockReservePx}px`}
           >
-            <div bind:this={transcriptContentElement} class="max-w-3xl mx-auto px-6 space-y-12">
+            <div bind:this={transcriptContentElement} class="mx-auto max-w-[52rem] space-y-6 px-3 sm:px-6">
               {#if loading || (loadingDetail && !conversation)}
                 <div class="space-y-6 animate-pulse mt-8">
                   <div class="h-4 bg-gray-100 rounded w-1/3"></div>
@@ -14583,6 +14582,18 @@
                   </div>
                 </div>
               {:else if conversation}
+                {#if !selectedSessionId && !conversation.thread.turns.length && !visibleOptimisticMessage && !sending}
+                  <div class="thread-intro flex flex-col items-center gap-3 px-3 text-center">
+                    <span class="codex-mark" aria-hidden="true"><Terminal size={24} strokeWidth={2.5} /></span>
+                    <h2 class="text-xl font-semibold tracking-tight sm:text-2xl">{m.new_thread_question()}</h2>
+                    {#if conversation.preferences.cwd}
+                      <span class="flex max-w-full items-center gap-1.5 text-sm text-gray-500" title={conversation.preferences.cwd}>
+                        <Folder size={15} class="shrink-0" />
+                        <span class="truncate">{baseName(conversation.preferences.cwd)}</span>
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
                 {#if conversation.goal}
                   <div class="goal-chip sticky top-3 z-[44] mb-6 flex min-w-0 items-center justify-between gap-2 rounded-2xl border border-amber-200/80 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
                     <div class="min-w-0 flex items-center gap-2">
@@ -14662,15 +14673,16 @@
                   </div>
                 {/if}
 
-                {#if !readOnlyRole}
+                {#if !readOnlyRole && selectedSessionId}
                   <div
-                    class="rounded-2xl border px-3 py-2 shadow-sm"
+                    class="rounded-xl border px-2 py-1"
                     style="border-color: var(--line); background: var(--panel-strong); color: var(--ink-strong);"
                   >
                     <div class="flex min-w-0 items-center justify-between gap-2">
                       <button
                         class="ui-animated-button ui-animated-button--soft flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-1.5 text-left text-xs font-bold"
                         style="color: var(--ink-strong);"
+                        aria-expanded={rollbackTargetsOpen}
                         onclick={() => void toggleRollbackTargetsPanel()}
                         type="button"
                       >
@@ -14765,7 +14777,7 @@
                     + (turn.id !== conversation.activeTurnId && conversation.livePlans[turn.id] ? 1 : 0)
                     + (turn.id !== conversation.activeTurnId && conversation.liveDiffs[turn.id] ? 1 : 0)}
                   <div
-                    class={`space-y-8 rounded-[1.75rem] px-3 py-3 transition-[background-color,box-shadow,border-color] duration-300 ${
+                    class={`space-y-4 rounded-2xl px-1 py-2 transition-colors sm:px-2 ${
                       sessionTurnSearchFocusedTurnId === turn.id
                         ? "border border-amber-200 bg-amber-50/50 shadow-[0_18px_40px_-32px_rgba(245,158,11,0.8)]"
                         : "border border-transparent"
@@ -14775,71 +14787,70 @@
                     use:measureTranscriptTurn={turn.id}
                   >
                     {#each turnModel.userItems as item (item.id)}
-                      <div class="flex flex-col items-end gap-2 max-w-[85%] ml-auto group/user-message">
-                        <div class="flex items-center gap-1 opacity-0 group-hover/user-message:opacity-100 transition-opacity">
-                          <button class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => void copyMessageText(getUserText(item))} title={ui.copyMessage} type="button"><Copy size={13} /></button>
-                          <button class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => editMessageText(getUserText(item))} title={ui.editInComposer} type="button"><Pencil size={13} /></button>
-                          <button class="p-1.5 rounded-lg text-gray-400 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("fork", { turnId: turn.id, messageText: getUserText(item) })} title={ui.branchIntoNewThread} type="button"><GitBranch size={13} /></button>
-                          <button class="p-1.5 rounded-lg text-gray-400 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("handoff", { turnId: turn.id, messageText: getUserText(item) })} title={ui.handoffToNewThread} type="button"><ArrowRightLeft size={13} /></button>
-                          <button class="p-1.5 rounded-lg text-gray-400 hover:text-red-700 hover:bg-red-50 transition-colors" onclick={() => void rollbackCurrentThreadToTurn(turn.id)} title={ui.rollbackToThisTurn} type="button"><RotateCcw size={13} /></button>
-                        </div>
-                        <div class="px-5 py-3 bg-gray-100 rounded-2xl text-gray-800 shadow-sm border border-gray-200/50">
+                      <div class="user-message ml-auto flex max-w-[94%] flex-col items-end gap-1 sm:max-w-[85%]">
+                        <div class="user-bubble">
                           <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)} text={getUserText(item)} />
                           {#if getUserAttachmentNames(item).length > 0}
                             <div class="mt-3 flex flex-wrap gap-2">
-                              {#each getUserAttachmentNames(item) as name}<span class="px-2 py-1 bg-white/80 rounded-lg border border-gray-200 text-[10px] font-bold text-gray-600 flex items-center gap-1.5"><FileText size={10} />{name}</span>{/each}
+                              {#each getUserAttachmentNames(item) as name, index (index)}<span class="px-2 py-1 bg-white/80 rounded-lg border border-gray-200 text-[10px] font-bold text-gray-600 flex items-center gap-1.5"><FileText size={10} />{name}</span>{/each}
                             </div>
                           {/if}
                         </div>
-                        {@render renderMessageTimestamp(turn.startedAt, ui.userMessageTimestamp, "right")}
+                        <div class="message-footer justify-end">
+                          <div class="message-actions">
+                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => void copyMessageText(getUserText(item))} title={ui.copyMessage} type="button"><Copy size={14} /></button>
+                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => editMessageText(getUserText(item))} title={ui.editInComposer} type="button"><Pencil size={14} /></button>
+                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("fork", { turnId: turn.id, messageText: getUserText(item) })} title={ui.branchIntoNewThread} type="button"><GitBranch size={14} /></button>
+                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-amber-700 hover:bg-amber-50 transition-colors" onclick={() => void forkCurrentThread("handoff", { turnId: turn.id, messageText: getUserText(item) })} title={ui.handoffToNewThread} type="button"><ArrowRightLeft size={14} /></button>
+                            <button class="p-1.5 rounded-lg text-gray-500 hover:text-red-700 hover:bg-red-50 transition-colors" onclick={() => void rollbackCurrentThreadToTurn(turn.id)} title={ui.rollbackToThisTurn} type="button"><RotateCcw size={14} /></button>
+                          </div>
+                          {@render renderMessageTimestamp(turn.startedAt, ui.userMessageTimestamp)}
+                        </div>
                       </div>
                     {/each}
 
                     {#if optimisticAnchorTurnId === turn.id && visibleOptimisticMessage}
-                      <div class="flex flex-col items-end gap-3 max-w-[85%] ml-auto opacity-70">
-                        <div class="px-5 py-3 bg-gray-100 rounded-2xl text-gray-800 shadow-sm border border-gray-200/50">
+                      <div class="ml-auto flex max-w-[94%] flex-col items-end gap-2 opacity-70 sm:max-w-[85%]">
+                        <div class="user-bubble">
                           <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} text={visibleOptimisticMessage.prompt} />
                         </div>
-                        {@render renderMessageTimestamp(visibleOptimisticMessage.createdAt, ui.userMessageTimestamp, "right")}
+                        {@render renderMessageTimestamp(visibleOptimisticMessage.createdAt, ui.userMessageTimestamp)}
                       </div>
                     {/if}
 
-                    <div class="flex gap-4">
-                      <div class="flex-shrink-0 w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shadow-sm mt-1"><Bot size={18} /></div>
-                      <div class="flex-1 min-w-0 space-y-6">
-                        {#if collapsedProgressCount > 0}
-                          <div class="turn-card-shell border border-gray-100 rounded-xl bg-gray-50/50 overflow-hidden">
-                            <button
-                              class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-4 py-3 hover:bg-gray-100/50 transition-colors"
-                              data-sticky-level="0"
-                              aria-expanded={isTurnLogExpanded(turn.id)}
-                              onclick={() => void toggleTurnLogs(turn.id)}
-                            >
-                              <div class="flex items-center gap-3">
-                                <div class="p-1.5 bg-white border border-gray-200 rounded-lg text-gray-400"><History size={14} /></div>
-                                <span class="text-xs font-bold text-gray-600 tracking-tight uppercase">{m.work_steps_count({ count: String(collapsedProgressCount) })}</span>
-                              </div>
-                              <ChevronDown size={14} class="text-gray-400 {isTurnLogExpanded(turn.id) ? 'rotate-180' : ''} transition-transform" />
-                            </button>
-                            {#if isTurnLogExpanded(turn.id)}
-                              <div class="turn-card-expand p-4 pt-0 space-y-4 bg-white/50 border-t border-gray-100" transition:slide|local={{ duration: 220 }}>
-                                {#if isTurnLoading(turn.id)}<div class="py-4 flex items-center justify-center gap-2 text-xs text-gray-400"><RefreshCw size={12} class="animate-spin" />{m.loading()}</div>
-                                {:else if getTurnLoadError(turn.id)}<div class="p-3 bg-red-50 text-red-600 rounded-xl text-xs">{getTurnLoadError(turn.id)} <button class="ml-2 font-bold underline" onclick={() => void loadTurnDetails(turn.id)} type="button">{m.load_details()}</button></div>
-                                {:else}
-                                  {@const collapsedEntries = getRenderableTurnEntries(turnModel.collapsedItems)}
-                                  {@const hiddenCollapsedEntryCount = getHiddenTurnEntryCount(turn.id, collapsedEntries)}
-                                  {@const visibleCollapsedEntries = getVisibleTurnEntries(turn.id, collapsedEntries)}
-                                  {@render renderHiddenTurnEntriesControl(turn.id, hiddenCollapsedEntryCount, collapsedEntries)}
-                                  {#each visibleCollapsedEntries as entry (entry.key)}{@render renderTurnEntry(turn.id, entry, 1)}{/each}
-                                {/if}
-                              </div>
+                    {#if collapsedProgressCount > 0 || turnModel.finalAgentItem}
+                      <div class="reply min-w-0 space-y-3">
+                        <div class="turn-card-shell">
+                          <div class="reply-heading" class:turn-card-header={isTurnLogExpanded(turn.id)} data-sticky-level="0">
+                            <span class="codex-mark" aria-hidden="true"><Terminal size={15} strokeWidth={2.5} /></span>
+                            <span class="font-semibold">Codex</span>
+                            {#if collapsedProgressCount > 0}
+                              <button
+                                class="work-toggle"
+                                aria-expanded={isTurnLogExpanded(turn.id)}
+                                onclick={() => void toggleTurnLogs(turn.id)}
+                                type="button"
+                              >
+                                <History size={14} />
+                                <span>{collapsedProgressCount === 1 ? m.work_step_single() : m.work_steps_count({ count: String(collapsedProgressCount) })}</span>
+                                <ChevronDown size={14} class={isTurnLogExpanded(turn.id) ? "rotate-180" : ""} />
+                              </button>
                             {/if}
                           </div>
-                        {/if}
-                        {#if turnModel.finalAgentItem}
-                          {@render renderTurnItem(turn.id, turnModel.finalAgentItem, 0)}
-                          {@render renderMessageTimestamp(turn.completedAt, ui.agentReplyTimestamp, "left")}
-                        {/if}
+                          {#if collapsedProgressCount > 0 && isTurnLogExpanded(turn.id) && (turnModel.collapsedItems.length || turn.hiddenItemCount)}
+                            <div class="turn-card-expand work-log space-y-3" transition:slide|local={{ duration: 160 }}>
+                              {#if isTurnLoading(turn.id)}<div class="py-4 flex items-center justify-center gap-2 text-xs text-gray-400"><RefreshCw size={12} class="animate-spin" />{m.loading()}</div>
+                              {:else if getTurnLoadError(turn.id)}<div class="p-3 bg-red-50 text-red-600 rounded-xl text-xs">{getTurnLoadError(turn.id)} <button class="ml-2 font-bold underline" onclick={() => void loadTurnDetails(turn.id)} type="button">{m.load_details()}</button></div>
+                              {:else}
+                                {@const collapsedEntries = getRenderableTurnEntries(turnModel.collapsedItems)}
+                                {@const hiddenCollapsedEntryCount = getHiddenTurnEntryCount(turn.id, collapsedEntries)}
+                                {@const visibleCollapsedEntries = getVisibleTurnEntries(turn.id, collapsedEntries)}
+                                {@render renderHiddenTurnEntriesControl(turn.id, hiddenCollapsedEntryCount, collapsedEntries)}
+                                {#each visibleCollapsedEntries as entry (entry.key)}{@render renderTurnEntry(turn.id, entry, 1)}{/each}
+                              {/if}
+                            </div>
+                          {/if}
+                        </div>
 
                         {#if isTurnLogExpanded(turn.id) && conversation.livePlans[turn.id] && turn.id !== conversation.activeTurnId}
                           <div class="turn-card-shell w-full min-w-0 border border-amber-100 rounded-xl bg-amber-50/30 overflow-hidden">
@@ -14880,7 +14891,7 @@
                                 </div>
                                 {#if parseAggregatedDiffViews(conversation.liveDiffs[turn.id]).length > 0}
                                   <div class="border-t border-gray-200 bg-white">
-                                    {#each parseAggregatedDiffViews(conversation.liveDiffs[turn.id]) as change}
+                                    {#each parseAggregatedDiffViews(conversation.liveDiffs[turn.id]) as change, index (`${index}:${change.path}`)}
                                       <div class="border-b border-gray-100 last:border-b-0">
                                         <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-gray-50 transition-colors" data-sticky-level="1" onclick={() => toggleFileChangeEntry(turn.id, `live-diff:${turn.id}`, change)} type="button">
                                           <div class="min-w-0">
@@ -14908,8 +14919,18 @@
                             {/if}
                           </div>
                         {/if}
+                        {#if turnModel.finalAgentItem}
+                          {@const reply = turnModel.finalAgentItem}
+                          <div class="final-reply" data-testid="final-reply">
+                            {@render renderTurnItem(turn.id, reply, 0)}
+                            <div class="message-footer mt-1">
+                              {@render renderMessageTimestamp(turn.completedAt, ui.agentReplyTimestamp)}
+                              {@render replyCopyButton(reply)}
+                            </div>
+                          </div>
+                        {/if}
                       </div>
-                    </div>
+                    {/if}
                   </div>
                 {/each}
                   {#if transcriptTurnWindow.bottomSpacer > 0}
@@ -14918,8 +14939,8 @@
                 </div>
 
                 {#if standaloneOptimisticMessage}
-                  <div class="flex flex-col items-end gap-3 max-w-[85%] ml-auto opacity-70">
-                    <div class="px-5 py-3 bg-gray-100 rounded-2xl text-gray-800 shadow-sm border border-gray-200/50">
+                  <div class="ml-auto flex max-w-[94%] flex-col items-end gap-2 opacity-70 sm:max-w-[85%]">
+                    <div class="user-bubble">
                       <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} text={standaloneOptimisticMessage.prompt} />
                     </div>
                   </div>
@@ -14951,13 +14972,13 @@
                             </div>
                           {:else if request.method === "item/tool/requestUserInput"}
                             <div class="space-y-4">
-                              {#each Array.isArray(request.params.questions) ? request.params.questions : [] as question}
+                              {#each Array.isArray(request.params.questions) ? request.params.questions : [] as question (question.id)}
                                 <div class="space-y-2">
                                   <div class="block text-xs font-bold text-gray-500 uppercase tracking-wider">{String(question.header ?? ui.inputRequired)}</div>
                                   <p class="text-sm font-medium text-gray-900">{String(question.question ?? "")}</p>
                                   {#if Array.isArray(question.options)}
                                     <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-                                      {#each question.options as option}
+                                      {#each question.options as option, index (index)}
                                         <button class="flex flex-col p-3 rounded-xl border transition-all text-left {requestAnswers[request.id]?.[String(question.id)] === String(option.label) ? 'bg-amber-50 border-amber-500 ring-1 ring-amber-500/20' : 'bg-white border-gray-200 hover:border-amber-300'}" onclick={() => setRequestAnswer(request.id, String(question.id), String(option.label))}>
                                           <span class="text-sm font-bold text-gray-900">{String(option.label)}</span>
                                           <span class="text-[10px] text-gray-500 mt-1">{String(option.description ?? "")}</span>
@@ -15021,7 +15042,7 @@
           </div>
 
           <!-- Bottom Area -->
-          <div bind:this={transcriptDockElement} class="transcript-dock pointer-events-none absolute inset-x-0 bottom-0 z-[82] px-6 pb-6 pt-4">
+          <div bind:this={transcriptDockElement} class="transcript-dock pointer-events-none absolute inset-x-0 bottom-0 z-[82] px-3 pt-3 sm:px-6">
             {#if showComposerSyncPill}
               <div class="pointer-events-none absolute inset-x-0 top-0 flex justify-center px-6">
                 <div class="-translate-y-[calc(100%+0.5rem)]">
@@ -15032,7 +15053,7 @@
                 </div>
               </div>
             {/if}
-            <div class="pointer-events-auto max-w-3xl mx-auto w-full space-y-4">
+            <div class="pointer-events-auto mx-auto w-full max-w-[49rem] space-y-3">
               {#if pendingSteerResume && selectedSessionBindingMatches(pendingSteerResume.sessionId, pendingSteerResume.profileId)}
                 <div class="p-4 bg-amber-600 text-white rounded-2xl shadow-xl flex flex-col md:flex-row items-center gap-4 animate-in slide-in-from-bottom-8 duration-500">
                   <div class="flex-1"><p class="text-sm font-bold flex items-center gap-2"><Clock size={16} /> {ui.savedDraftFound}</p><p class="text-xs opacity-90 mt-0.5">{ui.resumeSavedSteeringPrompt}</p></div>
@@ -15121,7 +15142,7 @@
                                       ></textarea>
                                       {#if item.attachmentNames.length > 0}
                                         <div class="flex flex-wrap gap-1">
-                                          {#each item.attachmentNames as attachmentName}
+                                          {#each item.attachmentNames as attachmentName, index (index)}
                                             <span class="rounded-full border border-gray-200 bg-white px-1.75 py-0.5 text-[10px] text-gray-500">{attachmentName}</span>
                                           {/each}
                                         </div>
@@ -15296,7 +15317,7 @@
                                   {/if}
                                   {#if task.states.length > 0}
                                     <div class="mt-1.5 flex flex-wrap gap-1">
-                                      {#each task.states.slice(0, 2) as [name, state]}
+                                      {#each task.states.slice(0, 2) as [name, state] (name)}
                                         <span class="rounded-full bg-gray-100 px-1.5 py-0.5 text-[9px] font-medium text-gray-500">
                                           {name}: {state.status ?? "running"}
                                         </span>
@@ -15410,8 +15431,8 @@
                     {/if}
                   </div>
                 {/if}
-                <form bind:this={composerPanelElement} class="composer-panel bg-white/95 border-2 border-gray-200 rounded-2xl shadow-2xl overflow-hidden transition-all duration-200 focus-within:-translate-y-0.5 focus-within:border-amber-400/70 focus-within:bg-white focus-within:shadow-[0_24px_60px_-34px_rgba(245,158,11,0.65)]" onsubmit={(event) => { event.preventDefault(); void submitComposer(); }}>
-                  <textarea bind:this={composerTextareaElement} bind:value={draft} class="composer-textarea w-full min-h-[3rem] overflow-y-hidden border-none bg-transparent px-4 py-3 pr-12 text-sm leading-6 text-gray-800 placeholder-gray-400 outline-none transition-colors duration-150 focus:outline-none focus:ring-0 focus:placeholder:text-amber-500/70 resize-none sm:min-h-[3.25rem]" oninput={handleComposerInput} onkeydown={handleComposerKeydown} placeholder={composerQueueModeActive ? ui.queueFollowUpPlaceholder : ui.askCodex} readonly={readOnlyRole} rows="1"></textarea>
+                <form bind:this={composerPanelElement} class="composer-panel overflow-hidden" onsubmit={(event) => { event.preventDefault(); void submitComposer(); }}>
+                  <textarea bind:this={composerTextareaElement} bind:value={draft} class="composer-textarea block w-full resize-none overflow-y-hidden border-none bg-transparent px-4 py-3 text-base leading-6 text-gray-800 placeholder-gray-400 outline-none focus:ring-0 sm:text-[15px]" aria-label={composerQueueModeActive ? ui.queueFollowUpPlaceholder : ui.askCodex} oninput={handleComposerInput} onkeydown={handleComposerKeydown} placeholder={composerQueueModeActive ? ui.queueFollowUpPlaceholder : ui.askCodex} readonly={readOnlyRole} rows="1"></textarea>
                   
                   {#if draftAttachments.length > 0}
                     <div class="flex flex-wrap gap-1.5 px-3.5 pb-1.5">
@@ -15419,15 +15440,15 @@
                     </div>
                   {/if}
 
-                  <div bind:this={composerToolbarElement} class={`composer-toolbar flex items-center gap-1.5 border-t border-gray-100 bg-gray-50/80 px-2.5 py-2 transition-colors duration-200 group-focus-within:border-amber-100 group-focus-within:bg-[linear-gradient(180deg,rgba(255,251,235,0.9),rgba(255,255,255,0.98))] sm:px-3 sm:py-2.5 ${composerToolbarCompact ? "flex-wrap" : "flex-nowrap"}`}>
+                  <div bind:this={composerToolbarElement} class={`composer-toolbar flex items-center gap-1.5 px-2 pb-2 sm:px-2.5 sm:pb-2.5 ${composerToolbarCompact ? "flex-wrap" : "flex-nowrap"}`}>
                     <div class={`flex min-w-0 items-center gap-1.25 sm:gap-1.5 ${composerToolbarCompact ? "basis-full flex-1" : "flex-1"}`}>
                       <input bind:this={filePickerElement} disabled={readOnlyRole || uploading} hidden multiple onchange={(event) => void uploadFiles((event.currentTarget as HTMLInputElement).files)} type="file" />
-                      <button class="ui-animated-button ui-animated-button--icon inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg p-0 text-gray-400 transition-all hover:bg-amber-50 hover:text-amber-600 group-focus-within:bg-white/90 group-focus-within:text-amber-700 disabled:cursor-not-allowed disabled:opacity-50 sm:h-8 sm:w-8" disabled={readOnlyRole || uploading} onclick={promptAttachmentPicker} title={ui.addAttachments} type="button">{#if uploading}<RefreshCw size={15} class="animate-spin" />{:else}<Paperclip size={15} />{/if}</button>
+                      <button class="ui-animated-button ui-animated-button--icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-gray-500 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50" aria-label={ui.addAttachments} disabled={readOnlyRole || uploading} onclick={promptAttachmentPicker} title={ui.addAttachments} type="button">{#if uploading}<RefreshCw size={15} class="animate-spin" />{:else}<Paperclip size={17} />{/if}</button>
                       {#if conversation}
                         <div class="mx-0.5 hidden h-4 w-px bg-gray-200 sm:block"></div>
                         <button
                           bind:this={composerSettingsTriggerElement}
-                          class={`composer-compact-trigger ui-animated-button ui-animated-button--soft flex h-7 min-w-0 max-w-[10rem] items-center gap-1.25 rounded-lg border px-2 text-[10px] font-bold transition-all group-focus-within:border-amber-100 group-focus-within:bg-white/90 group-focus-within:text-gray-700 sm:h-8 sm:max-w-[12.5rem] sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
+                          class={`composer-compact-trigger ui-animated-button ui-animated-button--soft flex h-9 min-w-0 max-w-[10rem] items-center gap-1.25 rounded-lg border px-2 text-[10px] font-bold transition-all group-focus-within:border-amber-100 group-focus-within:bg-white/90 group-focus-within:text-gray-700 sm:h-8 sm:max-w-[12.5rem] sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
                             composerSettingsOpen && composerSettingsAnchor === "session"
                               ? "border-amber-200 bg-white text-gray-900 shadow-sm"
                               : "border-transparent text-gray-500 hover:border-gray-200 hover:bg-white hover:text-gray-900"
@@ -15466,7 +15487,7 @@
                         </button>
                         <button
                           bind:this={composerSecurityTriggerElement}
-                          class={`composer-compact-trigger ui-animated-button ui-animated-button--soft flex h-7 shrink-0 items-center gap-1.25 rounded-lg border px-2 text-[10px] font-bold transition-all group-focus-within:border-amber-100 group-focus-within:bg-white/90 group-focus-within:text-gray-700 sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
+                          class={`composer-compact-trigger ui-animated-button ui-animated-button--soft flex h-9 shrink-0 items-center gap-1.25 rounded-lg border px-2 text-[10px] font-bold transition-all group-focus-within:border-amber-100 group-focus-within:bg-white/90 group-focus-within:text-gray-700 sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px] ${
                             composerSettingsOpen && composerSettingsTab === "security"
                               ? "border-sky-200 bg-white text-sky-800 shadow-sm"
                               : "border-transparent text-gray-500 hover:border-gray-200 hover:bg-white hover:text-gray-900"
@@ -15494,7 +15515,7 @@
                         <button class="ui-animated-button ui-animated-button--soft inline-flex h-7 items-center justify-center rounded-lg px-2.5 text-[10px] font-bold text-red-600 transition-all hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 sm:h-8 sm:px-3 sm:text-[11px]" disabled={readOnlyRole} onclick={interruptTurn} type="button">{ui.stop}</button>
                         <button class="ui-animated-button ui-animated-button--soft inline-flex h-7 items-center justify-center rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[10px] font-bold text-amber-700 transition-all hover:bg-amber-100 disabled:opacity-50 sm:h-8 sm:px-3 sm:text-[11px]" disabled={readOnlyRole || sending || (!draft.trim() && draftAttachments.length === 0)} onclick={steerTurn} type="button">{ui.steer}</button>
                       {/if}
-                      <button class="surface-contrast-button ui-animated-button ui-animated-button--strong inline-flex h-7 items-center justify-center rounded-lg bg-gray-900 px-3 text-[10px] font-bold text-white shadow-lg shadow-gray-200 transition-all hover:bg-gray-800 disabled:opacity-50 disabled:shadow-none active:scale-[0.98] sm:h-8 sm:px-4 sm:text-[11px]" disabled={composerPrimaryActionDisabled} onclick={() => void submitComposer()} type="button"><div class="flex items-center gap-1.25 sm:gap-1.5"><span>{composerQueueModeActive ? ui.queue : ui.send}</span><Send size={13} /></div></button>
+                      <button class="surface-contrast-button inline-flex h-9 items-center justify-center rounded-xl bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 sm:px-4" disabled={composerPrimaryActionDisabled} onclick={() => void submitComposer()} type="button"><div class="flex items-center gap-1.25 sm:gap-1.5"><span>{composerQueueModeActive ? ui.queue : ui.send}</span><Send size={13} /></div></button>
                     </div>
                   </div>
                 </form>
@@ -16614,10 +16635,22 @@
     overflow-anchor: none;
   }
 
+  .thread-intro {
+    padding-top: clamp(2rem, 25dvh, 16rem);
+    color: var(--ink-strong);
+  }
+
+  .thread-intro .codex-mark {
+    width: 2.75rem;
+    height: 2.75rem;
+    border-radius: 0.875rem;
+  }
+
   .transcript-dock {
     position: absolute;
     inset-inline: 0;
     bottom: 0;
+    padding-bottom: max(env(safe-area-inset-bottom), clamp(0.75rem, 2vw, 1.5rem));
     background: linear-gradient(
       180deg,
       rgba(255, 255, 255, 0) 0%,
@@ -16628,7 +16661,25 @@
   }
 
   .composer-panel {
-    backdrop-filter: blur(18px);
+    border: 1px solid color-mix(in srgb, var(--line) 84%, var(--muted));
+    border-radius: 1.25rem;
+    background: var(--panel-strong);
+    box-shadow: 0 6px 24px -12px var(--shadow-color), 0 1px 3px -2px var(--shadow-color);
+    transition: border-color 150ms, box-shadow 150ms;
+  }
+
+  .composer-panel:focus-within {
+    border-color: color-mix(in srgb, var(--accent) 70%, var(--line));
+    box-shadow: 0 0 0 3px var(--accent-soft), 0 6px 24px -12px var(--shadow-color);
+  }
+
+  .composer-compact-trigger {
+    font-size: 0.75rem;
+    font-weight: 550;
+  }
+
+  .composer-textarea::placeholder {
+    color: var(--muted);
   }
 
   .ui-scrim {
@@ -16922,27 +16973,6 @@
     background-color: rgba(71, 85, 105, 0.98) !important;
   }
 
-  :global(:root[data-theme="dark"]) .composer-panel {
-    background: linear-gradient(180deg, rgba(17, 24, 39, 0.96), rgba(11, 18, 32, 0.985)) !important;
-    border-color: rgba(71, 85, 105, 0.58) !important;
-    box-shadow: 0 30px 72px -38px rgba(2, 6, 23, 0.88) !important;
-  }
-
-  :global(:root[data-theme="dark"]) .composer-panel:focus-within {
-    background: linear-gradient(180deg, rgba(17, 24, 39, 0.98), rgba(11, 18, 32, 1)) !important;
-    border-color: rgba(245, 158, 11, 0.45) !important;
-    box-shadow: 0 30px 72px -36px rgba(245, 158, 11, 0.28) !important;
-  }
-
-  :global(:root[data-theme="dark"]) .composer-textarea {
-    color: #f8fafc !important;
-  }
-
-  :global(:root[data-theme="dark"]) .composer-toolbar {
-    border-color: rgba(71, 85, 105, 0.42) !important;
-    background: linear-gradient(180deg, rgba(17, 24, 39, 0.9), rgba(11, 18, 32, 0.97)) !important;
-  }
-
   :global(:root[data-theme="dark"]) .composer-compact-trigger {
     color: #cbd5e1 !important;
   }
@@ -17188,33 +17218,111 @@
     color: #fbbf24 !important;
   }
 
-  .message-timestamp {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
+  .user-bubble {
     max-width: 100%;
-    color: color-mix(in srgb, var(--muted) 86%, transparent);
-    font-size: 0.65rem;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    line-height: 1;
+    padding: 0.75rem 1rem;
+    border-radius: 1.125rem 1.125rem 0.375rem 1.125rem;
+    background: color-mix(in srgb, var(--line) 55%, var(--panel-soft));
+    overflow-wrap: anywhere;
+  }
+
+  .reply-heading, .message-footer, .message-actions, .work-toggle {
+    display: flex;
+    align-items: center;
+  }
+
+  .reply-heading {
+    min-height: 2rem;
+    gap: 0.5rem;
+    background: var(--panel-strong);
+    color: var(--ink-strong);
+    font-size: 0.875rem;
+    box-shadow: none;
+  }
+
+  .reply-heading.turn-card-header {
+    top: 0;
+    padding-block: 0.375rem;
+    backdrop-filter: none;
+    box-shadow: 0 1px var(--line);
+  }
+
+  .reply-heading .codex-mark {
+    width: 1.5rem;
+    height: 1.5rem;
+    border-radius: 0.5rem;
+  }
+
+  .work-toggle {
+    min-height: 2rem;
+    gap: 0.375rem;
+    margin-left: 0.25rem;
+    padding: 0.25rem 0.625rem;
+    border-radius: 0.625rem;
+    background: var(--panel-soft);
+    color: var(--muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+
+  .work-toggle:hover, .work-toggle[aria-expanded="true"] {
+    background: var(--accent-soft);
+    color: var(--ink-strong);
+  }
+
+  .work-log {
+    margin-top: 0.625rem;
+    margin-left: 0.6875rem;
+    padding: 0.25rem 0 0.625rem clamp(0.625rem, 2vw, 1.25rem);
+    border-left: 2px solid var(--line);
+  }
+
+  .final-reply {
+    overflow-wrap: anywhere;
+  }
+
+  .message-footer {
+    flex-wrap: wrap;
+    gap: 0.25rem 0.625rem;
+    color: var(--muted);
+  }
+
+  .message-timestamp {
+    font-size: 0.6875rem;
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
 
-  .message-timestamp--right {
-    justify-content: flex-end;
-    align-self: flex-end;
-    padding-right: 0.35rem;
+  .message-actions button, .reply-copy {
+    display: grid;
+    place-items: center;
+    width: 1.875rem;
+    height: 1.875rem;
+    border-radius: 0.5rem;
+    color: var(--muted);
   }
 
-  .message-timestamp--left {
-    justify-content: flex-start;
-    align-self: flex-start;
-    padding-left: 0.15rem;
+  .reply-copy:hover {
+    background: var(--panel-soft);
+    color: var(--ink-strong);
   }
 
-  :global(:root[data-theme="dark"]) .message-timestamp {
-    color: color-mix(in srgb, var(--muted) 92%, white 4%);
+  @media (hover: hover) and (pointer: fine) {
+    .message-actions {
+      opacity: 0;
+      transition: opacity 120ms;
+    }
+
+    .user-message:is(:hover, :focus-within) .message-actions {
+      opacity: 1;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .message-actions button, .reply-copy {
+      width: 2.125rem;
+      height: 2.125rem;
+    }
   }
 
   :global(:root[data-theme="dark"]) .large-output-preview pre {
@@ -17311,15 +17419,15 @@
   </div>
 {/snippet}
 
-{#snippet renderMessageTimestamp(value: number | null | undefined, label: string, align: "left" | "right")}
+{#snippet renderMessageTimestamp(value: number | null | undefined, label: string)}
   {@const timestamp = formatTurnTimestamp(value)}
   {#if timestamp}
     <time
-      class={`message-timestamp message-timestamp--${align}`}
+      class="message-timestamp"
       datetime={turnTimestampIso(value)}
       title={`${label} · ${formatTurnTimestamp(value, true)}`}
     >
-      <span>{label}</span>
+      <span class="sr-only">{label}</span>
       <span>{timestamp}</span>
     </time>
   {/if}
@@ -17369,7 +17477,7 @@
           {#each results as result, index (`${item.id}:result:${result.url || result.title || index}`)}
             <li class="rounded-xl bg-gray-50 px-3 py-2 dark:bg-white/5">
               {#if result.url}
-                <a class="block truncate text-xs font-semibold text-blue-700 hover:underline dark:text-blue-300" href={result.url} target="_blank" rel="noreferrer">{result.title || result.url}</a>
+                <a class="block truncate text-xs font-semibold text-blue-700 hover:underline dark:text-blue-300" href={result.url} target="_blank" rel="external noreferrer">{result.title || result.url}</a>
               {:else}
                 <p class="truncate text-xs font-semibold text-gray-800 dark:text-gray-100">{result.title}</p>
               {/if}
@@ -17387,7 +17495,7 @@
         <div class="mt-2 flex flex-wrap gap-1.5">
           {#each sources as source, index (`${item.id}:source:${source.url || source.title || index}`)}
             {#if source.url}
-              <a class="max-w-full truncate rounded-full border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:border-blue-200 hover:text-blue-700 dark:border-white/10 dark:bg-white/5 dark:text-gray-200 dark:hover:border-blue-300/40 dark:hover:text-blue-300" href={source.url} target="_blank" rel="noreferrer">{source.title || source.url}</a>
+              <a class="max-w-full truncate rounded-full border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:border-blue-200 hover:text-blue-700 dark:border-white/10 dark:bg-white/5 dark:text-gray-200 dark:hover:border-blue-300/40 dark:hover:text-blue-300" href={source.url} target="_blank" rel="external noreferrer">{source.title || source.url}</a>
             {:else}
               <span class="max-w-full truncate rounded-full border border-gray-200 bg-gray-50 px-2.5 py-1 text-[11px] font-medium text-gray-700 dark:border-white/10 dark:bg-white/5 dark:text-gray-200">{source.title || source.snippet}</span>
             {/if}
@@ -17455,14 +17563,31 @@
   </div>
 {/snippet}
 
+{#snippet replyCopyButton(item: CodexItem)}
+  <button
+    class="reply-copy"
+    aria-label={ui.copyReply}
+    title={ui.copyReply}
+    onclick={() => void copyMessageText(String(item.text ?? ""))}
+    type="button"
+  >
+    <Copy size={14} />
+  </button>
+{/snippet}
+
 {#snippet renderTurnItem(turnId: string, item: CodexItem, stickyLevel = 0)}
   {#if item.type === "agentMessage"}
-    <div class="space-y-2 group/agent-message">
-      <div class="flex justify-end opacity-0 group-hover/agent-message:opacity-100 transition-opacity">
-        <button class="p-1.5 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition-colors" onclick={() => void copyMessageText(String(item.text ?? ""))} title={ui.copyReply} type="button"><Copy size={13} /></button>
-      </div>
-      <div class="prose prose-sm max-w-none text-gray-800 leading-relaxed animate-in fade-in slide-in-from-left-2 duration-700"><MarkdownMessage expandLabel={ui.showFullMessage} maxInitialChars={largeMarkdownInitialChars} on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)} text={String(item.text ?? "")} /></div>
+    <div class="prose prose-sm max-w-none text-gray-800 leading-relaxed">
+      <MarkdownMessage
+        expandLabel={ui.showFullMessage}
+        maxInitialChars={largeMarkdownInitialChars}
+        on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)}
+        text={String(item.text ?? "")}
+      />
     </div>
+    {#if stickyLevel > 0}
+      {@render replyCopyButton(item)}
+    {/if}
   {:else if item.type === "imageGeneration"}
     {@const imageSrc = getImageGenerationSource(item)}
     {@const imagePrompt = getImageGenerationPrompt(item)}
@@ -17487,6 +17612,7 @@
             <a
               class="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-[10px] font-bold text-gray-700 transition-colors hover:bg-gray-50"
               download={getImageGenerationDownloadName(item)}
+              rel="external"
               href={imageSrc}
             >
               <Download size={12} />
@@ -17673,7 +17799,7 @@
             {/if}
           {:else if getItemDetailError(turnId, item.id)}<div class="p-4 bg-red-50 text-red-600 text-xs border-t border-red-100">{getItemDetailError(turnId, item.id)} <button class="ml-2 font-bold underline" onclick={() => void loadItemDetail(turnId, item.id, true)} type="button">{m.load_details()}</button></div>
           {:else if item.type === "fileChange" && getFileChangeViews(item).length > 0}
-            <div class="p-0 space-y-0">{#each getFileChangeViews(item) as change}<div class="border-b border-gray-100 last:border-0"><button class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-4 py-1.75 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel + 1} onclick={() => toggleFileChangeEntry(turnId, item.id, change)}><div class="flex items-center gap-2"><span class="text-[10px] font-mono font-bold text-gray-600">{change.path}</span><span class="px-1.5 py-0.5 bg-gray-100 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{change.kind}</span></div><ChevronDown size={12} class="text-gray-300 {isFileChangeEntryExpanded(turnId, item.id, change) ? 'rotate-180' : ''} transition-transform" /></button>{#if isFileChangeEntryExpanded(turnId, item.id, change)}<div class="turn-card-expand bg-gray-50 p-0 border-t border-gray-100" transition:slide|local={{ duration: 180 }}>{#if change.renderable}<LazyMonacoDiffEditor fallbackText={change.diff} height={400} modified={change.modified} original={change.original} path={change.path} />{:else}<pre class="p-3 text-[10px] font-mono text-gray-600 overflow-x-auto">{change.diff}</pre>{/if}</div>{/if}</div>{/each}</div>
+            <div class="p-0 space-y-0">{#each getFileChangeViews(item) as change, index (`${index}:${change.path}`)}<div class="border-b border-gray-100 last:border-0"><button class="turn-card-header turn-card-header--neutral w-full flex items-center justify-between px-4 py-1.75 hover:bg-gray-50 transition-colors" data-sticky-level={stickyLevel + 1} onclick={() => toggleFileChangeEntry(turnId, item.id, change)}><div class="flex items-center gap-2"><span class="text-[10px] font-mono font-bold text-gray-600">{change.path}</span><span class="px-1.5 py-0.5 bg-gray-100 text-[9px] font-bold text-gray-400 rounded uppercase tracking-tighter">{change.kind}</span></div><ChevronDown size={12} class="text-gray-300 {isFileChangeEntryExpanded(turnId, item.id, change) ? 'rotate-180' : ''} transition-transform" /></button>{#if isFileChangeEntryExpanded(turnId, item.id, change)}<div class="turn-card-expand bg-gray-50 p-0 border-t border-gray-100" transition:slide|local={{ duration: 180 }}>{#if change.renderable}<LazyMonacoDiffEditor fallbackText={change.diff} height={400} modified={change.modified} original={change.original} path={change.path} />{:else}<pre class="p-3 text-[10px] font-mono text-gray-600 overflow-x-auto">{change.diff}</pre>{/if}</div>{/if}</div>{/each}</div>
           {:else if item.type === "dynamicToolCall" && (getDynamicToolTextItems(item).length > 0 || getDynamicToolImageUrls(item).length > 0)}
             <div class="space-y-3 p-3">
               {#each getDynamicToolTextItems(item) as text, index (`${item.id}:text:${index}`)}

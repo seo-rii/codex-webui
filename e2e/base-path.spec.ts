@@ -244,6 +244,20 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
     await expect(latest.locator(".turn-card-expand").getByText(answer)).toHaveCount(0);
     await history.click();
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();
+    await expect(latest.getByTestId("final-reply")).toContainText(answer);
+    await page.setViewportSize({ width: 390, height: 620 });
+    await page.locator(".composer-textarea").fill("Multiline draft\n".repeat(9));
+    await expect.poll(() => page.locator(".composer-textarea").evaluate((node) => node.clientHeight)).toBeGreaterThan(180);
+    await expect.poll(() => page.evaluate(() => {
+      const reply = document.querySelector('[data-turn-id="reconnected-turn"] [data-testid="final-reply"]');
+      const composer = document.querySelector(".composer-panel");
+      return reply && composer && reply.getBoundingClientRect().bottom <= composer.getBoundingClientRect().top;
+    })).toBe(true);
+    const menu = page.locator(".workspace-open-trigger");
+    await menu.click();
+    await expect(page.locator(".workspace-open-menu").getByRole("button", { name: "Archive thread" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveAttribute("aria-expanded", "false");
   } finally {
     fs.unlinkSync(rollout);
   }

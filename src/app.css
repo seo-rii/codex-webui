@@ -50,6 +50,18 @@
   color-scheme: light;
 }
 
+.codex-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  color: white;
+  background: color-mix(in srgb, var(--accent) 88%, #7c2d12);
+  border-radius: 0.625rem;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 6%);
+}
+
 :root[data-theme="dark"] {
   --color-bg-main: #0b1220;
   --color-bg-sidebar: #111827;

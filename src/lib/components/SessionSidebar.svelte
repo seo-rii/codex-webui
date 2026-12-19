@@ -15,6 +15,7 @@
     Cpu,
     Zap,
     Ticket,
+    Terminal,
     History,
     RefreshCw,
     AlertCircle,
@@ -321,7 +322,6 @@
       sessionFailed: m.session_failed(),
       sessionStopped: m.session_stopped(),
       done: m.done(),
-      newCodexSession: m.new_codex_session(),
       loadingMoreThreads: m.loading_more_threads(),
       autoloadingMoreThreads: m.autoloading_more_threads(),
       loadMoreThreads: m.load_more_threads(),
@@ -1057,17 +1057,19 @@
   });
 </script>
 
-<aside class="sidebar flex h-full w-full min-w-0 flex-col border-r border-gray-200/50 bg-gray-50/80 transition-all">
-  <div class="p-4 flex flex-col gap-4">
+<aside class="sidebar flex h-full w-full min-w-0 flex-col">
+  <div class="flex flex-col gap-3 px-3 py-3">
     <div class="relative flex items-center justify-between">
       <div class="flex items-center gap-2 px-1">
-        <div class="w-8 h-8 bg-amber-600 rounded-lg flex items-center justify-center text-white font-bold">C</div>
+        <span class="codex-mark" aria-hidden="true"><Terminal size={19} strokeWidth={2.5} /></span>
         <h1 class="text-lg font-semibold tracking-tight text-gray-900">{ui.appShortName}</h1>
       </div>
       <div class="flex items-center gap-1.5">
         <button
           bind:this={notificationButtonElement}
           aria-expanded={notificationsOpen}
+          aria-label={ui.notifications}
+          title={ui.notifications}
           class="relative rounded-lg p-2 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600"
           onclick={toggleNotifications}
           type="button"
@@ -1080,7 +1082,7 @@
           {/if}
         </button>
         {#if showCloseButton}
-          <button class="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors" onclick={onClose}>
+          <button class="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition-colors" aria-label={m.close()} onclick={onClose} type="button">
             <X size={20} />
           </button>
         {/if}
@@ -1099,7 +1101,7 @@
               <p class="text-[10px] font-bold uppercase tracking-widest text-gray-400">{ui.notifications}</p>
               <p class="text-sm font-semibold text-gray-900">{ui.notificationCenter}</p>
             </div>
-            <button class="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600" onclick={closeNotifications} type="button">
+            <button class="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600" aria-label={m.close()} onclick={closeNotifications} type="button">
               <X size={14} />
             </button>
           </div>
@@ -1155,44 +1157,40 @@
       {/if}
     </div>
 
-      <button 
-      class={`flex w-full items-center gap-2 rounded-xl border px-4 py-3 shadow-sm transition-all group ${
-        readOnly
-          ? "cursor-not-allowed border-gray-200 bg-gray-100/90 text-gray-400 opacity-70"
-          : "bg-white border-gray-200 hover:border-amber-500/50 hover:shadow-md"
-      }`}
+    <button
+      class="new-thread flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50"
       disabled={readOnly}
       onclick={onCreate}
       type="button"
     >
-      <div class="w-6 h-6 rounded-md bg-amber-50 text-amber-600 flex items-center justify-center group-hover:bg-amber-100 transition-colors">
-        <Plus size={18} />
-      </div>
-      <span class="font-medium text-gray-700">{ui.newThread}</span>
+      <Plus size={17} />
+      <span>{ui.newThread}</span>
     </button>
   </div>
 
-  <div class="px-4 pb-2 space-y-4">
-	    <div class="sidebar-mode-toggle flex p-1 bg-gray-200/50 rounded-lg text-sm">
+  <div class="space-y-2 px-3 pb-1">
+	    <div class="sidebar-mode-toggle flex rounded-xl bg-gray-200/50 p-1 text-[13px]">
 	      <button
 	        class="sidebar-mode-toggle__button flex-1 py-1.5 rounded-md transition-all { !showArchived ? 'bg-white shadow-sm text-gray-900 font-medium' : 'text-gray-500 hover:text-gray-700' }"
-	        onclick={() => onArchivedChange(false)}
+	        aria-pressed={!showArchived}
+            onclick={() => onArchivedChange(false)}
       >
         {ui.active}
       </button>
       <button
         class="sidebar-mode-toggle__button flex-1 py-1.5 rounded-md transition-all { showArchived ? 'bg-white shadow-sm text-gray-900 font-medium' : 'text-gray-500 hover:text-gray-700' }"
+        aria-pressed={showArchived}
         onclick={() => onArchivedChange(true)}
       >
 	        {ui.archived}
 	      </button>
 	    </div>
 
-	    <div class="sidebar-folders rounded-2xl border border-gray-200 bg-white/70 p-2 shadow-sm">
+	    <div class="sidebar-folders">
 	      <div class="flex items-center justify-between gap-2">
 	        <button
 	          aria-expanded={!sessionFoldersCollapsed}
-	          class="sidebar-folders-toggle flex min-w-0 flex-1 items-center gap-2 rounded-xl px-1.5 py-1 text-left transition-colors hover:bg-gray-100"
+	          class="sidebar-folders-toggle flex min-w-0 flex-1 items-center gap-2 rounded-xl px-2 py-2 text-left transition-colors hover:bg-gray-100"
 	          onclick={() => {
 	            sessionFoldersCollapsed = !sessionFoldersCollapsed;
 	          }}
@@ -1203,7 +1201,7 @@
 	            class={`shrink-0 text-gray-400 transition-transform ${sessionFoldersCollapsed ? "-rotate-90" : ""}`}
 	          />
 	          <Folder size={14} class="shrink-0 text-gray-400" />
-	          <span class="min-w-0 flex-1 truncate text-[10px] font-bold uppercase tracking-widest text-gray-400">
+	          <span class="min-w-0 flex-1 truncate text-[13px] font-medium text-gray-600">
 	            {ui.sessionFolders}
 	          </span>
 	          <span class="sidebar-folder-count shrink-0 rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-gray-500">
@@ -1211,7 +1209,7 @@
 	          </span>
 	        </button>
 	        <button
-	          class="sidebar-folder-action rounded-lg p-1 text-gray-400 transition-colors hover:bg-amber-50 hover:text-amber-700 disabled:cursor-not-allowed disabled:opacity-45"
+	          class="sidebar-folder-action rounded-lg p-2 text-gray-500 transition-colors hover:bg-amber-50 hover:text-amber-700 disabled:cursor-not-allowed disabled:opacity-45"
 	          disabled={readOnly}
 	          onclick={onCreateSessionFolder}
 	          title={ui.newFolder}
@@ -1336,7 +1334,7 @@
 	      <button
         bind:this={searchTriggerElement}
         aria-expanded={searchPanelOpen}
-        class={`sidebar-search-trigger flex w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-all ${
+        class={`sidebar-search-trigger flex w-full items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors ${
           searchPanelOpen
             ? "border-amber-300 bg-white shadow-lg shadow-amber-100/40"
             : searchQuery.trim() ||
@@ -1352,13 +1350,7 @@
         onclick={toggleSearchPanel}
         type="button"
       >
-        <div class={`sidebar-search-trigger__icon flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-          searchPanelOpen || searchQuery.trim() || searchScope === "full"
-            ? "border-amber-200 bg-amber-50 text-amber-700"
-            : "border-gray-200 bg-gray-50 text-gray-400"
-        }`}>
-          <Search size={15} />
-        </div>
+        <Search size={16} class="shrink-0 text-gray-500" />
         <div class="min-w-0 flex-1">
           <p class={`truncate text-sm font-medium ${searchQuery.trim() ? "text-gray-900" : "text-gray-500"}`}>
             {searchTriggerLabel()}
@@ -1586,22 +1578,17 @@
       </div>
     {/if}
 
-    <div class="px-4 pb-1 pt-2">
-      <div class={`flex h-8 items-center justify-between rounded-xl border px-2.5 text-xs font-semibold ${
-        runningSessionCount > 0
-          ? "border-amber-200 bg-amber-50 text-amber-800"
-          : "border-gray-200 bg-gray-50 text-gray-500"
-      }`}>
-        <span class="flex min-w-0 items-center gap-2">
-          <span class={`h-2 w-2 shrink-0 rounded-full ${runningSessionCount > 0 ? "animate-pulse bg-amber-500" : "bg-gray-300"}`}></span>
-          <span class="truncate">{ui.runningSessionsCount(runningSessionCount)}</span>
-        </span>
-      </div>
+    <div class="flex items-center justify-between gap-2 px-5 pb-1 pt-3 text-xs text-gray-500">
+      <h2 class="font-semibold">{m.threads()}</h2>
+      <span class="flex min-w-0 items-center gap-1.5 tabular-nums">
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full {runningSessionCount > 0 ? 'motion-safe:animate-pulse bg-amber-500' : 'bg-gray-300'}"></span>
+        <span class="truncate">{ui.runningSessionsCount(runningSessionCount)}</span>
+      </span>
     </div>
 
     <div
       bind:this={listElement}
-      class="flex-1 overflow-y-auto px-4 pb-2 pt-1 space-y-1 scrollbar-thin"
+      class="flex-1 overflow-y-auto px-3 pb-2 pt-1 space-y-1 scrollbar-thin"
       onscroll={handleListScroll}
     >
       {#if sessions.length === 0}
@@ -1623,11 +1610,14 @@
       {/if}
 
       {#each sessions as session (`${session.profileId ?? ""}:${session.id}`)}
+        {@const title = displaySessionTitle(session)}
         <div class="group relative" data-session-id={session.id}>
           <button
-            class={`w-full rounded-xl p-3 text-left transition-all relative ${
-              session.id === selectedId ? "bg-white shadow-sm border border-gray-200 ring-1 ring-gray-200/50" : sessionCardHighlightClass(session.id)
+            class={`session-row relative w-full rounded-xl px-3 py-2.5 text-left transition-colors ${
+              session.id === selectedId ? "selected" : sessionCardHighlightClass(session.id)
             }`}
+            aria-current={session.id === selectedId ? "true" : undefined}
+            {title}
             onclick={() => onSelect(session.id, session.profileId ?? null)}
             type="button"
           >
@@ -1642,13 +1632,13 @@
                   <span class="h-2 w-2 shrink-0 rounded-full bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)] animate-pulse"></span>
                 {/if}
                 <span class="min-w-0 flex-1 truncate text-sm font-medium text-gray-900 transition-colors group-hover:text-amber-700">
-                  {displaySessionTitle(session)}
+                  {title}
                 </span>
               </div>
               
-              <p class="text-xs text-gray-500 line-clamp-1 break-all">
-                {session.preview || ui.newCodexSession}
-              </p>
+              {#if session.preview && !session.preview.trimStart().startsWith(title.replace(/\.\.\.$/u, ""))}
+                <p class="truncate text-xs text-gray-500">{session.preview}</p>
+              {/if}
 
               {#if session.queueCount > 0 || sessionHighlights[session.id]}
                 <div class="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -1681,9 +1671,9 @@
                 </div>
               {/if}
               
-              <div class="flex items-center justify-between gap-2 mt-1">
+              <div class="flex items-center justify-between gap-2">
                 <div class="flex min-w-0 items-center gap-1.5">
-                  <span class="shrink-0 text-[10px] font-medium tracking-tight text-gray-400">
+                  <span class="shrink-0 text-[11px] text-gray-500">
                     {formatUpdated(session.updatedAt)}
                   </span>
                   {#if shouldShowSessionAccountBadge(session) && sessionAccountBadgeLabel(session)}
@@ -2388,6 +2378,28 @@
 </aside>
 
 <style>
+  .sidebar {
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--line);
+  }
+
+  .new-thread {
+    border: 1px solid var(--line);
+    background: var(--panel-strong);
+    color: var(--ink-strong);
+    box-shadow: 0 2px 4px -3px var(--shadow-color);
+  }
+
+  .new-thread:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .session-row.selected {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 var(--accent);
+  }
+
   :global(.scrollbar-thin::-webkit-scrollbar) {
     width: 4px;
   }
@@ -2421,14 +2433,6 @@
 	    box-shadow:
 	      0 14px 28px -24px rgba(2, 6, 23, 0.92),
 	      inset 0 0 0 1px rgba(148, 163, 184, 0.14);
-	  }
-
-	  :global(:root[data-theme="dark"]) .sidebar-folders {
-	    border-color: rgba(71, 85, 105, 0.36) !important;
-	    background: linear-gradient(180deg, rgba(17, 24, 39, 0.82), rgba(15, 23, 42, 0.92)) !important;
-	    box-shadow:
-	      0 18px 38px -32px rgba(2, 6, 23, 0.92),
-	      inset 0 0 0 1px rgba(148, 163, 184, 0.08);
 	  }
 
 	  :global(:root[data-theme="dark"]) .sidebar-folders-toggle:hover {
@@ -2491,12 +2495,6 @@
 
   :global(:root[data-theme="dark"]) .sidebar-search-trigger:hover {
     border-color: rgba(148, 163, 184, 0.32) !important;
-  }
-
-  :global(:root[data-theme="dark"]) .sidebar-search-trigger__icon {
-    border-color: rgba(71, 85, 105, 0.45) !important;
-    background: rgba(15, 23, 42, 0.78) !important;
-    color: #94a3b8 !important;
   }
 
   :global(:root[data-theme="dark"]) .sidebar-search-panel {

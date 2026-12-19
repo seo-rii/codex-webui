@@ -12,6 +12,8 @@ type CacheEnvelope<T> = {
 const DB_NAME = "codex-webui-browser-cache";
 const DB_VERSION = 2;
 const BROWSER_CACHE_OPERATION_TIMEOUT_MS = 1_500;
+// Session list hydration is on the startup path, ahead of the first network read.
+const SESSION_LIST_CACHE_READ_TIMEOUT_MS = 50;
 const PERSISTENT_PRUNE_INTERVAL_MS = 30_000;
 const STORE_LIMITS: Record<CacheStoreName, { maxEntries: number; ttlMs: number }> = {
   "session-details": {
@@ -68,7 +70,7 @@ function browserSupportsIndexedDb() {
   return typeof window !== "undefined" && typeof window.indexedDB !== "undefined";
 }
 
-async function withBrowserCacheTimeout<T>(operation: Promise<T>) {
+async function withBrowserCacheTimeout<T>(operation: Promise<T>, timeoutMs = BROWSER_CACHE_OPERATION_TIMEOUT_MS) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     return await Promise.race([
@@ -76,7 +78,7 @@ async function withBrowserCacheTimeout<T>(operation: Promise<T>) {
       new Promise<T>((_, reject) => {
         timer = setTimeout(() => {
           reject(new Error("Browser cache operation timed out."));
-        }, BROWSER_CACHE_OPERATION_TIMEOUT_MS);
+        }, timeoutMs);
       })
     ]);
   } finally {
@@ -152,38 +154,28 @@ async function runStoreRequest<T>(
 
 async function readEnvelope<T>(storeName: CacheStoreName, key: string) {
   pruneMemoryStore(storeName);
-  const memory = memoryStores[storeName].get(key) as CacheEnvelope<T> | undefined;
-  if (memory && !isExpiredEnvelope(storeName, memory as CacheEnvelope<unknown>)) {
-    return memory;
-  }
-  if (memory) {
-    memoryStores[storeName].delete(key);
-  }
+  const store = memoryStores[storeName];
+  const memory = store.get(key) as CacheEnvelope<T> | undefined;
+  if (memory) return memory;
 
-  try {
-    const value = await withBrowserCacheTimeout(
-      runStoreRequest<CacheEnvelope<T> | null>(storeName, "readonly", (store, resolve, reject) => {
-        const request = store.get(key);
-        request.onsuccess = () => {
-          resolve((request.result as CacheEnvelope<T> | undefined) ?? null);
-        };
-        request.onerror = () => {
-          reject(request.error ?? new Error("Browser cache read failed."));
-        };
-      })
-    );
-    if (value && !isExpiredEnvelope(storeName, value as CacheEnvelope<unknown>)) {
-      memoryStores[storeName].set(key, value as CacheEnvelope<unknown>);
-      return value;
-    }
-    if (value) {
-      void deleteEnvelope(storeName, key);
-    }
-  } catch {
-    return memory && !isExpiredEnvelope(storeName, memory as CacheEnvelope<unknown>) ? memory : null;
-  }
+  const value = await withBrowserCacheTimeout(
+    runStoreRequest<CacheEnvelope<T> | null>(storeName, "readonly", (objectStore, resolve, reject) => {
+      const request = objectStore.get(key);
+      request.onsuccess = () => resolve((request.result as CacheEnvelope<T> | undefined) ?? null);
+      request.onerror = () => reject(request.error ?? new Error("Browser cache read failed."));
+    }),
+    storeName === "session-lists" ? SESSION_LIST_CACHE_READ_TIMEOUT_MS : BROWSER_CACHE_OPERATION_TIMEOUT_MS
+  ).catch(() => null);
 
-  return memory && !isExpiredEnvelope(storeName, memory as CacheEnvelope<unknown>) ? memory : null;
+  // A write may have populated memory while this older IndexedDB read was pending.
+  const current = store.get(key) as CacheEnvelope<T> | undefined;
+  if (current && !isExpiredEnvelope(storeName, current)) return current;
+  if (value && isExpiredEnvelope(storeName, value)) {
+    void deleteEnvelope(storeName, key);
+    return null;
+  }
+  if (value) store.set(key, value);
+  return value;
 }
 
 async function deleteEnvelope(storeName: CacheStoreName, key: string) {

@@ -78,6 +78,7 @@
     sessionCachePersistDelay,
     type SessionCachePersistMode
   } from "$lib/session-cache-policy";
+  import { mergePageByKey, rememberPageProfiles, resolveSessionListPatch } from "$lib/session-pages";
   import {
     observeSessionStreamEvent,
     reconcileSessionStreamBoundary,
@@ -326,7 +327,7 @@
   let conversation = $state.raw<ConversationState | null>(null);
   let selectedSessionId = $state<string | null>(null);
   let selectedSessionProfileId = $state<string | null>(null);
-  let sessionProfileIdsBySessionId = $state<Record<string, string>>({});
+  let sessionProfileIdsBySessionId = $state.raw<Record<string, string>>({});
   let profileMoveDialogSession = $state<SessionSummary | null>(null);
   let profileMoveDialogTargetId = $state("");
   let activeProfileId = $state<string | null>(null);
@@ -1501,12 +1502,8 @@
 
       sessionTurnSearchResults = reset
         ? response.matches
-        : [...sessionTurnSearchResults, ...response.matches].filter(
-            (match, index, collection) =>
-              collection.findIndex(
-                (candidate) =>
-                  candidate.turnId === match.turnId && candidate.itemId === match.itemId && candidate.preview === match.preview
-              ) === index
+        : mergePageByKey(sessionTurnSearchResults, response.matches, (match) =>
+            JSON.stringify([match.turnId, match.itemId, match.preview])
           );
       sessionTurnSearchCursor = response.nextCursor;
       sessionTurnSearchTotalMatches = response.totalMatches;
@@ -5030,9 +5027,9 @@
     if (!nextSummaryVersions || Object.keys(sessionSummaryVersionsById).length === 0) {
       return enrichedNextSessions;
     }
-    const currentById = new Map(sessions.map((session) => [session.id, session]));
+    const currentByKey = new Map(sessions.map((session) => [sessionSummaryKey(session), session]));
     return enrichedNextSessions.map((session) => {
-      const existing = currentById.get(session.id);
+      const existing = currentByKey.get(sessionSummaryKey(session));
       const nextVersion = nextSummaryVersions[session.id];
       if (existing && nextVersion && sessionSummaryVersionsById[session.id] === nextVersion) {
         return enrichSessionSummaryContext(existing);
@@ -5059,12 +5056,6 @@
 
   function sessionSummaryKey(summary: Pick<SessionSummary, "id" | "profileId">) {
     return `${summary.profileId ?? sessionProfileIdsBySessionId[summary.id] ?? ""}:${summary.id}`;
-  }
-
-  function hasDuplicateSessionIds(summaries: Pick<SessionSummary, "id">[]) {
-    return summaries.some(
-      (summary, index, collection) => collection.findIndex((candidate) => candidate.id === summary.id) !== index
-    );
   }
 
   function profileIdForSession(sessionId: string | null | undefined) {
@@ -5113,14 +5104,8 @@
       payload.sessions.filter((session) => !isSubagentSessionSummary(session)),
       payload.summaryVersions
     );
-    for (const session of visiblePayloadSessions) {
-      rememberSessionProfile(session);
-    }
-    const baseSessions = append ? sessions : [];
-    const deduped = [...baseSessions, ...visiblePayloadSessions].filter(
-      (session, index, collection) =>
-        collection.findIndex((candidate) => sessionSummaryKey(candidate) === sessionSummaryKey(session)) === index
-    );
+    sessionProfileIdsBySessionId = rememberPageProfiles(sessionProfileIdsBySessionId, visiblePayloadSessions);
+    const deduped = mergePageByKey(append ? sessions : [], visiblePayloadSessions, sessionSummaryKey);
 
     if (
       shouldPinSession(pinnedSession) &&
@@ -5151,38 +5136,16 @@
 
   function applySessionListPatch(payload: SessionListPatchPayload, pinnedSession: SessionSummary | null) {
     const patch = payload.patch;
-    if (hasDuplicateSessionIds(sessions) || hasDuplicateSessionIds(patch.upserts) || hasDuplicateSessionIds(patch.sessionIds.map((id) => ({ id })))) {
-      return false;
-    }
-    const currentById = new Map(sessions.map((session) => [session.id, session]));
-    const upsertsById = new Map(
-      patch.upserts.filter((session) => !isSubagentSessionSummary(session)).map((session) => [session.id, session])
-    );
-    const pageSessions: SessionSummary[] = [];
-
-    for (const sessionId of patch.sessionIds) {
-      const summary = upsertsById.get(sessionId) ?? currentById.get(sessionId);
-      if (!summary || isSubagentSessionSummary(summary)) {
-        return false;
-      }
-      pageSessions.push(summary);
-    }
+    const pageSessions = resolveSessionListPatch(sessions, patch, isSubagentSessionSummary);
+    if (!pageSessions) return false;
 
     const computedHash = buildSessionListStateHash(patch.sessionIds, patch.nextCursor, patch.summaryVersions);
     if (computedHash !== patch.finalStateHash) {
       return false;
     }
 
-    const deduped = reuseUnchangedSessionSummaries(
-      pageSessions.filter(
-        (session, index, collection) =>
-          collection.findIndex((candidate) => sessionSummaryKey(candidate) === sessionSummaryKey(session)) === index
-      ),
-      patch.summaryVersions
-    );
-    for (const session of deduped) {
-      rememberSessionProfile(session);
-    }
+    const deduped = reuseUnchangedSessionSummaries(pageSessions, patch.summaryVersions);
+    sessionProfileIdsBySessionId = rememberPageProfiles(sessionProfileIdsBySessionId, deduped);
     if (
       shouldPinSession(pinnedSession) &&
       pinnedSession &&
@@ -13380,9 +13343,7 @@
       return false;
     }
 
-    const mergedTurns = [...response.turns, ...conversation.thread.turns].filter(
-      (turn, index, collection) => collection.findIndex((candidate) => candidate.id === turn.id) === index
-    );
+    const mergedTurns = mergePageByKey(response.turns, conversation.thread.turns, (turn) => turn.id);
 
     conversation = {
       ...conversation,
@@ -13542,6 +13503,8 @@
           return;
         }
         loadingOlderTurns = false;
+        // A repeated boundary must not issue the same search page forever.
+        if (conversation.thread.turns[0]?.id === beforeTurnId) break;
       }
 
       if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) {

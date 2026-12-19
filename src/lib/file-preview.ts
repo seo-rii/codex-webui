@@ -1,3 +1,32 @@
+import type { EditableFilePayload } from "$lib/types";
+
+type FileRead = { file: EditableFilePayload; saveError?: unknown };
+type FileRequest = () => Promise<EditableFilePayload>;
+
+// Text reads use the websocket and cannot be cancelled when the view unmounts.
+// Reuse only in-flight requests from this tab. Reopening a path gets a fresh
+// tab object, and even the same tab revalidates after a request has settled.
+const reads = new WeakMap<object, Promise<FileRead>>();
+const writes = new WeakMap<object, Promise<EditableFilePayload>>();
+
+export function readFileTab(tab: object, load: FileRequest): Promise<FileRead> {
+  const existing = reads.get(tab);
+  if (existing) return existing;
+  const saving = writes.get(tab);
+  const pending = (saving
+    ? saving.then(file => ({ file }), async saveError => ({ file: await load(), saveError }))
+    : load().then(file => ({ file }))
+  ).finally(() => reads.delete(tab));
+  reads.set(tab, pending);
+  return pending;
+}
+
+export function saveFileTab(tab: object, save: FileRequest) {
+  const pending = save().finally(() => writes.delete(tab));
+  writes.set(tab, pending);
+  return pending;
+}
+
 const mediaTypes = {
   png: "image/png",
   apng: "image/apng",

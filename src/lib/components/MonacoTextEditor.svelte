@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
 
   import { loadMonaco } from "$lib/monaco";
   import { getResolvedTheme, subscribeThemeChange } from "$lib/theme";
+  import { describeUiError } from "$lib/ui-errors";
 
   let {
     value = $bindable(""),
@@ -17,92 +18,83 @@
   } = $props();
 
   let container = $state<HTMLDivElement | null>(null);
-
-  let monacoRef: typeof import("monaco-editor") | null = null;
-  let editor: import("monaco-editor").editor.IStandaloneCodeEditor | null = null;
-  let model: import("monaco-editor").editor.ITextModel | null = null;
-  let modelChangeSubscription: import("monaco-editor").IDisposable | null = null;
-  let syncing = false;
+  let monaco = $state.raw<typeof import("monaco-editor") | null>(null);
+  let loadError = $state("");
 
   function getMonacoTheme() {
     return getResolvedTheme() === "dark" ? "vs-dark" : "vs";
   }
 
-  function syncMonacoTheme() {
-    if (!monacoRef) {
-      return;
-    }
-    monacoRef.editor.setTheme(getMonacoTheme());
-  }
-
-  function attachModel() {
-    if (!monacoRef || !editor) {
-      return;
-    }
-
-    modelChangeSubscription?.dispose();
-    model?.dispose();
-    model = monacoRef.editor.createModel(value, undefined, monacoRef.Uri.file(path));
-    editor.setModel(model);
-    editor.updateOptions({ readOnly: readonly });
-
-    modelChangeSubscription = editor.onDidChangeModelContent(() => {
-      if (syncing || !model) {
-        return;
-      }
-      value = model.getValue();
-    });
-  }
-
   onMount(() => {
     let disposed = false;
-    const releaseThemeChange = subscribeThemeChange(() => {
-      syncMonacoTheme();
+    void loadMonaco().then((loaded) => {
+      if (!disposed) monaco = loaded;
+    }).catch((error) => {
+      if (!disposed) loadError = describeUiError(error);
+    });
+    return () => { disposed = true; };
+  });
+
+  $effect(() => {
+    const engine = monaco;
+    if (!engine || !container) return;
+    const editor = engine.editor.create(container, {
+      model: null,
+      automaticLayout: true,
+      minimap: { enabled: false },
+      theme: getMonacoTheme(),
+      lineNumbers: "on",
+      scrollBeyondLastLine: false,
+      readOnly: true
+    });
+    const releaseThemeChange = subscribeThemeChange(() => engine.editor.setTheme(getMonacoTheme()));
+
+    $effect(() => {
+      editor.updateOptions({ readOnly: readonly });
     });
 
-    void loadMonaco().then((monaco) => {
-      if (disposed || !container) {
-        return;
-      }
-
-      monacoRef = monaco;
-      editor = monaco.editor.create(container, {
-        automaticLayout: true,
-        minimap: { enabled: false },
-        theme: getMonacoTheme(),
-        lineNumbers: "on",
-        scrollBeyondLastLine: false,
-        readOnly: readonly
+    // Only a new path needs a new model. Typing and switching edit mode
+    // must keep the existing cursor, selection and undo history intact.
+    $effect(() => {
+      let text = untrack(() => value);
+      const model = engine.editor.createModel(text, undefined, engine.Uri.file(path));
+      editor.setModel(model);
+      let syncing = false;
+      const subscription = model.onDidChangeContent(() => {
+        if (syncing) return;
+        text = model.getValue();
+        value = text;
       });
-      attachModel();
+
+      $effect(() => {
+        if (value === text) return;
+        syncing = true;
+        try {
+          text = value;
+          model.setValue(text);
+        } finally {
+          syncing = false;
+        }
+      });
+
+      return () => {
+        subscription.dispose();
+        model.dispose();
+      };
     });
 
     return () => {
-      disposed = true;
-      modelChangeSubscription?.dispose();
-      model?.dispose();
-      editor?.dispose();
       releaseThemeChange();
+      editor.dispose();
     };
-  });
-
-  $effect(() => {
-    if (!model || model.getValue() === value) {
-      return;
-    }
-    syncing = true;
-    model.setValue(value);
-    syncing = false;
-  });
-
-  $effect(() => {
-    path;
-    readonly;
-    attachModel();
   });
 </script>
 
-<div bind:this={container} class="monaco-surface" style={`height:${height}px`}></div>
+{#if loadError}
+  <div role="alert">{loadError}</div>
+{:else}
+  <div bind:this={container} class="monaco-surface" style={`height:${height}px`}></div>
+{/if}
 
 <style>
   .monaco-surface {

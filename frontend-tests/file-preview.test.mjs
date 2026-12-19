@@ -1,7 +1,60 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createMediaSource, filePreviewType, fitImageScale } from "../src/lib/file-preview.ts";
+import { createMediaSource, filePreviewType, fitImageScale, readFileTab, saveFileTab } from "../src/lib/file-preview.ts";
+
+test("revisiting a pending text tab shares one read without caching settled or reopened files", async () => {
+  const tab = { path: "file.md" };
+  const first = Promise.withResolvers();
+  let reads = 0;
+  const load = () => ++reads === 1 ? first.promise : Promise.resolve({ content: "read " + reads });
+  const opened = readFileTab(tab, load);
+  const revisited = readFileTab(tab, load);
+  assert.equal(reads, 1);
+  const reopened = await readFileTab({ ...tab }, load);
+  assert.equal(reopened.file.content, "read 2");
+  first.resolve({ content: "original" });
+  assert.equal((await opened).file.content, "original");
+  assert.equal((await revisited).file.content, "original");
+  assert.equal((await readFileTab(tab, load)).file.content, "read 3");
+});
+
+test("failed text reads release the tab so a retry can succeed", async () => {
+  const tab = {};
+  await assert.rejects(readFileTab(tab, () => Promise.reject(new Error("missing"))), /missing/);
+  const { file } = await readFileTab(tab, async () => ({ content: "recovered" }));
+  assert.equal(file.content, "recovered");
+});
+
+test("returning to a saving tab uses the write result without reading stale content", async () => {
+  const tab = { path: "file.md" };
+  const pending = Promise.withResolvers();
+  const saving = saveFileTab(tab, () => pending.promise);
+  const resumed = readFileTab(tab, () => assert.fail("read raced a pending save"));
+  pending.resolve({ content: "saved" });
+  assert.deepEqual(await resumed, { file: await saving });
+  assert.equal((await readFileTab(tab, async () => ({ content: "changed outside" }))).file.content, "changed outside");
+});
+
+test("a failed save reloads the disk version once and retains the draft and save error", async () => {
+  const tab = { draft: "unsaved" };
+  const pending = Promise.withResolvers();
+  const saving = saveFileTab(tab, () => pending.promise);
+  let reads = 0;
+  const load = async () => {
+    reads++;
+    return { content: "previous" };
+  };
+  const resumed = readFileTab(tab, load);
+  const retry = readFileTab(tab, load);
+  const error = new Error("write refused");
+  pending.reject(error);
+  await assert.rejects(saving, error);
+  assert.deepEqual(await resumed, { file: { content: "previous" }, saveError: error });
+  assert.deepEqual(await retry, await resumed);
+  assert.equal(reads, 1);
+  assert.equal(tab.draft, "unsaved");
+});
 
 test("file previews recognize local media and Markdown extensions without treating source files as media", () => {
   for (const [path, type] of [

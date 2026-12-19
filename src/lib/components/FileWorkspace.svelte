@@ -7,23 +7,29 @@
   import { api } from "$lib/api";
   import MarkdownMessage from "$lib/components/MarkdownMessage.svelte";
   import MediaPreview from "$lib/components/MediaPreview.svelte";
-  import { filePreviewType, type BinaryMedia, type PreviewMedia } from "$lib/file-preview";
+  import { filePreviewType, readFileTab, saveFileTab, type BinaryMedia, type PreviewMedia } from "$lib/file-preview";
   import { m } from "$lib/paraglide/messages.js";
   import type { EditableFilePayload } from "$lib/types";
   import { describeUiError } from "$lib/ui-errors";
 
+  type FileTab = { draft: string | null };
+
   let {
+    tab,
     filePath,
     draft = $bindable(null),
     readOnly = false,
+    onSaved,
     onClose,
     onOpenDiff,
     onOpenGit,
     onOpenLocalPath
   }: {
+    tab: FileTab;
     filePath: string;
     draft?: string | null;
     readOnly?: boolean;
+    onSaved: (tab: FileTab, text: string) => void;
     onClose: () => void | Promise<void>;
     onOpenDiff?: (filePath: string) => void | Promise<void>;
     onOpenGit?: (filePath: string) => void | Promise<void>;
@@ -78,9 +84,10 @@
         const { blob } = await api.downloadEditableFile(path, { preview: true, signal });
         if (!signal.aborted) binary = { type, content: blob };
       } else {
-        const next = await api.getEditableFile(path);
+        const { file: next, saveError } = await readFileTab(tab, () => api.getEditableFile(path));
         if (signal.aborted) return;
         payload = next;
+        if (saveError) errorText = describeUiError(saveError);
         if (draft === next.content) draft = null;
       }
     } catch (error) {
@@ -94,15 +101,20 @@
   async function saveFile() {
     if (!payload || !canEdit || !dirty || saving) return;
     const { signal } = currentRequest;
+    const { path } = payload;
+    const submitted = editorValue;
+    const owner = tab;
+    const saved = onSaved;
     saving = true;
     errorText = "";
     noticeText = "";
     try {
-      const next = await api.saveEditableFile(payload.path, editorValue);
+      const next = await saveFileTab(owner, () => api.saveEditableFile(path, submitted));
+      // A successful write outlives this view if the user switched tabs.
+      saved(owner, submitted);
       if (signal.aborted) return;
       payload = next;
-      draft = null;
-      if (mode === "edit") mode = "source";
+      if (mode === "edit" && draft === null) mode = "source";
     } catch (error) {
       if (!signal.aborted) errorText = describeUiError(error);
     } finally {

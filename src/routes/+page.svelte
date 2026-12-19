@@ -16243,6 +16243,8 @@
           {#key activeFileTab.id}
             {@const tab = activeFileTab}
             <FileWorkspaceView
+              {tab}
+              onSaved={(owner, text) => { if (owner.draft === text) owner.draft = null; }}
               bind:draft={tab.draft}
               filePath={tab.path}
               readOnly={readOnlyRole}

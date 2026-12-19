@@ -510,6 +510,14 @@ test("opens local media on demand and keeps the original download and source ava
     await expect(image).toHaveJSProperty("naturalWidth", 1200);
     await viewer.getByTestId("file-source-mode").click();
     await expect(editor).toBeVisible();
+    await viewer.getByTestId("file-edit-mode").click();
+    await editor.locator(".view-lines").click();
+    await page.keyboard.press("Control+End");
+    for (const char of "abc") await page.keyboard.press(char);
+    await expect(editor.locator(".view-lines")).toContainText("</svg>abc");
+    await page.keyboard.press("Control+z");
+    await expect(editor.locator(".view-lines")).not.toContainText("abc");
+    await expect(viewer.getByTestId("file-save")).toBeDisabled();
     await viewer.getByTestId("file-preview-mode").click();
     await expect(image).toHaveJSProperty("naturalHeight", 500);
     await page.locator(".workspace-tab-strip").getByRole("button", { name: "• guide.md", exact: true }).click();

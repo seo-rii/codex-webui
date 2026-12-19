@@ -16,7 +16,6 @@
     onOpenLocalPath?: (href: string) => void | Promise<void>;
   } = $props();
 
-  let rootElement = $state<HTMLDivElement | null>(null);
   let expanded = $state(false);
 
   const codeCopyResetTimers = new WeakMap<HTMLButtonElement, number>();
@@ -31,21 +30,13 @@
     shouldTruncate ? `${normalizedText.slice(0, maxInitialChars ?? 0).trimEnd()}\n\n...` : normalizedText
   );
 
-  const html = $derived.by(() => {
-    return renderMarkdown(visibleText, m.copy_code());
-  });
-
-  $effect(() => {
-    if (!rootElement) {
-      return;
-    }
-
-    const element = rootElement;
+  function renderMessage(element: HTMLDivElement) {
+    $effect(() => {
+      element.replaceChildren(renderMarkdown(visibleText, m.copy_code()));
+    });
     element.addEventListener("click", handleClick);
-    return () => {
-      element.removeEventListener("click", handleClick);
-    };
-  });
+    return () => element.removeEventListener("click", handleClick);
+  }
 
   async function handleClick(event: Event) {
     const copyButton = (event.target as HTMLElement | null)?.closest("button[data-copy-code]");
@@ -130,9 +121,8 @@
   }
 </script>
 
-<div bind:this={rootElement} class={`markdown-body ${compact ? "markdown-body--compact" : ""}`}>
-  <!-- renderMarkdown escapes raw HTML and allowlists the rendered elements and attributes. -->
-  {@html html}
+<div class={`markdown-body ${compact ? "markdown-body--compact" : ""}`}>
+  <div {@attach renderMessage}></div>
   {#if shouldTruncate}
     <button class="markdown-body__expand" onclick={() => { expanded = true; }} type="button">
       {expandLabel}

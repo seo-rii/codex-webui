@@ -211,7 +211,9 @@ function sanitizeRenderedMarkdown(parsed: string) {
     }
   }
 
-  return template.innerHTML;
+  // Move the allowlisted nodes directly into the view. Serializing and
+  // reparsing them on each streamed update also loses the checked DOM.
+  return template.content;
 }
 
 export function renderMarkdown(text: string, copyLabel: string) {

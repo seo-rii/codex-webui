@@ -287,7 +287,7 @@ test("opens local media on demand and keeps the original download and source ava
   const png = "테스트 #1.png";
   const icon = fs.readFileSync(path.resolve("static/icon-512.png"));
   fs.writeFileSync(path.join(directory, png), icon);
-  const guide = "![Vector](chart.svg)";
+  const guide = "![Vector](chart.svg)\n\n<em>literal</em>\n\n~~~js\nconst value = 42;\n~~~";
   fs.writeFileSync(path.join(directory, "guide.md"), guide);
   fs.writeFileSync(path.join(directory, "chart.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500"></svg>');
   fs.writeFileSync(path.join(directory, "damaged.png"), "not an image");
@@ -349,6 +349,10 @@ test("opens local media on demand and keeps the original download and source ava
     await expect(viewer.getByTestId("file-download")).toBeEnabled();
     await close.click();
     await open("Guide");
+    await expect(viewer.locator(".markdown-body")).toContainText("<em>literal</em>");
+    await expect(viewer.locator(".markdown-body em")).toHaveCount(0);
+    await expect(viewer.locator(".hljs-keyword")).toHaveText("const");
+    await expect(viewer.locator("[data-copy-code]")).toBeVisible();
     await viewer.getByTestId("file-edit-mode").click();
     const editor = viewer.locator(".monaco-editor");
     await expect(editor).toBeVisible();

@@ -42,15 +42,7 @@ impl DeltaKey<'_> {
 
 fn session_delta(event: &Value) -> Option<(DeltaKey<'_>, &str)> {
     let method = event.get("method")?.as_str()?;
-    if !matches!(
-        method,
-        "item/commandExecution/outputDelta"
-            | "item/agentMessage/delta"
-            | "item/plan/delta"
-            | "item/reasoning/textDelta"
-            | "item/reasoning/summaryTextDelta"
-            | "thread/realtime/transcript/delta"
-    ) {
+    if !notification_method_is_stream_delta(method) {
         return None;
     }
     let params = &event["params"];
@@ -548,17 +540,12 @@ pub(crate) async fn ensure_stream_relay(
     Ok(sender)
 }
 
-pub(crate) async fn session_stream_has_subscribers(
-    state: &AppState,
-    profile_id: &str,
-    session_id: &str,
-) -> bool {
-    let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
+pub(crate) async fn session_relay_has_subscribers(state: &AppState, relay_key: &str) -> bool {
     state
         .relays
         .lock()
         .await
-        .get(&session_relay_key(&resolved_profile_id, session_id))
+        .get(relay_key)
         .is_some_and(|relay| relay.receiver_count() > 0)
 }
 

@@ -672,16 +672,39 @@ pub(crate) async fn emit_session_notification(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
-    mut event: Value,
+    event: Value,
 ) {
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let relay_key = session_relay_key(&resolved_profile_id, session_id);
-    let sequence = {
-        let mut sequences = state.session_event_sequences.lock().await;
-        let sequence = sequences.entry(relay_key.clone()).or_default();
-        *sequence = sequence.saturating_add(1);
-        *sequence
+    emit_session_relay_event(state, relay_key, event).await;
+}
+
+pub(crate) async fn emit_session_relay_event(
+    state: &AppState,
+    relay_key: String,
+    mut event: Value,
+) {
+    // The relay drops empty deltas. Numbering one would make the next real
+    // event look like a gap and force clients to reload the session.
+    if event["method"]
+        .as_str()
+        .is_some_and(notification_method_is_stream_delta)
+        && event["params"]["delta"].as_str().is_none_or(str::is_empty)
+    {
+        return;
+    }
+
+    // Acquire the relay before advancing the cursor. No await or concurrent
+    // snapshot may separate a sequence assignment from its publication.
+    let relays = state.relays.lock().await;
+    let relay = relays.get(&relay_key);
+    let mut sequences = state.session_event_sequences.lock().await;
+    let sequence = sequences.entry(relay_key).or_default();
+    *sequence = sequence.saturating_add(1);
+    let Some(relay) = relay.filter(|relay| relay.receiver_count() > 0) else {
+        return;
     };
+    let sequence = *sequence;
     if let Some(event) = event.as_object_mut() {
         event.insert(
             "streamEpoch".to_string(),
@@ -690,13 +713,7 @@ pub(crate) async fn emit_session_notification(
         event.insert("streamSequenceStart".to_string(), json!(sequence));
         event.insert("streamSequence".to_string(), json!(sequence));
     }
-    let relay = {
-        let relays = state.relays.lock().await;
-        relays.get(&relay_key).cloned()
-    };
-    if let Some(relay) = relay {
-        let _ = relay.send(event);
-    }
+    let _ = relay.send(event);
 }
 
 pub(crate) async fn session_stream_boundary(

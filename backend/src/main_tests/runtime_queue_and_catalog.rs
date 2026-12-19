@@ -2960,6 +2960,22 @@ async fn session_stream_sequence_advances_without_subscribers() {
         .await
         .expect("relay should initialize");
     let mut receiver = relay.subscribe();
+    for method in [
+        "item/agentMessage/delta",
+        "item/plan/delta",
+        "item/reasoning/textDelta",
+        "item/reasoning/summaryTextDelta",
+        "item/commandExecution/outputDelta",
+        "thread/realtime/transcript/delta",
+    ] {
+        emit_session_notification(
+            &state,
+            "default",
+            "thread-sequence",
+            json!({ "method": method, "params": { "delta": "" } }),
+        )
+        .await;
+    }
     emit_session_notification(
         &state,
         "default",
@@ -2976,6 +2992,7 @@ async fn session_stream_sequence_advances_without_subscribers() {
         .await
         .expect("sequenced event should arrive")
         .expect("sequenced event should be readable");
+    assert_eq!(event["method"], "item/completed");
     let epoch = event
         .get("streamEpoch")
         .and_then(Value::as_str)
@@ -2991,6 +3008,65 @@ async fn session_stream_sequence_advances_without_subscribers() {
     assert_eq!(boundary_epoch, epoch);
     assert_eq!(boundary_sequence, 2);
 
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_stream_boundary_tracks_only_ordered_publications() {
+    let sandbox = unique_test_dir("session-stream-publication");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+
+    let state = test_state(workspace.clone(), vec![workspace], codex_home);
+    let session_id = "thread-publication";
+    let relay = ensure_stream_relay(&state, "default", session_id)
+        .await
+        .unwrap();
+    let mut receiver = relay.subscribe();
+
+    // Cancel a publisher blocked on the relay. Readers must not see a sequence
+    // for an event that was never sent.
+    {
+        let _held = state.relays.lock().await;
+        let blocked = emit_session_notification(
+            &state,
+            "default",
+            session_id,
+            json!({ "method": "item/started" }),
+        );
+        tokio::pin!(blocked);
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+    }
+    let (_, boundary) = session_stream_boundary(&state, "default", session_id).await;
+    assert_eq!(boundary, 0);
+
+    let mut publishers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let state = state.clone();
+        publishers.spawn(async move {
+            for _ in 0..16 {
+                emit_session_notification(
+                    &state,
+                    "default",
+                    session_id,
+                    json!({ "method": "item/agentMessage/delta", "params": { "delta": " " } }),
+                )
+                .await;
+            }
+        });
+    }
+    while let Some(result) = publishers.join_next().await {
+        result.unwrap();
+    }
+    for expected in 1..=128 {
+        let event = receiver.try_recv().unwrap();
+        assert_eq!(event["streamSequence"], expected);
+        assert_eq!(event["streamSequenceStart"], expected);
+    }
+    let (_, boundary) = session_stream_boundary(&state, "default", session_id).await;
+    assert_eq!(boundary, 128);
     let _ = fs::remove_dir_all(sandbox);
 }
 

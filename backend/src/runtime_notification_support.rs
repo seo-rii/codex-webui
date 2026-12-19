@@ -519,7 +519,7 @@ pub(crate) fn notification_turn_id(params: &Value) -> Option<String> {
         })
 }
 
-fn notification_method_is_stream_delta(method: &str) -> bool {
+pub(crate) fn notification_method_is_stream_delta(method: &str) -> bool {
     matches!(
         method,
         "item/agentMessage/delta"
@@ -1578,10 +1578,9 @@ pub(crate) async fn handle_profile_runtime_notification(
         }
         return;
     };
-    let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id)
-        .0
-        .to_string();
+    let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let runtime_key = runtime_session_key(&resolved_profile_id, &session_id);
+    let relay_key = session_relay_key(&resolved_profile_id, &session_id);
     let mut drain_queue_after_publish = false;
     let lifecycle_lock = matches!(
         notification.method.as_str(),
@@ -1685,7 +1684,7 @@ pub(crate) async fn handle_profile_runtime_notification(
                     }),
                 )
                 .await;
-                if session_stream_has_subscribers(state, profile_id, &session_id).await {
+                if session_relay_has_subscribers(state, &relay_key).await {
                     set_session_highlight(state, profile_id, &session_id, None).await;
                 } else {
                     set_session_highlight(
@@ -1736,20 +1735,16 @@ pub(crate) async fn handle_profile_runtime_notification(
                     | "turn/diff/updated"
             ) =>
         {
-            if let Some(turn_id) = notification_turn_id(&notification.params) {
-                let current_active_turn_id =
-                    state.active_turns.lock().await.get(&runtime_key).cloned();
-                if current_active_turn_id.is_none()
+            let active = state.active_turns.lock().await.contains_key(&runtime_key);
+            if !active {
+                if let Some(turn_id) = notification_turn_id(&notification.params)
                     && !terminal_turn_was_recent(state, &runtime_key, &turn_id).await
                 {
                     let session_lock =
                         session_operation_lock(state, &resolved_profile_id, &session_id).await;
                     let _session_guard = session_lock.lock().await;
-                    let current_active_turn_id =
-                        state.active_turns.lock().await.get(&runtime_key).cloned();
-                    if current_active_turn_id.is_none()
-                        && !terminal_turn_was_recent(state, &runtime_key, &turn_id).await
-                    {
+                    let active = state.active_turns.lock().await.contains_key(&runtime_key);
+                    if !active && !terminal_turn_was_recent(state, &runtime_key, &turn_id).await {
                         let current_status = with_ui_state_read(state, profile_id, |ui_state| {
                             Ok(ui_state
                                 .get("runtimeStatusByThreadId")
@@ -1930,7 +1925,7 @@ pub(crate) async fn handle_profile_runtime_notification(
     drop(lifecycle_guard);
 
     if notification_method_is_stream_delta(&notification.method)
-        && !session_stream_has_subscribers(state, profile_id, &session_id).await
+        && !session_relay_has_subscribers(state, &relay_key).await
     {
         return;
     }
@@ -1985,7 +1980,7 @@ pub(crate) async fn handle_profile_runtime_notification(
                     Value::String(runtime_status_from_codex_thread_status(&normalized).to_string());
             }
         }
-        emit_session_notification(state, profile_id, &session_id, event).await;
+        emit_session_relay_event(state, relay_key, event).await;
     }
     if let Some(frame_event) = map_app_server_computer_frame_notification(notification) {
         emit_session_notification(state, profile_id, &session_id, frame_event).await;

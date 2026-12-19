@@ -949,10 +949,7 @@ async fn generate_session_title(
             .cloned()
             .unwrap_or(Value::Null),
     };
-    if thread.get("isSubagent").and_then(Value::as_bool) == Some(true)
-        || thread_agent_nickname(&thread).is_some()
-        || thread_agent_role(&thread).is_some()
-    {
+    if thread_is_subagent(&thread) {
         return Ok(());
     }
     let preview = thread

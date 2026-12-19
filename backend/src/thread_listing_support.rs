@@ -203,7 +203,6 @@ pub(crate) fn build_session_summary_from_thread_payload(
 }
 
 pub(crate) fn project_thread_listing_payload(thread: &Value) -> Value {
-    let object = thread.as_object().cloned().unwrap_or_default();
     let mut projected = serde_json::Map::new();
     for key in [
         "id",
@@ -214,7 +213,6 @@ pub(crate) fn project_thread_listing_payload(thread: &Value) -> Value {
         "createdAt",
         "updatedAt",
         "status",
-        "isSubagent",
         "spawnedSubagent",
         "spawned_subagent",
         "agentNickname",
@@ -223,10 +221,15 @@ pub(crate) fn project_thread_listing_payload(thread: &Value) -> Value {
         "agent_role",
         "source",
     ] {
-        if let Some(value) = object.get(key) {
+        if let Some(value) = thread.get(key) {
             projected.insert(key.to_string(), value.clone());
         }
     }
+    // Classify before dropping native lineage and ephemeral flags.
+    projected.insert(
+        "isSubagent".to_string(),
+        Value::Bool(thread_is_subagent(thread)),
+    );
     Value::Object(projected)
 }
 
@@ -600,6 +603,7 @@ async fn collect_rollout_session_summaries_payload(
         )
         .await?;
         for (candidate, thread) in hydrated_candidates.iter().zip(hydrated_threads.into_iter()) {
+            let Some(thread) = thread else { continue };
             if thread_is_subagent(&thread) {
                 continue;
             }
@@ -725,15 +729,19 @@ async fn merge_missing_runtime_session_summaries(
         if existing.contains(&session_id) {
             continue;
         }
-        let summary = build_lightweight_session_summary_payload(
+        let Some(summary) = build_lightweight_session_summary_payload(
             state,
             profile_id,
             &session_id,
             None,
             &status,
+            LiveSummaryLookup::LocalOnly,
         )
-        .await;
-        if session_summary_matches_filter(&summary, filter) {
+        .await
+        else {
+            continue;
+        };
+        if !thread_is_subagent(&summary) && session_summary_matches_filter(&summary, filter) {
             summaries.push(summary);
         }
     }
@@ -915,6 +923,7 @@ async fn scan_rollout_sessions_with_query_payload(
         )
         .await?;
         for (candidate, thread) in hydrated_candidates.iter().zip(hydrated_threads.into_iter()) {
+            let Some(thread) = thread else { continue };
             if thread_is_subagent(&thread) {
                 continue;
             }
@@ -1439,14 +1448,15 @@ pub(crate) async fn emit_session_summary_updated(
             .as_deref()
             .is_some_and(|status| status == "starting" || is_live_thread_status(status))
         {
-            Ok(build_lightweight_session_summary_payload(
+            build_lightweight_session_summary_payload(
                 &state_for_task,
                 &profile_id,
                 &session_id,
                 preferences_override,
                 effective_status.as_deref().unwrap_or("running"),
+                LiveSummaryLookup::ResolveUnknown,
             )
-            .await)
+            .await
         } else {
             build_session_summary_payload(
                 &state_for_task,
@@ -1456,8 +1466,9 @@ pub(crate) async fn emit_session_summary_updated(
                 effective_status.as_deref(),
             )
             .await
+            .ok()
         };
-        if let Ok(mut summary) = summary {
+        if let Some(mut summary) = summary {
             let session_lock =
                 session_operation_lock(&state_for_task, &resolved_profile_id, &session_id).await;
             let _session_guard = session_lock.lock().await;
@@ -1497,54 +1508,53 @@ pub(crate) async fn emit_session_summary_updated(
     }
 }
 
+enum LiveSummaryLookup {
+    LocalOnly,
+    ResolveUnknown,
+}
+
 async fn build_lightweight_session_summary_payload(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
     preferences_override: Option<Value>,
     status: &str,
-) -> Value {
-    let fallback_summary = || {
-        let (resolved_profile_id, profile) =
-            resolve_runtime_profile_entry(&state.config, profile_id);
-        json!({
-            "id": session_id,
-            "profileId": resolved_profile_id,
-            "profileLabel": profile.label,
-            "profileCodexHome": profile.codex_home.display().to_string(),
-            "name": Value::Null,
-            "preview": "",
-            "queueCount": 0,
-            "highlight": Value::Null,
-            "pinned": false,
-            "archived": false,
-            "cwd": Value::Null,
-            "model": Value::Null,
-            "tags": [],
-            "folderIds": [],
-            "isSubagent": false,
-            "agentNickname": Value::Null,
-            "agentRole": Value::Null,
-            "accountEmail": Value::Null,
-            "accountType": Value::Null,
-            "status": status,
-            "createdAt": 0,
-            "updatedAt": now_unix_ms()
-        })
+    lookup: LiveSummaryLookup,
+) -> Option<Value> {
+    let snapshot = read_session_listing_ui_snapshot(state, profile_id)
+        .await
+        .ok()?;
+    let thread = match read_local_thread_metadata_payload(state, profile_id, session_id)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(thread) => thread,
+        // A UI-created session has preferences even before the first rollout is written.
+        None if preferences_override.is_some()
+            || snapshot.preferences_by_thread_id.contains_key(session_id) =>
+        {
+            json!({"id": session_id, "updatedAt": now_unix_ms()})
+        }
+        // Workers also emit turn/started. Only the debounced notification may
+        // consult app-server for an unknown id. List and turn-start stay local.
+        None if matches!(lookup, LiveSummaryLookup::ResolveUnknown) => {
+            read_thread_payload(state, profile_id, session_id, false)
+                .await
+                .ok()?
+        }
+        None => return None,
     };
-    match read_local_thread_metadata_payload(state, profile_id, session_id).await {
-        Ok(Some(thread)) => match read_session_listing_ui_snapshot(state, profile_id).await {
-            Ok(snapshot) => build_session_summary_from_thread_payload(
-                &thread,
-                &snapshot,
-                preferences_override,
-                Some(status),
-            )
-            .unwrap_or_else(|_| fallback_summary()),
-            Err(_) => fallback_summary(),
-        },
-        _ => fallback_summary(),
+    if thread.get("id").and_then(Value::as_str) != Some(session_id) {
+        return None;
     }
+    build_session_summary_from_thread_payload(
+        &thread,
+        &snapshot,
+        preferences_override,
+        Some(status),
+    )
+    .ok()
 }
 
 pub(crate) async fn emit_session_status_summary_updated(
@@ -1569,14 +1579,18 @@ pub(crate) async fn emit_session_status_summary_updated(
     }
     let effective_status =
         current_session_summary_status(state, profile_id, session_id, status).await;
-    let summary = build_lightweight_session_summary_payload(
+    let Some(summary) = build_lightweight_session_summary_payload(
         state,
         profile_id,
         session_id,
         preferences_override,
         &effective_status,
+        LiveSummaryLookup::LocalOnly,
     )
-    .await;
+    .await
+    else {
+        return;
+    };
     emit_profile_global_notification(
         state,
         profile_id,

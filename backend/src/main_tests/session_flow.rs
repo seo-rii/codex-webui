@@ -2016,6 +2016,181 @@ async fn session_detail_uses_direct_rollout_lookup_when_rollout_index_cache_miss
     let _ = fs::remove_dir_all(sandbox);
 }
 
+#[test]
+fn worker_thread_classification_preserves_native_and_rollout_evidence() {
+    let spawned = json!({"source":{"subAgent":{"thread_spawn":{
+        "parent_thread_id":"parent","agent_nickname":" Scout ","agent_role":"explorer"
+    }}}});
+    assert_eq!(thread_agent_nickname(&spawned).as_deref(), Some("Scout"));
+    assert_eq!(thread_agent_role(&spawned).as_deref(), Some("explorer"));
+    for thread in [
+        spawned,
+        json!({"source":{"subAgent":"review"}}),
+        json!({"source":{"subagent":"compact"}}),
+        json!({"source":{"internal":"guardian"}}),
+        json!({"parentThreadId":"parent","isSubagent":false}),
+        json!({"parent_thread_id":"parent"}),
+        json!({"attachedToThreadId":"owner"}),
+        json!({"attached_to_thread_id":"owner"}),
+        json!({"ephemeral":true,"source":"appServer"}),
+        json!({"spawnedSubagent":1}),
+    ] {
+        assert!(
+            thread_is_subagent(&project_thread_listing_payload(&thread)),
+            "{thread}"
+        );
+    }
+    for thread in [
+        json!({"source":"appServer","name":null,"preview":"","parentThreadId":null}),
+        json!({"source":"cli","sessionId":"tree","forkedFromId":"origin"}),
+        json!({"source":{"custom":"worker"},"agent_nickname":"  ","ephemeral":false}),
+    ] {
+        assert!(
+            !thread_is_subagent(&project_thread_listing_payload(&thread)),
+            "{thread}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_threads_do_not_reappear_in_running_lists_with_partial_metadata() {
+    let sandbox = unique_test_dir("session-worker-partial");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let mut state = test_state(workspace.clone(), vec![workspace.clone()], home.clone());
+    let mut config = (*state.config).clone();
+    config.config_file_path = Some(sandbox.join("isolated-codex-webui.yml"));
+    config.profiles.insert(
+        "second".to_string(),
+        RuntimeProfile {
+            label: "Second".to_string(),
+            codex_home: sandbox.join("second-home"),
+            data_dir: sandbox.join(".data/profiles/second"),
+        },
+    );
+    state.config = Arc::new(config);
+    let parent = "019e0000-0000-7000-8000-000000000021";
+    let child = "019e0000-0000-7000-8000-000000000022";
+    let pending = "019e0000-0000-7000-8000-000000000023";
+    for (id, prompt, extra) in [
+        (parent, "Main question", None),
+        (child, "", Some(r#","parent_thread_id":"parent""#)),
+    ] {
+        write_rollout_fixture(
+            &home,
+            false,
+            "2026/04/24",
+            "2026-04-24T01-00-00",
+            id,
+            &workspace,
+            prompt,
+            &[],
+            extra,
+        );
+        let title = if id == child { "New session" } else { "" };
+        write_state_thread_fixture(
+            &home, id, title, "", &workspace, false, 1, 2, None, None, false,
+        );
+    }
+    fs::write(
+        home.join(format!("sessions/rollout-{pending}.jsonl")),
+        r#"{"type":"session_meta""#,
+    )
+    .unwrap();
+    for id in [child, pending] {
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(runtime_session_key("default", id), format!("turn-{id}"));
+    }
+    let payload = list_sessions_payload(
+        &state,
+        "default",
+        false,
+        None,
+        20,
+        &SessionFilterCriteria::default(),
+    )
+    .await
+    .unwrap();
+    let sessions = payload["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{payload}");
+    assert_eq!(sessions[0]["id"], parent);
+    assert_eq!(sessions[0]["name"], "Main question");
+    assert!(thread_is_subagent(
+        &read_local_thread_metadata_payload(&state, "default", child)
+            .await
+            .unwrap()
+            .unwrap()
+    ));
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_thread_live_summary_waits_for_identity_and_keeps_known_ui_titles() {
+    let sandbox = unique_test_dir("session-worker-summary");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], home);
+    let client = app_server_client(&state, "default").await.unwrap();
+    let mut receiver = ensure_global_relay(&state, "default")
+        .await
+        .unwrap()
+        .subscribe();
+    for (id, fields) in [
+        (
+            "unknown",
+            json!({"readError":{"message":"thread not loaded"}}),
+        ),
+        ("child", json!({"parentThreadId":"parent"})),
+        (
+            "untitled",
+            json!({"source":"cli","parentThreadId":null,"preview":""}),
+        ),
+    ] {
+        let mut thread = fields;
+        thread["id"] = json!(id);
+        client
+            .request("thread/seed", json!({"thread":thread}))
+            .await
+            .unwrap();
+        emit_session_summary_updated(&state, "default", id, None, Some("running")).await;
+        let task = state
+            .session_summary_update_tasks
+            .lock()
+            .await
+            .remove(&format!("default:{id}"))
+            .unwrap();
+        task.await.unwrap();
+        if id == "unknown" {
+            assert!(receiver.try_recv().is_err());
+        } else {
+            let event = receiver.try_recv().unwrap();
+            assert_eq!(event["params"]["session"]["id"], id);
+            assert_eq!(event["params"]["session"]["isSubagent"], id == "child");
+        }
+    }
+    with_ui_state_write(&state, "default", |ui| {
+        ui["preferencesByThreadId"]["known"] = json!({"cwd":"/work"});
+        ui["sessionMetaByThreadId"]["known"] = json!({"name":"Saved title"});
+        Ok(())
+    })
+    .await
+    .unwrap();
+    emit_session_status_summary_updated(&state, "default", "known", None, "starting").await;
+    let event = receiver.try_recv().unwrap();
+    let summary = &event["params"]["session"];
+    assert_eq!(summary["name"], "Saved title");
+    assert_eq!(summary["cwd"], "/work");
+    assert_eq!(summary["status"], "starting");
+    let _ = fs::remove_dir_all(sandbox);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_server_listing_filters_projected_state_db_subagents() {
     let sandbox = unique_test_dir("session-app-server-subagent-listing");

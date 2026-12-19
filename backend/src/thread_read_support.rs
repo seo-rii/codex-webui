@@ -8,65 +8,41 @@ pub(crate) fn is_unmaterialized_thread_error_message(message: &str) -> bool {
         || lowered.contains("no rollout found for thread id")
 }
 
+// App-server v2 uses `subAgent`; rollouts and state.db use `subagent`.
+fn subagent_source(source: &Value) -> Option<&Value> {
+    source.get("subAgent").or_else(|| source.get("subagent"))
+}
+
+fn thread_agent_field<'a>(thread: &'a Value, camel: &str, snake: &str) -> Option<&'a str> {
+    let spawn = thread
+        .get("source")
+        .and_then(subagent_source)
+        .and_then(|agent| agent.get("thread_spawn"));
+    [Some(thread), spawn]
+        .into_iter()
+        .flatten()
+        .find_map(|entry| {
+            [camel, snake].into_iter().find_map(|key| {
+                entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+}
+
 pub(crate) fn thread_agent_nickname(thread: &Value) -> Option<String> {
-    thread
-        .get("agentNickname")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            thread
-                .get("agent_nickname")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            thread
-                .get("source")
-                .and_then(|value| value.get("subagent"))
-                .and_then(|value| value.get("thread_spawn"))
-                .and_then(|value| value.get("agent_nickname"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
+    thread_agent_field(thread, "agentNickname", "agent_nickname").map(str::to_owned)
 }
 
 pub(crate) fn thread_agent_role(thread: &Value) -> Option<String> {
-    thread
-        .get("agentRole")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            thread
-                .get("agent_role")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            thread
-                .get("source")
-                .and_then(|value| value.get("subagent"))
-                .and_then(|value| value.get("thread_spawn"))
-                .and_then(|value| value.get("agent_role"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        })
+    thread_agent_field(thread, "agentRole", "agent_role").map(str::to_owned)
 }
 
 pub(crate) fn thread_source_marks_subagent(source: &Value) -> bool {
-    if let Some(subagent) = source.get("subagent") {
-        match subagent {
+    if let Some(worker) = subagent_source(source).or_else(|| source.get("internal")) {
+        match worker {
             Value::Object(value) if !value.is_empty() => return true,
             Value::String(value) if !value.trim().is_empty() => return true,
             _ => {}
@@ -81,37 +57,49 @@ pub(crate) fn thread_source_marks_subagent(source: &Value) -> bool {
         return false;
     };
     let source_text = source_text.to_ascii_lowercase();
-    // Codex keeps non-interactive worker sessions out of the default thread list.
-    // The web UI maps those to the existing hidden-subagent path for compatibility.
-    source_text == "exec"
-        || source_text == "subagent"
-        || source_text.starts_with("subagent_")
+    // Keep non-interactive worker sessions out of the ordinary session list.
+    matches!(
+        source_text.as_str(),
+        "exec"
+            | "subagent"
+            | "subagentreview"
+            | "subagentcompact"
+            | "subagentthreadspawn"
+            | "subagentother"
+            | "memory_consolidation"
+    ) || source_text.starts_with("subagent_")
         || source_text.starts_with("internal_")
-        || source_text == "memory_consolidation"
 }
 
 pub(crate) fn thread_is_subagent(thread: &Value) -> bool {
-    thread
-        .get("isSubagent")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || thread
-            .get("spawnedSubagent")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || thread
-            .get("spawned_subagent")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || thread
-            .get("spawned_subagent")
-            .and_then(Value::as_i64)
-            .is_some_and(|value| value != 0)
+    // A fork or a shared sessionId alone does not make a thread a child.
+    // Private title/translation threads are ephemeral even without a parent.
+    thread.get("ephemeral").and_then(Value::as_bool) == Some(true)
+        || ["isSubagent", "spawnedSubagent", "spawned_subagent"]
+            .iter()
+            .any(|key| {
+                thread.get(*key).is_some_and(|flag| {
+                    flag.as_bool() == Some(true) || flag.as_i64().is_some_and(|n| n != 0)
+                })
+            })
+        || [
+            "parentThreadId",
+            "parent_thread_id",
+            "attachedToThreadId",
+            "attached_to_thread_id",
+        ]
+        .iter()
+        .any(|key| {
+            thread
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+        })
         || thread
             .get("source")
             .is_some_and(thread_source_marks_subagent)
-        || thread_agent_nickname(thread).is_some()
-        || thread_agent_role(thread).is_some()
+        || thread_agent_field(thread, "agentNickname", "agent_nickname").is_some()
+        || thread_agent_field(thread, "agentRole", "agent_role").is_some()
 }
 
 pub(crate) fn normalize_session_item_type_name(item_type: &str) -> &str {

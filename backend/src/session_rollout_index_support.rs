@@ -389,6 +389,7 @@ fn read_rollout_thread_metadata_from_path(
     let mut cwd = Value::Null;
     let mut preview = None;
     let mut name = None;
+    let mut has_session_meta = false;
     let mut is_subagent = false;
     let mut agent_nickname = Value::Null;
     let mut agent_role = Value::Null;
@@ -422,6 +423,7 @@ fn read_rollout_thread_metadata_from_path(
 
         if record_type == "session_meta" {
             let payload = parsed.get("payload").unwrap_or(&Value::Null);
+            has_session_meta |= payload.is_object();
             session_id = payload
                 .get("id")
                 .and_then(Value::as_str)
@@ -448,23 +450,13 @@ fn read_rollout_thread_metadata_from_path(
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .or(name);
-            is_subagent = payload
-                .get("source")
-                .is_some_and(thread_source_marks_subagent)
-                || payload
-                    .get("agent_nickname")
-                    .and_then(Value::as_str)
-                    .is_some();
-            agent_nickname = payload
-                .get("agent_nickname")
-                .cloned()
-                .or_else(|| payload.get("agentNickname").cloned())
-                .unwrap_or(Value::Null);
-            agent_role = payload
-                .get("agent_role")
-                .cloned()
-                .or_else(|| payload.get("agentRole").cloned())
-                .unwrap_or(Value::Null);
+            is_subagent |= thread_is_subagent(payload);
+            if let Some(nickname) = thread_agent_nickname(payload) {
+                agent_nickname = Value::String(nickname);
+            }
+            if let Some(role) = thread_agent_role(payload) {
+                agent_role = Value::String(role);
+            }
         } else if record_type == "event_msg" {
             let payload = parsed.get("payload").unwrap_or(&Value::Null);
             if payload.get("type").and_then(Value::as_str) == Some("thread_name_updated") {
@@ -523,6 +515,10 @@ fn read_rollout_thread_metadata_from_path(
         }
     }
 
+    // A file can be visible by UUID before the first complete record is written.
+    if !has_session_meta && name.is_none() && preview.is_none() {
+        return None;
+    }
     let session_id = session_id?;
     Some(json!({
         "id": session_id,
@@ -878,6 +874,12 @@ pub(crate) async fn read_state_thread_metadata_by_session_id(
         }
     };
     if let Some(thread) = thread.as_mut() {
+        if needs_rollout_metadata(thread)
+            && let Some(rollout) =
+                read_rollout_thread_metadata_by_session_id(state, profile_id, session_id).await?
+        {
+            fill_missing_thread_metadata(thread, rollout);
+        }
         merge_candidate_metadata_into_thread(
             thread,
             &json!({
@@ -897,12 +899,39 @@ pub(crate) async fn read_state_thread_metadata_by_session_id(
     Ok(thread)
 }
 
+// The state row can be inserted before the first prompt or spawn edge.
+// Restrict the extra rollout read to unclassified rows with no title or preview.
+fn needs_rollout_metadata(thread: &Value) -> bool {
+    let name = thread.get("name").and_then(Value::as_str);
+    (is_placeholder_thread_name(name)
+        || name.is_some_and(|name| name.trim().eq_ignore_ascii_case("New session")))
+        && thread
+            .get("preview")
+            .and_then(Value::as_str)
+            .is_none_or(|text| text.trim().is_empty())
+        && !thread_is_subagent(thread)
+}
+
+fn fill_missing_thread_metadata(thread: &mut Value, mut rollout: Value) {
+    for key in [
+        "name",
+        "preview",
+        "isSubagent",
+        "agentNickname",
+        "agentRole",
+    ] {
+        if !rollout[key].is_null() {
+            thread[key] = rollout[key].take();
+        }
+    }
+}
+
 pub(crate) async fn hydrate_rollout_candidates_to_threads_payload(
     state: &AppState,
     profile_id: &str,
     archived: bool,
     candidates: &[Value],
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<Vec<Option<Value>>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -940,12 +969,9 @@ pub(crate) async fn hydrate_rollout_candidates_to_threads_payload(
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mut thread = metadata_by_id.remove(session_id);
-        if let Some(payload) = thread.as_mut() {
-            merge_candidate_metadata_into_thread(payload, candidate, archived);
-        } else {
+        let thread = metadata_by_id.remove(session_id);
+        if thread.as_ref().is_none_or(needs_rollout_metadata) {
             fallback_candidates.push(candidate.clone());
-            continue;
         }
         if let Some(mut payload) = thread {
             merge_candidate_metadata_into_thread(&mut payload, candidate, archived);
@@ -984,18 +1010,24 @@ pub(crate) async fn hydrate_rollout_candidates_to_threads_payload(
             format!("Failed to batch hydrate session rollout metadata: {error}"),
         )
     })?;
-    threads_by_id.extend(fallback_threads);
-
-    let mut threads = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let Some(session_id) = candidate.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(thread) = threads_by_id.remove(session_id) {
-            threads.push(thread);
+    for (session_id, rollout) in fallback_threads {
+        if let Some(thread) = threads_by_id.get_mut(&session_id) {
+            fill_missing_thread_metadata(thread, rollout);
+        } else {
+            threads_by_id.insert(session_id, rollout);
         }
     }
-    Ok(threads)
+    // Retain the position of incomplete files so search never pairs the next
+    // thread with a different candidate's title or full-text path.
+    Ok(candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| threads_by_id.remove(id))
+        })
+        .collect())
 }
 
 pub(crate) async fn search_state_thread_ids_payload(

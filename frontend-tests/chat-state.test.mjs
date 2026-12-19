@@ -629,6 +629,27 @@ test("an inferred expansion cannot demote a confirmed legacy answer", () => {
   }
 });
 
+test("a late native prefix cannot truncate a settled reply with or without a replay id", () => {
+  for (const priorId of ["turn-1:agent:17", "native"]) {
+    for (const finish of ["item/completed", "turn/completed"]) {
+      const reply = { id: priorId, type: "agentMessage", phase: "final_answer", text: "Complete answer" };
+      const native = { ...reply, id: "native", text: "Complete" };
+      let state = createConversationState(detailWithItems([reply], "completed"));
+      const emit = (method, params) => {
+        state = applyStreamEvent(state, { kind: "notification", method, params: { turnId: "turn-1", ...params } });
+        const view = getTurnHistoryItems(state.thread.turns[0]);
+        assert.equal(view.finalAgentItem?.text, reply.text, `${priorId} / ${method}`);
+        assert.deepEqual(view.collapsedItems, []);
+      };
+      emit("item/started", { item: { ...native, text: "" } });
+      emit("item/agentMessage/delta", { itemId: native.id, delta: native.text });
+      if (finish === "item/completed") emit(finish, { item: native });
+      else emit(finish, { turn: { id: "turn-1", status: "completed", items: [native] } });
+      emit("item/agentMessage/delta", { itemId: native.id, delta: " answer" });
+    }
+  }
+});
+
 test("a shorter native final replaces an in-flight answer before the next completion read", () => {
   const answer = { id: "native", type: "agentMessage", phase: "final_answer", text: "Done" };
   const draft = { ...answer, text: "A much longer temporary answer" };

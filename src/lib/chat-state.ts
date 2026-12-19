@@ -196,7 +196,7 @@ function alignFinalMessageId(turn: CodexTurn, incoming: CodexItem[], final: Code
   // text and provenance across the ID change before dropping that row.
   const existing = turn.items.find((item) => item.id === final.id);
   if (!existing) return turn.items.map((item) => item === alias ? { ...item, id: final.id } : item);
-  return turn.items.filter((item) => item !== alias).map((item) => item === existing ? mergeItem(alias, item) : item);
+  return turn.items.filter((item) => item !== alias).map((item) => item === existing ? mergeItem(alias, item, turn) : item);
 }
 
 function upsertItem(turn: CodexTurn, item: CodexItem, completed = false) {
@@ -220,7 +220,7 @@ function upsertItem(turn: CodexTurn, item: CodexItem, completed = false) {
     return;
   }
   const items = [...turn.items];
-  items[index] = mergeItem(items[index], normalizedItem);
+  items[index] = mergeItem(items[index], normalizedItem, turn);
   turn.items = items;
 }
 
@@ -390,12 +390,25 @@ function commandTextLength(command: unknown) {
   return Array.isArray(command) ? command.join(" ").trim().length : 0;
 }
 
-function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem): CodexItem {
+function isSettledReply(turn: CodexTurn, item: CodexItem) {
+  // Test lifecycle metadata first to avoid scanning a growing live string on every delta.
+  return item.type === "agentMessage" &&
+    (item.lifecycleStatus === "completed" ||
+      (!item.lifecycleStatus && isExplicitFinal(item) && !turn.completionInferred && terminalHistoryStatuses.has(turn.status))) &&
+    hasMessageText(item);
+}
+
+function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem, turn?: CodexTurn): CodexItem {
   const normalizedIncomingItem = normalizeItem(incomingItem);
   if (!existingItem) {
     return normalizedIncomingItem;
   }
   const normalizedExistingItem = normalizeItem(existingItem);
+  // A replay can have a complete answer without a native lifecycle marker.
+  // Carry its status across ID reconciliation before merging a late prefix.
+  if (turn && !normalizedExistingItem.lifecycleStatus && isSettledReply(turn, normalizedExistingItem)) {
+    normalizedExistingItem.lifecycleStatus = "completed";
+  }
   if (existingItem.completionLineage && !incomingItem.completionLineage && incomingItem.languageBridgeTranslated &&
       originalMessageText(existingItem) !== originalMessageText(incomingItem)) {
     return existingItem;
@@ -454,7 +467,7 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem)
     // A native completion can correct a much longer draft before the
     // authoritative tail read arrives. Sparse snapshots still merge below.
     merged.text = normalizedIncomingItem.text;
-  } else if (merged.type === "agentMessage" && existingItem.lifecycleStatus === "completed" &&
+  } else if (merged.type === "agentMessage" && normalizedExistingItem.lifecycleStatus === "completed" &&
       incomingItem.lifecycleStatus === "inProgress" && hasMessageText(normalizedExistingItem)) {
     merged.text = normalizedExistingItem.text;
   } else if ("text" in normalizedExistingItem || "text" in normalizedIncomingItem) {
@@ -505,13 +518,13 @@ function mergeItem(existingItem: CodexItem | undefined, incomingItem: CodexItem)
   if (incomingItem.tool !== undefined || existingItem.tool !== undefined) {
     merged.tool = incomingItem.tool ?? existingItem.tool;
   }
-  if (incomingItem.lifecycleStatus !== undefined || existingItem.lifecycleStatus !== undefined) {
-    const incomingLifecycle = String(incomingItem.lifecycleStatus ?? "");
-    const existingLifecycle = String(existingItem.lifecycleStatus ?? "");
+  if (incomingItem.lifecycleStatus !== undefined || normalizedExistingItem.lifecycleStatus !== undefined) {
+    const incomingLifecycle = incomingItem.lifecycleStatus;
+    const existingLifecycle = normalizedExistingItem.lifecycleStatus;
     merged.lifecycleStatus =
       existingLifecycle === "completed" && incomingLifecycle === "inProgress"
-        ? existingItem.lifecycleStatus
-        : (incomingItem.lifecycleStatus ?? existingItem.lifecycleStatus);
+        ? existingLifecycle
+        : (incomingLifecycle ?? existingLifecycle);
   }
   if (incomingItem.status !== undefined || existingItem.status !== undefined) {
     const incomingStatus = String(incomingItem.status ?? "");
@@ -1301,7 +1314,7 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     const existing = turn.items[index];
     if (method === "item/agentMessage/delta" &&
         (existing?.completionLineage || existing?.languageBridgeTranslated ||
-         (existing?.lifecycleStatus === "completed" && hasMessageText(existing)))) {
+         (existing && isSettledReply(turn, existing)))) {
       return current;
     }
     const delta = String(params.delta ?? "");
@@ -1319,9 +1332,10 @@ export function applyStreamEvent(current: ConversationState, event: StreamEvent)
     } else {
       const type = method === "item/agentMessage/delta" ? "agentMessage" : method === "item/plan/delta" ? "plan" : "reasoning";
       item = {
-        ...(existing ?? { id: itemId, type, ...(type === "agentMessage" ? { lifecycleStatus: "inProgress" } : {}) }),
+        ...(existing ?? { id: itemId, type }),
         text: String(existing?.text ?? "") + delta
       };
+      if (!existing && type === "agentMessage") item.lifecycleStatus = "inProgress";
     }
     const items = turn.items.slice();
     items[index < 0 ? items.length : index] = item;

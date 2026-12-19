@@ -526,3 +526,344 @@ test("opens local media on demand and keeps the original download and source ava
     fs.rmSync(directory, { recursive: true });
   }
 });
+
+test("nonblocking questions stay actionable alongside streaming and leave the composer intact", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "previous" }],
+    ["event_msg", { type: "user_message", message: "Start from a real session" }],
+    ["event_msg", { type: "task_complete", turn_id: "previous", last_agent_message: "Previous reply" }]
+  ]);
+  const turnId = "asking";
+  const questions = [
+    { title: "Which palette?", options: ["Ocean", "Forest"] },
+    { title: "Any other requirements?", options: null },
+    { title: "Optional comments?", options: null }
+  ];
+  const questionItem = {
+    id: "ask-01", type: "agentMessage", phase: "final_answer", delivery: "async", questions,
+    text: "Which palette?\n- Ocean\n- Forest\n\nAny other requirements?\n\nOptional comments?"
+  };
+  const sends: { method: string; params: Record<string, unknown> }[] = [];
+  let client: WebSocketRoute;
+  let live = false;
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message));
+      if (request.params?.sessionId === sessionId) {
+        if (request.method === "session/subscribe") client = socket;
+        if (live && ["session/get", "session/latestCompletedTurn/get"].includes(request.method)) return;
+        if (live && ["turn/steer", "turn/start", "turn/abort", "approval/resolve", "session/draft/clear"].includes(request.method)) {
+          sends.push(request);
+          socket.send(JSON.stringify({ kind: "response", id: request.id, ok: true, result: { ok: true, turnId } }));
+          return;
+        }
+      }
+      server.send(message);
+    });
+  });
+  const emit = (event: object) => client.send(JSON.stringify({ kind: "event", sessionId, event }));
+  const notify = (method: string, params: object) => emit({ kind: "notification", method, params });
+  const ask = (id: string, isBlocking: boolean) => emit({
+    kind: "serverRequest", method: "item/tool/requestUserInput", id, params: {
+      threadId: sessionId, turnId, itemId: "rpc-" + id, isBlocking, autoResolutionMs: 0,
+      questions: [
+        { id: "color", header: "Contrast", question: "Contrast " + id, options: [{ label: "High", description: "Easier to read" }] },
+        { id: "extra", question: "Extra " + id, isSecret: true }
+      ]
+    }
+  });
+  try {
+    await page.clock.install();
+    await page.goto(baseURL + "/?session=" + sessionId);
+    await expect(page.locator('[data-turn-id="previous"] .final-reply')).toContainText("Previous reply");
+    await expect.poll(() => Boolean(client)).toBe(true);
+    await page.clock.pauseAt(new Date(Date.now() + 5_000));
+    await page.clock.runFor(100);
+    live = true;
+    const draft = "My separate follow-up";
+    await page.locator(".composer-textarea").fill(draft);
+    notify("turn/started", { turn: { id: turnId, status: "inProgress", items: [] } });
+    notify("item/completed", { turnId, item: { ...questionItem, id: turnId + ":agent:145" } });
+    const turn = page.locator('[data-turn-id="asking"]');
+    const cards = page.getByTestId("user-questions");
+    const palette = cards.filter({ hasText: "Which palette?" });
+    const extra = cards.filter({ hasText: "Any other requirements?" });
+    const optional = cards.filter({ hasText: "Optional comments?" });
+    await page.clock.runFor(48);
+    await expect(cards).toHaveCount(3);
+    await expect(palette.getByRole("button", { name: "Ocean" })).toHaveAttribute("aria-pressed", "true");
+    await extra.getByRole("textbox").fill("Use larger type");
+    notify("item/completed", { turnId, item: { id: "update", type: "agentMessage", phase: "final_answer",
+      delivery: "async", text: "Still checking the layout" } });
+    await page.clock.runFor(48);
+    await expect(turn.getByTestId("async-message")).toContainText("Still checking the layout");
+    await expect(turn.getByTestId("final-reply")).toHaveCount(0);
+    await expect(turn.locator(".work-toggle")).toHaveCount(0);
+    await expect(extra.getByRole("textbox")).toHaveValue("Use larger type");
+    await optional.getByRole("button", { name: "Skip" }).click();
+    await expect(optional).toContainText("Skipped");
+    // An event-only replay can reach us before the native ID. The blank
+    // start and authoritative completion must preserve focus and drafts.
+    await extra.getByRole("textbox").focus();
+    notify("item/started", { turnId, item: { ...questionItem, text: "", questions: null } });
+    notify("item/completed", { turnId, item: questionItem });
+    await page.clock.runFor(32);
+    await expect(cards).toHaveCount(3);
+    await expect(extra.getByRole("textbox")).toHaveValue("Use larger type");
+    await expect(extra.getByRole("textbox")).toBeFocused();
+    await expect(optional).toContainText("Skipped");
+    expect(sends).toHaveLength(0);
+    await palette.getByRole("button", { name: "Forest" }).click();
+    await palette.getByRole("button", { name: "Send answer" }).click();
+    await expect(palette).toContainText("Answered");
+    await extra.getByRole("button", { name: "Send answer" }).click();
+    await expect(extra).toContainText("Answered");
+    expect(sends).toHaveLength(2);
+    for (const [index, answer] of ["Forest", "Use larger type"].entries()) {
+      const prompt = "<send_user_message_question_reply>\n" + JSON.stringify([{
+        questionItemId: JSON.stringify(["request_user_input_async", questionItem.id, index]),
+        question: questions[index].title, answer
+      }]) + "\n</send_user_message_question_reply>";
+      expect(sends[index]).toMatchObject({ method: "turn/steer", params: {
+        sessionId, activeTurnId: turnId, prompt, attachmentIds: [], skills: []
+      }});
+      notify("item/completed", { turnId, item: { type: "userMessage", id: "answer-" + index, text: prompt } });
+    }
+    await expect(turn.locator(".user-bubble")).toHaveCount(2);
+    await expect(turn.locator(".user-bubble").first()).toContainText("Forest");
+    await expect(turn).not.toContainText("send_user_message_question_reply");
+    await expect(page.locator(".composer-textarea")).toHaveValue(draft);
+
+    ask("42", false);
+    ask("43", true);
+    const rpc = cards.filter({ hasText: "Contrast 42" });
+    const blocking = cards.filter({ hasText: "Contrast 43" });
+    await expect(rpc).toBeVisible();
+    await expect(blocking).toContainText("Input Required");
+    await expect(blocking.getByRole("button", { name: "Skip" })).toHaveCount(0);
+    await rpc.getByRole("button", { name: /High/ }).click();
+    await rpc.locator('input[type="password"]').fill("fixture");
+    await expect(blocking.locator('input[type="password"]')).toHaveValue("");
+    await rpc.getByRole("button", { name: "Send answer" }).click();
+    await expect(rpc).toHaveCount(0);
+    expect(sends[2]).toMatchObject({ method: "approval/resolve", params: {
+      sessionId, requestId: "42", result: { answers: { color: { answers: ["High"] }, extra: { answers: ["fixture"] } } }
+    }});
+    notify("serverRequest/resolved", { requestId: 43 });
+    await expect(blocking).toHaveCount(0);
+    ask("44", false);
+    await cards.filter({ hasText: "Contrast 44" }).getByRole("button", { name: "Skip" }).click();
+    await expect(cards).toHaveCount(3);
+    expect(sends[3]).toMatchObject({ method: "approval/resolve", params: {
+      requestId: "44", result: { answers: {} }
+    }});
+    // A reply from another client should close only its own question. The
+    // other question stays editable until the originating turn finishes.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const followUp = { ...questionItem, id: "more", questions: [
+      { title: "Approval from your team?" },
+      { title: "Any remaining notes?", options: ["a".repeat(160)] }
+    ] };
+    notify("item/completed", { turnId, item: followUp });
+    const remote = cards.filter({ hasText: "Approval from your team?" });
+    const notes = cards.filter({ hasText: "Any remaining notes?" });
+    await page.clock.runFor(32);
+    await expect(remote.getByRole("textbox")).toBeEditable();
+    notify("item/completed", { turnId, item: { id: "remote-answer", type: "userMessage", text:
+      "<send_user_message_question_reply>" + JSON.stringify({
+        questionItemId: JSON.stringify(["request_user_input_async", "more", 0]),
+        question: followUp.questions[0].title, answer: "Yes"
+      }) + "</send_user_message_question_reply>"
+    }});
+    await expect(remote.getByRole("button")).toHaveCount(0);
+    await expect(remote).toContainText("Answered");
+    await expect(notes.getByRole("textbox")).toBeEditable();
+    expect(await notes.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= window.innerWidth)).toBe(true);
+    const final = { id: "done", type: "agentMessage", phase: "final_answer", text: "Final design is ready" };
+    notify("turn/completed", { turn: { id: turnId, status: "completed", items: [final] } });
+    await expect(turn.getByTestId("final-reply").locator(".markdown-body")).toHaveText(final.text);
+    await expect(turn.getByTestId("user-questions").getByRole("button")).toHaveCount(0);
+    await expect(page.locator(".composer-textarea")).toHaveValue(draft);
+    expect(sends).toHaveLength(4);
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});
+
+test("restored questions pair with their replies and never replace the final message", async ({ page, baseURL }, testInfo) => {
+  const turnId = "answered";
+  const questions = [{ title: "Choose a size", options: ["Small", "Large"] }];
+  const answer = "<send_user_message_question_reply>\n" + JSON.stringify([{
+    questionItemId: JSON.stringify(["request_user_input_async", "ask-id", 0]),
+    question: questions[0].title, answer: "Large"
+  }]) + "\n</send_user_message_question_reply>";
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: turnId }],
+    ["event_msg", { type: "user_message", message: "Make a diagram" }],
+    ["response_item", { type: "function_call", name: "request_user_input_async", namespace: "message_user",
+      call_id: "ask-id", arguments: JSON.stringify({ questions }) }],
+    ["event_msg", { type: "agent_message", message: "Choose a size\n- Small\n- Large",
+      phase: "final_answer", delivery: "async", questions }],
+    ["event_msg", { type: "user_message", message: answer }],
+    ["event_msg", { type: "agent_message", message: "Rendering the diagram", phase: "final_answer", delivery: "async" }],
+    ["event_msg", { type: "agent_message", message: "Diagram complete", phase: "final_answer" }],
+    ["event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Diagram complete" }]
+  ]);
+  try {
+    await login(page);
+    await page.goto(baseURL + "/?session=" + sessionId);
+    const turn = page.locator('[data-turn-id="answered"]');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await page.reload();
+      await expect(turn.getByTestId("final-reply").locator(".markdown-body")).toHaveText("Diagram complete");
+      const card = turn.getByTestId("user-questions");
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText("Choose a size");
+      await expect(card).toContainText("Answered");
+      await expect(card.getByRole("button")).toHaveCount(0);
+      await expect(turn.locator(".user-bubble").last()).toContainText("Large");
+      await expect(turn.getByTestId("async-message")).toHaveText(/Rendering the diagram/);
+      await expect(turn).not.toContainText("send_user_message_question_reply");
+    }
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});
+
+test("session updates remove misclassified children and preserve ordinary untitled threads", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "root" }],
+    ["event_msg", { type: "user_message", message: "Root workspace" }],
+    ["event_msg", { type: "task_complete", turn_id: "root", last_agent_message: "Ready" }]
+  ]);
+  let client: WebSocketRoute;
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message));
+      if (request.method === "session/subscribe" && request.params.sessionId === sessionId) client = socket;
+      server.send(message);
+    });
+  });
+  const update = (id: string, extra: object = {}) => client.send(JSON.stringify({
+    kind: "globalEvent",
+    event: { kind: "notification", method: "codex-webui/sessionSummaryUpdated", params: {
+      profileId: "default",
+      session: {
+        id, name: "New session", preview: "", isSubagent: false, status: "running", archived: false,
+        cwd: process.cwd(), createdAt: Date.now(), updatedAt: Date.now(), tags: [], pinned: false, ...extra
+      }
+    }}
+  }));
+  try {
+    await page.goto(baseURL + "/?session=" + sessionId);
+    await expect(page.locator('[data-turn-id="root"] .final-reply')).toContainText("Ready");
+    await expect.poll(() => Boolean(client)).toBe(true);
+    const child = page.locator('[data-session-id="worker-a"]');
+    const normal = page.locator('[data-session-id="normal"]');
+    update("worker-a", { preview: "Temporary row" });
+    await expect(child).toContainText("Temporary row");
+    update("worker-a", { parentThreadId: sessionId });
+    await expect(child).toHaveCount(0);
+    update("worker-a", { preview: "Late stale update" });
+    update("worker-b", { source: { subAgent: "review" } });
+    update("normal", { forkedFromId: sessionId, sessionId, preview: "Review the report. More detail" });
+    await expect(normal).toContainText("Review the report");
+    await expect(normal).not.toContainText("New session");
+    await expect(child).toHaveCount(0);
+    await expect(page.locator('[data-session-id="worker-b"]')).toHaveCount(0);
+    update("normal", { name: "My chosen name" });
+    await expect(normal).toContainText("My chosen name");
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});
+
+test("delayed session reads cannot reopen answered questions or discard newer ones", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "history" }],
+    ["event_msg", { type: "user_message", message: "Begin" }],
+    ["event_msg", { type: "task_complete", turn_id: "history", last_agent_message: "First task completed" }]
+  ]);
+  const turn = { id: "questions", status: "inProgress", startedAt: Date.now(), items: [] };
+  const question = (id: string) => ({
+    kind: "serverRequest", method: "item/tool/requestUserInput", id, createdAt: new Date().toISOString(),
+    params: { threadId: sessionId, turnId: turn.id, itemId: id, isBlocking: false,
+      questions: [{ id: "choice", question: "Request " + id }] }
+  });
+  let client: WebSocketRoute;
+  let initial: Record<string, unknown>;
+  let delayed: string | undefined;
+  let hold = false;
+  const answers: unknown[] = [];
+  const emit = (event: object, sequence: number) => client.send(JSON.stringify({
+    kind: "event", sessionId, event: { ...event, streamEpoch: "new-connection", streamSequence: sequence }
+  }));
+  await page.addInitScript(() => { Object.defineProperty(window, "DecompressionStream", { value: undefined }); });
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
+    const server = socket.connectToServer();
+    let firstRead: string;
+    socket.onMessage(message => {
+      const request = JSON.parse(String(message));
+      if (request.params?.sessionId === sessionId) {
+        client = socket;
+        if (request.method === "session/get") {
+          if (hold) {
+            delayed ??= request.id;
+            return;
+          }
+          firstRead = request.id;
+        }
+        if (request.method === "approval/resolve") {
+          answers.push(request.params.result);
+          socket.send(JSON.stringify({ kind: "response", id: request.id, ...(answers.length === 1
+            ? { ok: false, error: "Please retry" } : { ok: true, result: { ok: true } }) }));
+          return;
+        }
+      }
+      server.send(message);
+    });
+    server.onMessage(message => {
+      const response = JSON.parse(String(message));
+      if (firstRead && response.id === firstRead && response.result?.thread) initial = response.result;
+      socket.send(message);
+    });
+  });
+  try {
+    await page.goto(baseURL + "/?session=" + sessionId);
+    await expect(page.locator('[data-turn-id="history"] .final-reply')).toContainText("First task completed");
+    await expect.poll(() => Boolean(initial)).toBe(true);
+    hold = true;
+    emit({ kind: "notification", method: "turn/started", params: { turn } }, 1);
+    emit({ kind: "notification", method: "thread/tokenUsage/updated", params: {} }, 3);
+    await expect.poll(() => delayed).toBeTruthy();
+    emit(question("older"), 4);
+    emit(question("new"), 5);
+    emit({ kind: "notification", method: "serverRequest/resolved", params: { requestId: "older" } }, 6);
+    const cards = page.getByTestId("user-questions");
+    const newer = cards.filter({ hasText: "Request new" });
+    await newer.getByRole("textbox").fill("Keep this response");
+    client!.send(JSON.stringify({ kind: "response", id: delayed, ok: true, result: {
+      ...initial!, streamEpoch: "new-connection", streamSequence: 3, activeTurnId: turn.id,
+      thread: { ...(initial!.thread as object), status: "running", turns: [turn] },
+      pendingRequests: [question("older"), question("other")]
+    }}));
+    await expect(cards.filter({ hasText: "Request other" })).toBeVisible();
+    await expect(cards.filter({ hasText: "Request older" })).toHaveCount(0);
+    await expect(newer.getByRole("textbox")).toHaveValue("Keep this response");
+    const submit = newer.getByRole("button", { name: "Send answer" });
+    await submit.click();
+    await expect.poll(() => answers.length).toBe(1);
+    await expect(submit).toBeEnabled();
+    await expect(newer.getByRole("textbox")).toHaveValue("Keep this response");
+    await submit.click();
+    await expect(newer).toHaveCount(0);
+    expect(answers).toEqual(Array(2).fill({ answers: { choice: { answers: ["Keep this response"] } } }));
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});

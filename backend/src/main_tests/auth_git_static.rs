@@ -3891,7 +3891,7 @@ async fn static_asset_handler_rewrites_base_path_and_uses_spa_fallbacks() {
         "/absproxy/4173",
     );
 
-    let root_response = serve_static_asset(state.clone(), "/").await;
+    let root_response = serve_static_asset(state.clone(), "/", &HeaderMap::new()).await;
     assert_eq!(root_response.status(), StatusCode::OK);
     assert_eq!(
         root_response.headers().get(header::CACHE_CONTROL),
@@ -3937,7 +3937,8 @@ async fn static_asset_handler_rewrites_base_path_and_uses_spa_fallbacks() {
     assert!(root_text.contains("/absproxy/4173/index"));
     assert!(!root_text.contains(STATIC_BASE_PLACEHOLDER));
 
-    let session_response = serve_static_asset(state.clone(), "/sessions/thread-1").await;
+    let session_response =
+        serve_static_asset(state.clone(), "/sessions/thread-1", &HeaderMap::new()).await;
     assert_eq!(session_response.status(), StatusCode::OK);
     assert_eq!(
         session_response.headers().get(header::CACHE_CONTROL),
@@ -3952,7 +3953,8 @@ async fn static_asset_handler_rewrites_base_path_and_uses_spa_fallbacks() {
     assert!(session_text.contains("/absproxy/4173/fallback"));
     assert!(!session_text.contains(STATIC_BASE_PLACEHOLDER));
 
-    let asset_response = serve_static_asset(state, "/_app/immutable/app.js").await;
+    let asset_response =
+        serve_static_asset(state, "/_app/immutable/app.js", &HeaderMap::new()).await;
     assert_eq!(asset_response.status(), StatusCode::OK);
     assert_eq!(
         asset_response.headers().get(header::CACHE_CONTROL),
@@ -3967,6 +3969,112 @@ async fn static_asset_handler_rewrites_base_path_and_uses_spa_fallbacks() {
     assert!(asset_text.contains("/absproxy/4173"));
     assert!(!asset_text.contains(STATIC_BASE_PLACEHOLDER));
 
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn static_asset_gzip_and_identity_share_rewritten_cache_entries_in_either_order() {
+    let sandbox = unique_test_dir("static-gzip");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    let static_dir = workspace.join("static");
+    let immutable = static_dir.join("_app/immutable");
+    fs::create_dir_all(&immutable).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state = test_state_with_static_dir_and_base_path(
+        workspace.clone(),
+        vec![workspace],
+        codex_home,
+        static_dir.clone(),
+        "/prefix",
+    );
+    let get = |path: &str, encoding: Option<&str>| {
+        let mut request = Request::builder().uri(format!("/prefix/{path}"));
+        if let Some(value) = encoding {
+            request = request.header(header::ACCEPT_ENCODING, value);
+        }
+        handle_http(
+            State(state.clone()),
+            CookieJar::new(),
+            request.body(Body::empty()).unwrap(),
+        )
+    };
+    let source = format!("/* {STATIC_BASE_PLACEHOLDER}/asset */\n").repeat(256);
+    let expected = source.replace(STATIC_BASE_PLACEHOLDER, "/prefix");
+    let mut cache_bytes = 0;
+    for (name, gzip_first) in [("app.js", true), ("style.css", false), ("worker.mjs", true)] {
+        let path = immutable.join(name);
+        fs::write(&path, &source).unwrap();
+        for (index, gzip) in [gzip_first, !gzip_first, gzip_first]
+            .into_iter()
+            .enumerate()
+        {
+            let encoding = if gzip {
+                Some("br, GZip")
+            } else if index == 0 {
+                None
+            } else {
+                Some("*, gzip;q=0")
+            };
+            let response = get(&format!("_app/immutable/{name}"), encoding).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(headers[header::VARY], "Accept-Encoding");
+            assert_eq!(
+                headers[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable"
+            );
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_ENCODING)
+                    .map(HeaderValue::as_bytes),
+                gzip.then_some(&b"gzip"[..])
+            );
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            if gzip {
+                assert!(bytes.len() < expected.len());
+                let mut decoder = flate2::read::GzDecoder::new(bytes.as_ref());
+                let mut decoded = String::new();
+                std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
+                assert_eq!(decoded, expected);
+            } else {
+                assert_eq!(bytes.as_ref(), expected.as_bytes());
+            }
+            if index == 0 {
+                // The next two requests must use the same cached asset.
+                fs::remove_file(&path).unwrap();
+            }
+            if index < 2 {
+                cache_bytes += bytes.len();
+            }
+        }
+    }
+    {
+        let cache = state.static_asset_cache.lock().await;
+        assert_eq!(cache.len(), 3);
+        assert_eq!(
+            cache
+                .values()
+                .map(CachedStaticAsset::cached_bytes)
+                .sum::<usize>(),
+            cache_bytes
+        );
+    }
+    for (path, text) in [
+        ("_app/immutable/tiny.js", "x"),
+        ("_app/immutable/data.json", source.as_str()),
+        ("service-worker.js", source.as_str()),
+        ("_app/env.js", source.as_str()),
+        ("index.html", source.as_str()),
+    ] {
+        fs::write(static_dir.join(path), text).unwrap();
+        let response = get(path, Some("gzip")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !response.headers().contains_key(header::CONTENT_ENCODING),
+            "{path}"
+        );
+    }
     let _ = fs::remove_dir_all(sandbox);
 }
 
@@ -3999,7 +4107,8 @@ async fn static_asset_handler_never_memocaches_mutable_versioned_shell_files() {
         "",
     );
 
-    let first_version_response = serve_static_asset(state.clone(), "/_app/version.json").await;
+    let first_version_response =
+        serve_static_asset(state.clone(), "/_app/version.json", &HeaderMap::new()).await;
     assert_eq!(first_version_response.status(), StatusCode::OK);
     assert_eq!(
         first_version_response.headers().get(header::CACHE_CONTROL),
@@ -4021,7 +4130,8 @@ async fn static_asset_handler_never_memocaches_mutable_versioned_shell_files() {
         "{\"version\":\"v2\"}",
     )
     .unwrap();
-    let second_version_response = serve_static_asset(state.clone(), "/_app/version.json").await;
+    let second_version_response =
+        serve_static_asset(state.clone(), "/_app/version.json", &HeaderMap::new()).await;
     let second_version_body = to_bytes(second_version_response.into_body(), usize::MAX)
         .await
         .unwrap();
@@ -4031,7 +4141,8 @@ async fn static_asset_handler_never_memocaches_mutable_versioned_shell_files() {
             .contains("\"v2\"")
     );
 
-    let service_worker_response = serve_static_asset(state.clone(), "/service-worker.js").await;
+    let service_worker_response =
+        serve_static_asset(state.clone(), "/service-worker.js", &HeaderMap::new()).await;
     assert_eq!(
         service_worker_response.headers().get(header::CACHE_CONTROL),
         Some(&HeaderValue::from_static(
@@ -4039,7 +4150,8 @@ async fn static_asset_handler_never_memocaches_mutable_versioned_shell_files() {
         ))
     );
 
-    let manifest_response = serve_static_asset(state, "/manifest.webmanifest").await;
+    let manifest_response =
+        serve_static_asset(state, "/manifest.webmanifest", &HeaderMap::new()).await;
     assert_eq!(
         manifest_response.headers().get(header::CACHE_CONTROL),
         Some(&HeaderValue::from_static(
@@ -4069,10 +4181,11 @@ async fn static_asset_handler_rejects_invalid_and_missing_paths() {
         "",
     );
 
-    let invalid_response = serve_static_asset(state.clone(), "/../../secret.txt").await;
+    let invalid_response =
+        serve_static_asset(state.clone(), "/../../secret.txt", &HeaderMap::new()).await;
     assert_eq!(invalid_response.status(), StatusCode::NOT_FOUND);
 
-    let missing_asset_response = serve_static_asset(state, "/missing.css").await;
+    let missing_asset_response = serve_static_asset(state, "/missing.css", &HeaderMap::new()).await;
     assert_eq!(missing_asset_response.status(), StatusCode::NOT_FOUND);
 
     let _ = fs::remove_dir_all(sandbox);
@@ -4105,8 +4218,12 @@ async fn static_asset_cache_prunes_to_entry_budget() {
             format!("console.log({index});"),
         )
         .unwrap();
-        let response =
-            serve_static_asset(state.clone(), &format!("/_app/immutable/{file_name}")).await;
+        let response = serve_static_asset(
+            state.clone(),
+            &format!("/_app/immutable/{file_name}"),
+            &HeaderMap::new(),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 

@@ -1,6 +1,12 @@
 use super::*;
+use flate2::{Compression, write::GzEncoder};
+use std::io::Write as _;
 
-pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Response {
+pub(crate) async fn serve_static_asset(
+    state: AppState,
+    route_path: &str,
+    headers: &HeaderMap,
+) -> Response {
     let Some(relative_path) = sanitize_static_relative_path(route_path) else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
@@ -15,7 +21,7 @@ pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Res
             .get(cache_key.as_ref())
             .cloned();
         if let Some(cached) = cached {
-            return static_asset_response(cached);
+            return static_asset_response(cached, headers);
         }
     }
 
@@ -23,11 +29,14 @@ pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Res
     if let Some(asset) = load_static_asset(&state.config, &asset_path, route_path).await {
         if cacheable {
             let mut cache = state.static_asset_cache.lock().await;
-            if asset.bytes.len() <= STATIC_ASSET_CACHE_MAX_BYTES {
+            if asset.cached_bytes() <= STATIC_ASSET_CACHE_MAX_BYTES {
                 cache.insert(cache_key.into_owned(), asset.clone());
             }
 
-            let mut total_bytes = cache.values().map(|asset| asset.bytes.len()).sum::<usize>();
+            let mut total_bytes = cache
+                .values()
+                .map(CachedStaticAsset::cached_bytes)
+                .sum::<usize>();
             if cache.len() > STATIC_ASSET_CACHE_MAX_ENTRIES
                 || total_bytes > STATIC_ASSET_CACHE_MAX_BYTES
             {
@@ -43,12 +52,12 @@ pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Res
                         break;
                     }
                     if let Some(removed) = cache.remove(&key) {
-                        total_bytes = total_bytes.saturating_sub(removed.bytes.len());
+                        total_bytes = total_bytes.saturating_sub(removed.cached_bytes());
                     }
                 }
             }
         }
-        return static_asset_response(asset);
+        return static_asset_response(asset, headers);
     }
 
     if looks_like_static_asset(route_path) {
@@ -62,7 +71,7 @@ pub(crate) async fn serve_static_asset(state: AppState, route_path: &str) -> Res
     };
     let fallback_path = state.config.static_dir.join(fallback_name);
     if let Some(asset) = load_static_asset(&state.config, &fallback_path, route_path).await {
-        return static_asset_response(asset);
+        return static_asset_response(asset, headers);
     }
 
     (StatusCode::NOT_FOUND, "Not found").into_response()
@@ -123,23 +132,77 @@ async fn load_static_asset(
     let content_type = static_content_type(asset_path);
     let cache_control = static_cache_control(route_path, asset_path);
 
-    if static_asset_is_text(asset_path) {
+    let bytes = if static_asset_is_text(asset_path) {
         let text = tokio_fs::read_to_string(asset_path).await.ok()?;
-        return Some(CachedStaticAsset {
-            created_at: Instant::now(),
-            bytes: static_text_bytes(text, &config.base_path),
-            content_type,
-            cache_control,
-        });
-    }
+        static_text_bytes(text, &config.base_path)
+    } else {
+        Bytes::from(tokio_fs::read(asset_path).await.ok()?)
+    };
 
-    let bytes = tokio_fs::read(asset_path).await.ok()?;
+    // Build both representations after base-path substitution, independently
+    // of which representation the first request happens to accept.
+    let gzip = if static_asset_backend_cacheable(route_path)
+        && matches!(
+            asset_path.extension().and_then(|ext| ext.to_str()),
+            Some("js" | "mjs" | "css")
+        )
+        && bytes.len() >= 1024
+    {
+        let input = bytes.clone();
+        tokio::task::spawn_blocking(move || gzip_if_smaller(&input))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     Some(CachedStaticAsset {
         created_at: Instant::now(),
-        bytes: Bytes::from(bytes),
+        bytes,
+        gzip,
         content_type,
         cache_control,
     })
+}
+
+fn gzip_if_smaller(bytes: &[u8]) -> Option<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < bytes.len()).then(|| Bytes::from(compressed.into_boxed_slice()))
+}
+
+fn prefers_gzip(headers: &HeaderMap) -> bool {
+    let mut gzip = None;
+    let mut wildcard = None;
+    let mut identity = None;
+    for coding in headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+    {
+        let (name, weight) = coding
+            .split_once(';')
+            .map_or((coding, None), |(name, q)| (name, Some(q)));
+        let quality = match name.trim() {
+            name if name.eq_ignore_ascii_case("gzip") => &mut gzip,
+            name if name.eq_ignore_ascii_case("identity") => &mut identity,
+            "*" => &mut wildcard,
+            _ => continue,
+        };
+        *quality = Some(weight.map_or(1.0, |weight| {
+            weight
+                .split_once('=')
+                .filter(|(key, _)| key.trim().eq_ignore_ascii_case("q"))
+                .and_then(|(_, q)| q.trim().parse::<f32>().ok())
+                .filter(|q| (0.0..=1.0).contains(q))
+                .unwrap_or(0.0)
+        }));
+    }
+    // Explicit gzip preferences override '*' in either header order.
+    let gzip = gzip.or(wildcard).unwrap_or(0.0);
+    gzip > 0.0 && gzip >= identity.unwrap_or(0.0)
 }
 
 fn static_text_bytes(text: String, base_path: &str) -> Bytes {
@@ -153,6 +216,43 @@ fn static_text_bytes(text: String, base_path: &str) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gzip_negotiation_respects_tokens_quality_and_explicit_exclusions() {
+        assert!(!prefers_gzip(&HeaderMap::new()));
+        for (value, expected) in [
+            ("", false),
+            ("br, deflate, zstd", false),
+            ("notgzip, gzip2", false),
+            ("br, GZip", true),
+            ("gzip ; Q=0.25", true),
+            ("gzip;q=0.000", false),
+            ("gzip;q=invalid", false),
+            ("gzip;q=0.5, identity;q=0.8", false),
+            ("gzip;q=0.5, identity;q=0.2", true),
+            ("br, *;q=0.1", true),
+            ("*;q=0", false),
+            ("gzip;q=0, *", false),
+            ("*;q=0, gzip", true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(value));
+            assert_eq!(prefers_gzip(&headers), expected, "{value}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br, *"));
+        headers.append(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0"),
+        );
+        assert!(!prefers_gzip(&headers));
+    }
+
+    #[test]
+    fn gzip_discards_larger_encodings() {
+        let unique_bytes: Vec<u8> = (0..=255).collect();
+        assert!(gzip_if_smaller(&unique_bytes).is_none());
+    }
 
     #[test]
     fn static_text_without_a_placeholder_reuses_the_file_buffer() {
@@ -175,9 +275,19 @@ mod tests {
     }
 }
 
-fn static_asset_response(asset: CachedStaticAsset) -> Response {
-    let mut response = Response::new(Body::from(asset.bytes.clone()));
+fn static_asset_response(asset: CachedStaticAsset, request_headers: &HeaderMap) -> Response {
+    let gzip = asset
+        .gzip
+        .as_ref()
+        .filter(|_| prefers_gzip(request_headers));
+    let mut response = Response::new(Body::from(gzip.unwrap_or(&asset.bytes).clone()));
     let headers = response.headers_mut();
+    if asset.gzip.is_some() {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if gzip.is_some() {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(asset.content_type),

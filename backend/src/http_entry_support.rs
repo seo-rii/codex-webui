@@ -200,7 +200,10 @@ async fn handle_http_inner(
                     let cache = state.static_asset_cache.lock().await;
                     (
                         cache.len(),
-                        cache.values().map(|asset| asset.bytes.len()).sum::<usize>(),
+                        cache
+                            .values()
+                            .map(CachedStaticAsset::cached_bytes)
+                            .sum::<usize>(),
                     )
                 };
                 let catalog_cache_entries = state.catalog_cache.lock().await.len();
@@ -615,7 +618,7 @@ codex_webui_host_oom_kill_count {host_oom_kill_count}\n",
                 return response;
             }
 
-            serve_static_asset(state, &route_path).await
+            serve_static_asset(state, &route_path, &headers).await
         }
     }
 }

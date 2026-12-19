@@ -216,8 +216,15 @@ pub(crate) struct CachedQuota {
 pub(crate) struct CachedStaticAsset {
     pub(crate) created_at: Instant,
     pub(crate) bytes: Bytes,
+    pub(crate) gzip: Option<Bytes>,
     pub(crate) content_type: &'static str,
     pub(crate) cache_control: &'static str,
+}
+
+impl CachedStaticAsset {
+    pub(crate) fn cached_bytes(&self) -> usize {
+        self.bytes.len() + self.gzip.as_ref().map_or(0, Bytes::len)
+    }
 }
 
 #[derive(Clone)]

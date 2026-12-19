@@ -6303,13 +6303,14 @@
       if (detailCacheKey) {
         const cacheReadEventRevision = sessionEventRevisions.get(selectionScopeKey) ?? 0;
         const cacheRead = pendingRequestReads.track(selectionScopeKey, readSessionDetailCache(detailCacheKey))
-          .then(({ payload: cachedEntry, changedIds }) => {
+          .then(({ payload: cachedEntry, changedIds, order }) => {
             if (
               !cachedEntry ||
               cachedEntry.payload.thread.id !== sessionId ||
               (cachedEntry.payload.profileId && cachedEntry.payload.profileId !== resolvedProfileId) ||
               !matchesSessionSelection(sessionId, resolvedProfileId, selectionVersion) ||
-              sessionDetailCacheVersion !== null
+              sessionDetailCacheVersion !== null ||
+              !pendingRequestReads.accept(order)
             ) {
               return null;
             }
@@ -7244,7 +7245,12 @@
         : null;
     const knownStateHash =
       knownVersion && conversation?.thread.id === sessionId ? sessionDetailStateHash : null;
-    const { payload: detail, changedIds } = await pendingRequestReads.track(
+    function useCurrentDetail() {
+      if (!conversation || conversation.thread.id !== sessionId) return null;
+      restoreDraft(conversation);
+      return conversation;
+    }
+    const { payload: detail, changedIds, order } = await pendingRequestReads.track(
       scopeKey,
       api.getSession(sessionId, turnLimit, knownVersion, knownTurnVersions, knownStateHash, sessionProfileId)
     );
@@ -7255,6 +7261,7 @@
     ) {
       return null;
     }
+    if (!pendingRequestReads.accept(order)) return useCurrentDetail();
     reconcileSelectedSessionStreamBoundary(
       scopeKey,
       sessionId,
@@ -7303,8 +7310,7 @@
         detail.patch.baseCacheVersion !== sessionDetailCacheVersion
       ) {
         scheduleSelectedSessionStateRefresh(sessionId, 0, replaceWithRecentWindow);
-        if (conversation?.thread.id === sessionId) restoreDraft(conversation);
-        return conversation?.thread.id === sessionId ? conversation : null;
+        return useCurrentDetail();
       }
       const patchedDetail = applySessionDetailPatch(detail);
       const fallbackRequestStreamCursor = sessionStreamCursors.get(scopeKey) ?? null;
@@ -7319,6 +7325,7 @@
       ) {
         return null;
       }
+      if (fallback && !pendingRequestReads.accept(fallback.order)) return useCurrentDetail();
       if (fallbackDetail) {
         reconcileSelectedSessionStreamBoundary(
           scopeKey,

@@ -287,3 +287,30 @@ test("session list and detail reads finish after compressed frame decoding fails
   for (const message of next.sent.filter((message) => message.kind === "request")) next.respond(message);
   assert.deepEqual(await reads, [{}, {}]);
 });
+
+test("sharing a snapshot stops when the last session listener leaves", async () => {
+  const client = createClient();
+  const off = client.subscribeSession("A", () => {});
+  const second = client.subscribeSession("A", () => {});
+  const socket = MockWebSocket.instances.at(-1);
+  socket.open();
+  await settle();
+  socket.respond(requests(socket, "session/subscribe", "A").at(-1));
+  await settle();
+  const params = { sessionId: "A", limit: 20 };
+  const old = client.request("session/get", params);
+  off();
+  assert.equal(client.request("session/get", params), old);
+  second();
+  client.subscribeSession("A", () => {});
+  const fresh = client.request("session/get", params);
+  assert.notEqual(fresh, old);
+  assert.equal(client.request("session/get", params), fresh);
+  const sent = requests(socket, "session/get", "A");
+  assert.equal(sent.length, 2);
+  socket.respond(sent[0]);
+  await old;
+  assert.equal(client.request("session/get", params), fresh);
+  socket.respond(sent[1]);
+  await fresh;
+});

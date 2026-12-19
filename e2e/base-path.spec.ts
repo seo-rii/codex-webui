@@ -874,7 +874,11 @@ test("delayed session reads cannot reopen answered questions or discard newer on
     emit(question("new"), 8);
     emit({ kind: "notification", method: "serverRequest/resolved", params: { requestId: "older" } }, 9);
     const newer = cards.filter({ hasText: "Request new" });
+    // A second gap schedules another refresh that shares the outstanding
+    // session/get. It must not apply the same stale request list twice.
+    emit({ kind: "notification", method: "thread/tokenUsage/updated", params: {} }, 11);
     await newer.getByRole("textbox").fill("Keep this response");
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))));
     client!.send(JSON.stringify({ kind: "response", id: delayed, ok: true, result: {
       ...initial!, streamEpoch: "new-connection", streamSequence: 6, activeTurnId: turn.id,
       thread: { ...(initial!.thread as object), status: "running", turns: [turn] },

@@ -117,6 +117,17 @@ export function displayQuestionReply(text: string) {
 // whole pending list would drop unrelated requests recovered on reconnect.
 export class PendingRequestReads {
   private reads = new Set<{ scope: string; changedIds: Set<string> }>();
+  private requests = new WeakMap<Promise<unknown>, { scope: string; changedIds: Set<string>; order: number }>();
+  private issued = 0;
+  private applied = 0;
+
+  // Call only after checking the selected profile, thread and selection
+  // generation. An unsuccessful newer request never supersedes an older one.
+  accept(order: number) {
+    if (order <= this.applied) return false;
+    this.applied = order;
+    return true;
+  }
 
   changed(scope: string, id: string) {
     if (!id) return;
@@ -124,10 +135,13 @@ export class PendingRequestReads {
   }
 
   async track<T>(scope: string, request: Promise<T>) {
-    const read = { scope, changedIds: new Set<string>() };
+    // The transport coalesces identical GETs. A second caller must inherit
+    // the original read's edits and position, including changes before it joined.
+    const read = this.requests.get(request) ?? { scope, changedIds: new Set<string>(), order: ++this.issued };
+    this.requests.set(request, read);
     this.reads.add(read);
     try {
-      return { payload: await request, changedIds: read.changedIds };
+      return { payload: await request, changedIds: read.changedIds, order: read.order };
     } finally {
       this.reads.delete(read);
     }

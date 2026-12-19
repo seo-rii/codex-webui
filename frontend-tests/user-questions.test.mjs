@@ -103,3 +103,32 @@ test("updates during overlapping session reads override only the affected pendin
   assert.equal(reconcilePendingRequests(snapshot, live, (await other.pending).changedIds), snapshot);
   assert.deepEqual([...first.changedIds], ["resolved"]);
 });
+
+test("coalesced detail reads inherit every change and can apply the snapshot only once", async () => {
+  const reads = new PendingRequestReads();
+  const response = Promise.withResolvers();
+  const first = reads.track("a", response.promise);
+  reads.changed("a", "answered");
+  const joined = reads.track("a", response.promise);
+  reads.changed("a", "new");
+  response.resolve("stale");
+  const [a, b] = await Promise.all([first, joined]);
+  assert.equal(a.order, b.order);
+  assert.deepEqual([...b.changedIds], ["answered", "new"]);
+  assert.equal(reads.accept(a.order), true);
+  assert.equal(reads.accept(b.order), false);
+});
+
+test("a new successful detail supersedes a slower read, a failed one does not", async () => {
+  const reads = new PendingRequestReads();
+  const slow = Promise.withResolvers();
+  const pending = reads.track("a", slow.promise);
+  const fast = await reads.track("a", Promise.resolve("new"));
+  assert.equal(reads.accept(fast.order), true);
+  slow.resolve("old");
+  assert.equal(reads.accept((await pending).order), false);
+
+  const valid = reads.track("a", Promise.resolve("valid"));
+  await assert.rejects(reads.track("a", Promise.reject(Error("offline"))));
+  assert.equal(reads.accept((await valid).order), true);
+});

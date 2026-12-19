@@ -263,6 +263,7 @@ export class WebSocketRpcClient {
   private connectionState: WsConnectionState = "idle";
   private connectionStateListeners = new Set<(state: WsConnectionState) => void>();
   private defaultProfileId: string | null = null;
+  private sessionReadGeneration = 0;
   private incomingMessageChain: Promise<void> = Promise.resolve();
 
   setDefaultProfileId(profileId: string | null | undefined) {
@@ -279,7 +280,10 @@ export class WebSocketRpcClient {
       this.defaultProfileId && params && typeof params === "object" && !Array.isArray(params) && !("requestProfileId" in params)
         ? { ...(params as Record<string, unknown>), requestProfileId: this.defaultProfileId }
         : params;
-    const dedupeKey = dedupeKeyForRequest(method, scopedParams);
+    let dedupeKey = dedupeKeyForRequest(method, scopedParams);
+    if (dedupeKey && (method === "session/get" || method === "session/latestCompletedTurn/get")) {
+      dedupeKey += ":" + this.sessionReadGeneration;
+    }
     if (dedupeKey) {
       const existing = this.inflightReadRequests.get(dedupeKey);
       if (existing) {
@@ -373,6 +377,9 @@ export class WebSocketRpcClient {
         return;
       }
 
+      // A quick A → B → A switch needs a fresh snapshot. The old request
+      // missed events while the session had no listener.
+      this.sessionReadGeneration++;
       const options = this.sessionSubscriptionOptions.get(subscriptionKey);
       this.sessionHandlers.delete(subscriptionKey);
       const state = this.sessionSubscriptionStates.get(subscriptionKey) ?? {

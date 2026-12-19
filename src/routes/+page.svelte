@@ -1744,11 +1744,7 @@
   let sessionDetailCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
   let sessionDetailCachePersistMode: SessionCachePersistMode | null = null;
   let sessionDetailCachePersistInFlight = false;
-  let queuedSessionDetailCachePersist: {
-    sessionId: string;
-    cacheKey: string;
-    version: string | null;
-  } | null = null;
+  let queuedSessionDetailCachePersist: (() => void) | null = null;
   let sessionListRequestVersion = 0;
   let sessionSelectionVersion = 0;
   let accountProfileSwitchGeneration = 0;
@@ -3273,11 +3269,6 @@
       if (sessionListCachePersistTimer) {
         clearTimeout(sessionListCachePersistTimer);
       }
-      if (sessionDetailCachePersistTimer) {
-        clearTimeout(sessionDetailCachePersistTimer);
-      }
-      sessionDetailCachePersistMode = null;
-      queuedSessionDetailCachePersist = null;
       if (paintFrame !== null) {
         cancelAnimationFrame(paintFrame);
       }
@@ -4907,39 +4898,17 @@
 
     sessionListCachePersistTimer = setTimeout(() => {
       sessionListCachePersistTimer = null;
-      void writeSessionListCache(cacheKey, currentSessionListPayload(), version);
+      if (sessionListCacheKey === cacheKey) {
+        void writeSessionListCache(cacheKey, currentSessionListPayload(), version);
+      }
     }, 120);
   }
 
-  async function persistSessionDetailCacheSnapshot(
-    sessionId: string,
-    cacheKey: string,
-    version: string | null
-  ) {
-    if (sessionDetailCachePersistInFlight) {
-      queuedSessionDetailCachePersist = { sessionId, cacheKey, version };
-      return;
-    }
-    if (!conversation || conversation.thread.id !== sessionId) {
-      return;
-    }
-
-    sessionDetailCachePersistInFlight = true;
-    const payload = conversationToSessionDetailPayload(conversation);
-    try {
-      await writeSessionDetailCache(cacheKey, payload, version);
-    } finally {
-      sessionDetailCachePersistInFlight = false;
-      const queuedPersist = queuedSessionDetailCachePersist;
-      queuedSessionDetailCachePersist = null;
-      if (queuedPersist) {
-        void persistSessionDetailCacheSnapshot(
-          queuedPersist.sessionId,
-          queuedPersist.cacheKey,
-          queuedPersist.version
-        );
-      }
-    }
+  function cancelSessionDetailCachePersist() {
+    if (sessionDetailCachePersistTimer) clearTimeout(sessionDetailCachePersistTimer);
+    sessionDetailCachePersistTimer = null;
+    sessionDetailCachePersistMode = null;
+    queuedSessionDetailCachePersist = null;
   }
 
   function scheduleSessionDetailCachePersist(
@@ -4951,10 +4920,9 @@
       return;
     }
 
-    const cacheKey = buildSessionDetailBrowserCacheKey(sessionId);
-    if (!cacheKey) {
-      return;
-    }
+    const selection = sessionSelectionVersion;
+    const profileId = selectedSessionProfileId;
+    if (!profileId) return;
 
     if (sessionDetailCachePersistTimer) {
       if (mode === "stream" && sessionDetailCachePersistMode !== "stream") {
@@ -4963,14 +4931,34 @@
       clearTimeout(sessionDetailCachePersistTimer);
     }
 
+    // A queued write can run after a profile switch, even for an identical
+    // thread ID. Check the binding again before serializing the live state.
+    async function persist() {
+      if (!sessionId || !profileId || !matchesSessionSelection(sessionId, profileId, selection) ||
+          !conversation || conversation.thread.id !== sessionId ||
+          (conversation.profileId && conversation.profileId !== profileId)) return;
+      if (sessionDetailCachePersistInFlight) {
+        queuedSessionDetailCachePersist = persist;
+        return;
+      }
+      const cacheKey = buildSessionDetailBrowserCacheKey(sessionId, profileId);
+      if (!cacheKey) return;
+      sessionDetailCachePersistInFlight = true;
+      try {
+        await writeSessionDetailCache(cacheKey, conversationToSessionDetailPayload(conversation), version);
+      } finally {
+        sessionDetailCachePersistInFlight = false;
+        const queued = queuedSessionDetailCachePersist;
+        queuedSessionDetailCachePersist = null;
+        queued?.();
+      }
+    }
+
     sessionDetailCachePersistMode = mode;
     sessionDetailCachePersistTimer = setTimeout(() => {
       sessionDetailCachePersistTimer = null;
       sessionDetailCachePersistMode = null;
-      if (!conversation || conversation.thread.id !== sessionId) {
-        return;
-      }
-      void persistSessionDetailCacheSnapshot(sessionId, cacheKey, version);
+      void persist();
     }, sessionCachePersistDelay(mode));
   }
 
@@ -5714,12 +5702,6 @@
       clearTimeout(sessionListCachePersistTimer);
       sessionListCachePersistTimer = null;
     }
-    if (sessionDetailCachePersistTimer) {
-      clearTimeout(sessionDetailCachePersistTimer);
-      sessionDetailCachePersistTimer = null;
-    }
-    sessionDetailCachePersistMode = null;
-    queuedSessionDetailCachePersist = null;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -6324,6 +6306,8 @@
           .then(({ payload: cachedEntry, changedIds }) => {
             if (
               !cachedEntry ||
+              cachedEntry.payload.thread.id !== sessionId ||
+              (cachedEntry.payload.profileId && cachedEntry.payload.profileId !== resolvedProfileId) ||
               !matchesSessionSelection(sessionId, resolvedProfileId, selectionVersion) ||
               sessionDetailCacheVersion !== null
             ) {
@@ -6795,6 +6779,7 @@
   }
 
   function disconnectStream() {
+    cancelSessionDetailCachePersist();
     releaseSessionStream?.();
     releaseSessionStream = null;
   }

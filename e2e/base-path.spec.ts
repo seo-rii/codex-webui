@@ -906,11 +906,24 @@ test("sidebar keeps the selected profile and visible row when another profile ha
   ]);
   let client: WebSocketRoute;
   const profiles: string[] = [];
+  let primary: Record<string, unknown>;
+  await page.addInitScript(() => { Object.defineProperty(window, "DecompressionStream", { value: undefined }); });
   await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((message) => {
       const request = JSON.parse(String(message));
       if (request.method === "session/subscribe" && request.params.sessionId === sessionId) client = socket;
+      if (request.method === "session/get" && request.params.sessionId === sessionId && request.params.profileId === "other") {
+        socket.send(JSON.stringify({ kind: "response", id: request.id, ok: true, result: {
+          ...primary, profileId: "other", activeTurnId: "copy",
+          thread: { ...(primary.thread as object), name: "Other copy", status: "running", turns: [
+            { id: "copy", status: "inProgress", items: [
+              { type: "agentMessage", id: "copy-reply", phase: "final_answer", text: "Other profile only" }
+            ] }
+          ] }
+        }}));
+        return;
+      }
       if (request.method === "session/organization/update" && request.params.sessionId === sessionId) {
         profiles.push(request.params.profileId);
         socket.send(JSON.stringify({ id: request.id, kind: "response", ok: true,
@@ -918,6 +931,11 @@ test("sidebar keeps the selected profile and visible row when another profile ha
         return;
       }
       server.send(message);
+    });
+    server.onMessage(message => {
+      const response = JSON.parse(String(message));
+      if (response.result?.thread?.id === sessionId && response.result.cacheVersion) primary = response.result;
+      socket.send(message);
     });
   });
   const now = Date.now();
@@ -931,6 +949,7 @@ test("sidebar keeps the selected profile and visible row when another profile ha
     }}
   }));
   try {
+    await page.clock.install();
     await page.goto(baseURL + "/?session=" + sessionId);
     await expect(page.locator('[data-turn-id="sidebar"] .final-reply')).toContainText("Ready");
     await expect.poll(() => Boolean(client)).toBe(true);
@@ -957,6 +976,39 @@ test("sidebar keeps the selected profile and visible row when another profile ha
     await other.hover();
     await other.getByRole("button", { name: /pin thread/i }).click();
     await expect.poll(() => profiles).toEqual(["other"]);
+    // A delayed save from the first profile must not copy the second
+    // profile's conversation into the first one's IndexedDB entry.
+    await expect.poll(() => Boolean(primary)).toBe(true);
+    await page.clock.pauseAt(new Date(Date.now() + 5_000));
+    client!.send(JSON.stringify({ kind: "event", sessionId, event: {
+      kind: "notification", method: "turn/started", params: { turn: {
+        id: "original", status: "inProgress", items: [
+          { type: "agentMessage", id: "active", phase: "final_answer", text: "Original only" }
+        ]
+      } }
+    }}));
+    await page.clock.runFor(40);
+    await expect(page.locator('[data-turn-id="original"]')).toContainText("Original only");
+    await other.locator(".session-row").evaluate(button => (button as HTMLElement).click());
+    await page.clock.runFor(100);
+    await expect(page.locator('[data-turn-id="copy"]')).toContainText("Other profile only");
+    await page.clock.fastForward(3_000);
+    const cacheProfiles = () => page.evaluate(async id => {
+      type Entry = { key: string; payload: { profileId: string; thread: { id: string } } };
+      const rows = await new Promise<Entry[]>((resolve, reject) => {
+        const open = indexedDB.open("codex-webui-browser-cache");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const read = open.result.transaction("session-details").objectStore("session-details").getAll();
+          read.onsuccess = () => resolve(read.result);
+          read.onerror = () => reject(read.error);
+          open.result.close();
+        };
+      });
+      return rows.filter(row => row.payload.thread.id === id)
+        .map(row => [JSON.parse(row.key).profileId, row.payload.profileId]).sort();
+    }, sessionId);
+    await expect.poll(cacheProfiles).toEqual([["default", "default"], ["other", "other"]]);
   } finally {
     fs.unlinkSync(rollout);
   }

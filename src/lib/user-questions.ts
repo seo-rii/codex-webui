@@ -5,6 +5,7 @@ export type QuestionDraft = { choice?: string; text?: string };
 export type UserQuestion = {
   id: string;
   alias?: string;
+  replayId?: string;
   title: string;
   header: string;
   secret: boolean;
@@ -60,6 +61,9 @@ export function asyncQuestions(item: CodexItem): UserQuestion[] {
     return [{
       id: asyncQuestionId(item.id, index),
       alias: typeof item.asyncMessageAlias === "string" ? asyncQuestionId(item.asyncMessageAlias, index) : undefined,
+      // A server-provided rollout ID can match a reply from another tab.
+      // Only a locally replaced row (alias) should affect the mounted draft.
+      replayId: typeof item.asyncReplayId === "string" ? asyncQuestionId(item.asyncReplayId, index) : undefined,
       title: q.title, header: "", secret: false, choices
     }];
   });
@@ -68,6 +72,8 @@ export function asyncQuestions(item: CodexItem): UserQuestion[] {
 export function isQuestionAnswered(answered: ReadonlySet<string> | null, item: CodexItem, question: UserQuestion) {
   return Boolean(answered && (answered.has(question.id) || answered.has(item.id) ||
     (question.alias && answered.has(question.alias)) ||
+    (question.replayId && answered.has(question.replayId)) ||
+    (typeof item.asyncReplayId === "string" && answered.has(item.asyncReplayId)) ||
     (typeof item.asyncMessageAlias === "string" && answered.has(item.asyncMessageAlias))));
 }
 

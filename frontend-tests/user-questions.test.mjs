@@ -66,6 +66,17 @@ test("a recovered call keeps the draft key and accepts replies made before or af
   assert.equal(isQuestionAnswered(null, real, first), false);
 });
 
+test("learning a replay ID from another tab keeps the mounted draft key", () => {
+  const live = { id: "native", questions: [{ title: "Where?" }, { title: "When?" }] };
+  const snapshot = { ...live, asyncReplayId: "turn:agent:14" };
+  const [original] = asyncQuestions(live);
+  const [first, second] = asyncQuestions(snapshot);
+  assert.equal(first.alias ?? first.id, original.id);
+  const [otherTab] = asyncQuestions({ ...live, id: snapshot.asyncReplayId });
+  assert.equal(isQuestionAnswered(new Set([otherTab.id]), snapshot, first), true);
+  assert.equal(isQuestionAnswered(new Set([otherTab.id]), snapshot, second), false);
+});
+
 test("updates during overlapping session reads override only the affected pending request IDs", async () => {
   const reads = new PendingRequestReads();
   const start = scope => {

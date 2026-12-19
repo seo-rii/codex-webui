@@ -5898,6 +5898,91 @@ async fn final_reply_survives_late_work_expansion_and_completion_refresh() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_detail_recovers_async_questions_when_the_rollout_lags() {
+    let sandbox = unique_test_dir("questions-before-rollout");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    let folder = home.join("sessions/2026/04/24");
+    fs::create_dir_all(&folder).unwrap();
+    let cases = [
+        ("811", false, "live"),
+        ("812", true, "live"),
+        ("813", false, "later"),
+    ];
+    let session_id = |suffix: &str| format!("019df000-0000-7000-8000-000000000{suffix}");
+    // Populate the directory before the first lookup builds its index.
+    for (suffix, local_active, _) in cases {
+        let session = session_id(suffix);
+        let mut events = vec![
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"history"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Earlier"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"history","last_agent_message":"Done"}}"#,
+        ];
+        if local_active {
+            events
+                .push(r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"live"}}"#);
+            events.push(
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Begin"}}"#,
+            );
+        }
+        let meta = json!({"type":"session_meta","payload":{
+            "id":session,"cwd":workspace,"timestamp":"2026-04-24T01:00:00.000Z"
+        }});
+        fs::write(
+            folder.join(format!("rollout-2026-04-24T01-00-00-{session}.jsonl")),
+            format!("{meta}\n{}\n", events.join("\n")),
+        )
+        .unwrap();
+    }
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], home);
+    let client = app_server_client(&state, "default").await.unwrap();
+    let answer = "<send_user_message_question_reply>\n[{\"questionItemId\":\"question\",\"question\":\"Title?\",\"answer\":\"Yes\"}]\n</send_user_message_question_reply>";
+    for (suffix, _, expected) in cases {
+        let session = session_id(suffix);
+        state.active_turns.lock().await.insert(
+            runtime_session_key("default", &session),
+            expected.to_owned(),
+        );
+        set_runtime_session_status(&state, "default", &session, "running").await;
+        client.request("thread/seed", json!({"thread":{"id":session,"status":"running","turns":[
+            {"id":"live","status":"inProgress","items":[
+                {"id":"input","type":"userMessage","text":"Begin"},
+                {"id":"question","type":"agentMessage","phase":"final_answer","delivery":"async","text":"Title?","questions":[{"title":"Title?"}]},
+                {"id":"response","type":"userMessage","content":[{"type":"text","text":answer}]},
+                {"id":"work","type":"commandExecution"}
+            ]}
+        ]}})).await.unwrap();
+        let detail = session_detail_payload(&state, "default", &session, 1)
+            .await
+            .unwrap();
+        assert_eq!(detail["activeTurnId"], expected);
+        let turns = detail["thread"]["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 1);
+        if expected != "live" {
+            assert_eq!(turns[0]["id"], "history");
+            continue;
+        }
+        let turn = &turns[0];
+        assert_eq!(turn["id"], "live");
+        assert_eq!(turn["status"], "inProgress");
+        assert_eq!(turn["items"].as_array().unwrap().len(), 3);
+        assert_eq!(turn["items"][1]["questions"][0]["title"], "Title?");
+        assert_eq!(turn["items"][2]["content"][0]["text"], answer);
+        assert_eq!(detail["hydration"]["loadedTurns"], 1);
+        assert_eq!(detail["hydration"]["remainingTurns"], 1, "{suffix}");
+    }
+    for (target, count) in [("thread/turns/list", 2), ("thread/read", 1)] {
+        let seen = client
+            .request("debug/requestCount", json!({"target":target}))
+            .await
+            .unwrap();
+        assert_eq!(seen["count"], count, "{target}");
+    }
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn final_reply_is_retained_when_native_read_settles_an_active_rollout() {
     let sandbox = unique_test_dir("final-reply-reconcile");
     let workspace = sandbox.join("workspace");

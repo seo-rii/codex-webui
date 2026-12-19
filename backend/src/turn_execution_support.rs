@@ -2488,7 +2488,7 @@ pub(crate) async fn start_session_compaction_payload(
 
 // Codex matches answers from different clients by parsing the complete
 // envelope. Prefixing a skill or translating its JSON breaks that association.
-fn is_async_question_reply(prompt: &str) -> bool {
+pub(crate) fn is_async_question_reply(prompt: &str) -> bool {
     let Some(body) = prompt
         .strip_prefix("<send_user_message_question_reply>")
         .and_then(|text| text.strip_suffix("</send_user_message_question_reply>"))

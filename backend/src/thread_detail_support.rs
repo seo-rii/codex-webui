@@ -3125,11 +3125,51 @@ fn take_thread_turns(thread: &mut Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-// Reconciliation already paid for a native thread/read. Recover its matching
-// answer if the local rollout ends before the final row, without copying the
-// server's entire turn history or losing compacted local work.
-fn restore_native_reply(turn: &mut Value, native: &Value) {
-    let Some(status @ ("completed" | "done" | "success")) = native["status"].as_str() else {
+// A newly attached browser may have missed turn/started. When the runtime
+// knows the turn but the rollout doesn't, read one turn without asking Codex
+// for the whole thread. Older servers can keep returning the local window.
+async fn read_missing_active_turn(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    expected: &str,
+) -> Option<Value> {
+    let timeout = Duration::from_millis(350);
+    let mut response = tokio::time::timeout(timeout, async {
+        let client = app_server_client_for_session(state, profile_id, session_id)
+            .await
+            .ok()?;
+        let params = json!({
+            "threadId": session_id,
+            "sortDirection": "desc",
+            "limit": 1,
+            "itemsView": "full"
+        });
+        client
+            .request_with_timeout("thread/turns/list", params, timeout, false)
+            .await
+            .ok()
+    })
+    .await
+    .ok()??;
+    let turn = response.get_mut("data")?.as_array_mut()?.pop()?;
+    (turn["id"] == expected && turn["status"] == "inProgress" && turn["items"].is_array())
+        .then_some(turn)
+}
+
+fn question_reply_text(item: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if detail_item_type(item) != "userMessage" {
+        return None;
+    }
+    agent_message_text(item).filter(|text| is_async_question_reply(text))
+}
+
+// Reuse the reconciliation read to recover native questions and recorded
+// answers before the matching rows are visible in the local rollout.
+fn restore_native_dialogue(turn: &mut Value, native: &Value) {
+    let Some(status @ ("inProgress" | "completed" | "done" | "success")) =
+        native["status"].as_str()
+    else {
         return;
     };
     let Some(items) = native["items"].as_array() else {
@@ -3140,24 +3180,59 @@ fn restore_native_reply(turn: &mut Value, native: &Value) {
         return;
     };
     let synthetic_prefix = format!("{id}:agent:");
-    for (index, item) in items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| is_async_agent_message(item))
-    {
-        let message = normalize_session_item_payload(item, &id, index);
-        if let Some(previous) = local.iter_mut().find(|previous| {
-            is_async_agent_message(previous)
-                && (previous["id"] == message["id"]
-                    || (previous["id"]
-                        .as_str()
-                        .is_some_and(|id| id.starts_with(&synthetic_prefix))
-                        && same_async_message(previous, &message)))
-        }) {
-            *previous = message;
+    let mut questions = HashMap::new();
+    let mut synthetic = Vec::new();
+    let mut answers = HashSet::new();
+    for (index, item) in local.iter().enumerate() {
+        if is_async_agent_message(item) {
+            if let Some(key) = item["id"].as_str() {
+                questions.insert(key.to_owned(), index);
+                if key.starts_with(&synthetic_prefix) {
+                    synthetic.push(index);
+                }
+            }
+        } else if let Some(answer) = question_reply_text(item) {
+            answers.insert(answer.into_owned());
+        }
+    }
+    for (index, item) in items.iter().enumerate() {
+        if !is_async_agent_message(item) {
+            if let Some(text) = question_reply_text(item)
+                && answers.insert(text.into_owned())
+            {
+                local.push(normalize_session_item_payload(item, &id, index));
+            }
+            continue;
+        }
+        let mut message = normalize_session_item_payload(item, &id, index);
+        let Some(key) = message["id"].as_str() else {
+            continue;
+        };
+        let previous = questions.get(key).copied().or_else(|| {
+            synthetic.iter().copied().find(|&slot| {
+                local[slot]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(&synthetic_prefix))
+                    && same_async_message(&local[slot], &message)
+            })
+        });
+        if let Some(slot) = previous {
+            if !has_async_questions(&local[slot]) || has_async_questions(&message) {
+                if local[slot]["id"] != key {
+                    message["asyncReplayId"] = local[slot]["id"].clone();
+                    questions.insert(message["id"].as_str().unwrap().to_owned(), slot);
+                } else if local[slot]["asyncReplayId"].is_string() {
+                    message["asyncReplayId"] = local[slot]["asyncReplayId"].clone();
+                }
+                local[slot] = message;
+            }
         } else {
+            questions.insert(key.to_owned(), local.len());
             local.push(message);
         }
+    }
+    if status == "inProgress" {
+        return;
     }
     let Some(index) = final_agent_index(native, status, items) else {
         return;
@@ -3190,8 +3265,8 @@ pub(crate) async fn session_detail_payload(
     let (
         thread,
         mut visible_turns,
-        total_turns,
-        start,
+        mut total_turns,
+        mut start,
         mut hydration_state,
         hydration_message,
         hydration_recovery,
@@ -3447,16 +3522,19 @@ pub(crate) async fn session_detail_payload(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .and_then(active_turn_id_from_turns);
+        if let Some(id) = raw_active_turn_id_from_payload.as_deref()
+            && app_server_active_turn_id
+                .as_deref()
+                .is_none_or(|active| active == id)
+            && let Some(native) = app_server_thread
+                .as_ref()
+                .and_then(|thread| thread["turns"].as_array())
+                .and_then(|turns| turns.iter().rev().find(|turn| turn["id"] == id))
+            && let Some(local) = visible_turns.iter_mut().rev().find(|turn| turn["id"] == id)
+        {
+            restore_native_dialogue(local, native);
+        }
         if app_server_active_turn_id.is_none() && app_server_status.is_some() {
-            if let Some(id) = raw_active_turn_id_from_payload.as_deref()
-                && let Some(native) = app_server_thread
-                    .as_ref()
-                    .and_then(|thread| thread["turns"].as_array())
-                    .and_then(|turns| turns.iter().rev().find(|turn| turn["id"] == id))
-                && let Some(local) = visible_turns.iter_mut().rev().find(|turn| turn["id"] == id)
-            {
-                restore_native_reply(local, native);
-            }
             let status = match app_server_status.as_deref() {
                 Some("failed" | "error") => "failed",
                 Some("cancelled" | "canceled" | "aborted") => "cancelled",
@@ -3521,6 +3599,27 @@ pub(crate) async fn session_detail_payload(
                         .or_insert_with(|| json!(now_unix_ms()));
                 }
             }
+        }
+    }
+    if raw_active_turn_id_from_payload.is_none() && terminal_runtime_status.is_none() {
+        let expected = state.active_turns.lock().await.get(&runtime_key).cloned();
+        if let Some(id) = expected.as_deref()
+            && !visible_turns.iter().any(|turn| turn["id"] == id)
+            && let Some(turn) = read_missing_active_turn(state, profile_id, session_id, id).await
+            && state
+                .active_turns
+                .lock()
+                .await
+                .get(&runtime_key)
+                .map(String::as_str)
+                == Some(id)
+        {
+            if visible_turns.len() >= limit.clamp(1, 200) as usize {
+                visible_turns.remove(0);
+                start += 1;
+            }
+            visible_turns.push(turn);
+            total_turns += 1;
         }
     }
     let mut visible_turns = visible_turns
@@ -4976,11 +5075,12 @@ fn async_questions_survive_live_compaction_and_native_reply_reconciliation() {
         {"type":"agentMessage","id":"call","phase":"final_answer","delivery":"async","text":"Same"},
         {"type":"agentMessage","id":"follow-up","phase":"final_answer","delivery":"async","text":"New"}
     ]});
-    restore_native_reply(&mut turn, &native);
+    restore_native_dialogue(&mut turn, &native);
     let tail = summarize_completed_turn_tail_payload(&turn, 0);
     let items = tail["items"].as_array().unwrap();
     assert_eq!(items.len(), 4);
     assert_eq!(items[0]["id"], "call");
+    assert_eq!(items[0]["asyncReplayId"], "t:agent:10");
     assert_eq!(items[2]["id"], "follow-up");
     assert_eq!(items[3]["id"], "answer");
     assert!(

@@ -764,6 +764,11 @@ for raw_line in sys.stdin:
                 "ok": True
             }
         })
+    elif method == "thread/turns/list":
+        thread = threads.get(params.get("threadId"), {})
+        assert params.get("limit") == 1 and params.get("sortDirection") == "desc"
+        assert params.get("itemsView") == "full"
+        write({"id": request_id, "result": {"data": thread.get("turns", [])[-1:], "nextCursor": None}})
     elif method == "thread/read":
         thread_id = params.get("threadId", "")
         thread = threads.get(thread_id)

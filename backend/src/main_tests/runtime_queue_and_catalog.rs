@@ -958,6 +958,30 @@ async fn catalog_merges_app_server_computer_use_plugin() {
                 .any(|value| value.as_str() == Some("computer")))
     );
 
+    let client = app_server_client(&state, "default").await.unwrap();
+    let plugin_reads = |log: Value| {
+        log["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|method| method.as_str() == Some("plugin/list"))
+            .count()
+    };
+    assert_eq!(
+        get_catalog_payload(&state, "default").await.unwrap(),
+        payload
+    );
+    assert_eq!(
+        plugin_reads(client.request("debug/requestLog", json!({})).await.unwrap()),
+        1
+    );
+    invalidate_catalog_cache_for_profile(&state, "default").await;
+    get_catalog_payload(&state, "default").await.unwrap();
+    assert_eq!(
+        plugin_reads(client.request("debug/requestLog", json!({})).await.unwrap()),
+        2
+    );
+
     let _ = fs::remove_dir_all(sandbox);
 }
 

@@ -332,23 +332,51 @@ pub(crate) async fn invalidate_catalog_cache_for_profile(state: &AppState, profi
     state.catalog_cache.lock().await.remove(&codex_home);
 }
 
+pub(crate) fn cached_catalog(
+    cache: &HashMap<String, CachedCatalog>,
+    home: &str,
+    now: Instant,
+) -> Option<Value> {
+    cache
+        .get(home)
+        .filter(|entry| now.saturating_duration_since(entry.created_at) < CATALOG_CACHE_TTL)
+        .map(|entry| entry.payload.clone())
+}
+
+pub(crate) fn insert_catalog(
+    cache: &mut HashMap<String, CachedCatalog>,
+    home: String,
+    entry: CachedCatalog,
+) {
+    // Hits check just one timestamp. Keep expired entries bounded and evict
+    // the oldest on overflow without sorting or copying every home path.
+    let now = entry.created_at;
+    cache.insert(home, entry);
+    if cache.len() <= CATALOG_CACHE_MAX_ENTRIES {
+        return;
+    }
+    cache.retain(|_, item| now.saturating_duration_since(item.created_at) < CATALOG_CACHE_TTL);
+    if cache.len() > CATALOG_CACHE_MAX_ENTRIES
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, item)| item.created_at)
+            .map(|(key, _)| key.clone())
+    {
+        cache.remove(&oldest);
+    }
+}
+
 pub(crate) async fn get_catalog_payload(state: &AppState, profile_id: &str) -> ApiResult<Value> {
-    let codex_home = resolve_runtime_profile(&state.config, profile_id)
-        .codex_home
-        .display()
-        .to_string();
+    let codex_home_path = resolve_runtime_profile(&state.config, profile_id).codex_home;
+    let codex_home = codex_home_path.display().to_string();
 
     {
-        let mut cache = state.catalog_cache.lock().await;
-        cache.retain(|_, cached| cached.created_at.elapsed() < CATALOG_CACHE_TTL);
-        if let Some(cached) = cache.get(&codex_home).cloned() {
-            return Ok(cached.payload);
+        let cache = state.catalog_cache.lock().await;
+        if let Some(cached) = cached_catalog(&cache, &codex_home, Instant::now()) {
+            return Ok(cached);
         }
     }
 
-    let codex_home_path = resolve_runtime_profile(&state.config, profile_id)
-        .codex_home
-        .clone();
     let mut payload =
         tokio::task::spawn_blocking(move || build_catalog_payload_for_codex_home(&codex_home_path))
             .await
@@ -374,29 +402,15 @@ pub(crate) async fn get_catalog_payload(state: &AppState, profile_id: &str) -> A
         }
     }
 
-    {
-        let mut cache = state.catalog_cache.lock().await;
-        cache.insert(
-            codex_home,
-            CachedCatalog {
-                created_at: Instant::now(),
-                payload: payload.clone(),
-            },
-        );
-        if cache.len() > CATALOG_CACHE_MAX_ENTRIES {
-            let mut entries = cache
-                .iter()
-                .map(|(key, cached)| (key.clone(), cached.created_at))
-                .collect::<Vec<_>>();
-            entries.sort_by_key(|(_, created_at)| *created_at);
-            for (key, _) in entries {
-                if cache.len() <= CATALOG_CACHE_MAX_ENTRIES {
-                    break;
-                }
-                cache.remove(&key);
-            }
-        }
-    }
-
+    let cached = payload.clone();
+    let mut cache = state.catalog_cache.lock().await;
+    insert_catalog(
+        &mut cache,
+        codex_home,
+        CachedCatalog {
+            created_at: Instant::now(),
+            payload: cached,
+        },
+    );
     Ok(payload)
 }

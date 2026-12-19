@@ -3377,38 +3377,63 @@ async fn git_operation_locks_prune_idle_entries() {
     let _ = fs::remove_dir_all(sandbox);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn catalog_cache_prunes_old_entries_at_cap() {
-    let sandbox = unique_test_dir("catalog-cache-cap");
-    let workspace = sandbox.join("workspace");
-    let codex_home = sandbox.join("codex-home");
-    fs::create_dir_all(&workspace).unwrap();
-    fs::create_dir_all(&codex_home).unwrap();
-    let mut state = test_state(workspace.clone(), vec![workspace], codex_home);
-    let mut config = (*state.config).clone();
-    for index in 0..(CATALOG_CACHE_MAX_ENTRIES + 10) {
-        let profile_codex_home = sandbox.join(format!("codex-home-{index}"));
-        fs::create_dir_all(&profile_codex_home).unwrap();
-        config.profiles.insert(
+#[test]
+fn catalog_cache_prunes_old_entries_at_cap() {
+    // Do not start a real app server for every key. Wall-clock plugin discovery
+    // can exceed the TTL before the old integration loop ever fills the cache.
+    let start = Instant::now();
+    let count = CATALOG_CACHE_MAX_ENTRIES + 10;
+    let mut cache = HashMap::new();
+    for index in 0..count {
+        insert_catalog(
+            &mut cache,
             format!("profile-{index}"),
-            RuntimeProfile {
-                label: format!("Profile {index}"),
-                codex_home: profile_codex_home,
-                data_dir: sandbox.join(format!("data-{index}")),
+            CachedCatalog {
+                created_at: start + Duration::from_millis(index as u64),
+                payload: json!(index),
             },
         );
+        assert!(cache.len() <= CATALOG_CACHE_MAX_ENTRIES);
     }
-    state.config = Arc::new(config);
-
-    for index in 0..(CATALOG_CACHE_MAX_ENTRIES + 10) {
-        get_catalog_payload(&state, &format!("profile-{index}"))
-            .await
-            .unwrap();
+    let now = start + Duration::from_millis(count as u64);
+    assert_eq!(cache.len(), CATALOG_CACHE_MAX_ENTRIES);
+    for index in 0..count {
+        assert_eq!(
+            cached_catalog(&cache, &format!("profile-{index}"), now),
+            (index >= 10).then(|| json!(index))
+        );
     }
+}
 
-    assert!(state.catalog_cache.lock().await.len() <= CATALOG_CACHE_MAX_ENTRIES);
+#[test]
+fn catalog_cache_replacement_refreshes_only_its_own_deadline() {
+    let start = Instant::now();
+    let mut cache = HashMap::new();
+    let entry = |created_at, value| CachedCatalog {
+        created_at,
+        payload: json!(value),
+    };
+    insert_catalog(&mut cache, "a".into(), entry(start, 1));
+    insert_catalog(&mut cache, "b".into(), entry(start, 2));
+    insert_catalog(
+        &mut cache,
+        "a".into(),
+        entry(start + Duration::from_secs(1), 3),
+    );
+    let deadline = start + CATALOG_CACHE_TTL;
+    assert_eq!(cached_catalog(&cache, "b", deadline), None);
+    assert_eq!(cached_catalog(&cache, "a", deadline), Some(json!(3)));
+    assert_eq!(
+        cached_catalog(&cache, "a", deadline + Duration::from_secs(1)),
+        None
+    );
 
-    let _ = fs::remove_dir_all(sandbox);
+    for index in 0..CATALOG_CACHE_MAX_ENTRIES - 1 {
+        insert_catalog(&mut cache, index.to_string(), entry(deadline, 4));
+    }
+    assert!(!cache.contains_key("b"));
+    assert!(cache.contains_key("a"));
+    assert_eq!(cache.len(), CATALOG_CACHE_MAX_ENTRIES);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

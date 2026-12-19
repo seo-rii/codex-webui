@@ -183,12 +183,52 @@ test("loads historical commands only when their rows are opened", async ({ page,
   }
 });
 
+test.describe("optional Markdown highlighting", () => {
+  test.use({ serviceWorkers: "block" });
+
+  test("code in collapsed history remains copyable if the highlighter fails to load", async ({ page, baseURL }, testInfo) => {
+    const code = 'const example = "<card>";';
+    const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+      ["event_msg", { type: "task_started", turn_id: "example" }],
+      ["event_msg", { type: "user_message", message: "Check my example" }],
+      ["event_msg", { type: "agent_message", phase: "commentary", message: `~~~js\n${code}\n~~~` }],
+      ["event_msg", { type: "agent_message", phase: "final_answer", message: "Example checked" }],
+      ["event_msg", { type: "task_complete", turn_id: "example" }]
+    ]);
+    try {
+      await login(page);
+      await page.goto(`${baseURL}/?session=${sessionId}`);
+      const turn = page.locator('[data-turn-id="example"]');
+      await expect(turn.getByTestId("final-reply")).toContainText("Example checked");
+      await expect(turn.locator("pre code")).toHaveCount(0);
+      const copied = await page.evaluateHandle(() => {
+        let text = "";
+        Object.defineProperty(navigator, "clipboard", {
+          value: { writeText: async (value: string) => { text = value; } }
+        });
+        return () => text;
+      });
+      const chunk = /\/_app\/immutable\/chunks\/.*\.js(?:\?|$)/u;
+      await page.route(chunk, (route) => route.abort());
+      const failed = page.waitForEvent("requestfailed", (request) => chunk.test(request.url()));
+      await turn.getByRole("button", { name: /1 work item/i }).click();
+      await failed;
+      await expect(turn.locator("pre code")).toHaveText(code);
+      await turn.locator("button[data-copy-code]").click();
+      await expect.poll(() => copied.evaluate((read) => read())).toBe(code);
+    } finally {
+      fs.unlinkSync(rollout);
+    }
+  });
+});
+
 test("streaming paints a burst once, saves drafts during activity and never repaints over a completion", async ({ page, baseURL }, testInfo) => {
   await login(page);
   const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
     ["event_msg", { type: "task_started", turn_id: "start" }],
     ["event_msg", { type: "user_message", message: "Previous question" }],
-    ["event_msg", { type: "task_complete", turn_id: "start" }]
+    ["event_msg", { type: "agent_message", phase: "final_answer", message: "Previous response" }],
+    ["event_msg", { type: "task_complete", turn_id: "start", last_agent_message: "Previous response" }]
   ]);
   const turnId = "streaming-turn";
   const item = { id: "answer", type: "agentMessage", phase: "final_answer", text: "Start" };
@@ -212,13 +252,16 @@ test("streaming paints a burst once, saves drafts during activity and never repa
   try {
     await page.clock.install();
     await page.goto(`${baseURL}/?session=${sessionId}`);
-    await expect(page.getByText("Previous question", { exact: true })).toBeVisible();
+    await expect(page.locator('[data-turn-id="start"] .final-reply')).toContainText("Previous response");
     await expect.poll(() => Boolean(client)).toBe(true);
+    // Settle startup timers before introducing a synthetic turn.
+    await page.clock.pauseAt(new Date(Date.now() + 5_000));
+    await page.clock.runFor(100);
     notify("turn/started", { turn: { id: turnId, status: "inProgress", items: [] } });
     notify("item/started", { turnId, item });
     const reply = page.locator(`[data-turn-id="${turnId}"] .final-reply .markdown-body`);
+    await page.clock.runFor(32);
     await expect(reply).toHaveText(item.text);
-    await page.clock.pauseAt(new Date(Date.now() + 5_000));
 
     const paints = await reply.evaluateHandle((element) => {
       let count = 0;

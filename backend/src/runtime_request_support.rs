@@ -1097,7 +1097,7 @@ pub(crate) async fn send_computer_input_payload(
                         None,
                         None,
                         None,
-                        None,
+                        TurnOrigin::Background(None),
                     )
                     .await?;
                     routed = "turnSteer";

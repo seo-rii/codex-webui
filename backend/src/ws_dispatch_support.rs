@@ -990,7 +990,7 @@ pub(crate) async fn execute_ws_method(
                     .get("preferences")
                     .cloned()
                     .unwrap_or_else(|| json!({})),
-                params.get("clientUserMessageId").and_then(Value::as_str),
+                TurnOrigin::from_request(&params),
             )
             .await
             .map_err(anyhow::Error::from)
@@ -1011,7 +1011,7 @@ pub(crate) async fn execute_ws_method(
                     .get("activeTurnId")
                     .or_else(|| params.get("expectedTurnId"))
                     .and_then(Value::as_str),
-                params.get("clientUserMessageId").and_then(Value::as_str),
+                TurnOrigin::from_request(&params),
             )
             .await
             .map_err(anyhow::Error::from)

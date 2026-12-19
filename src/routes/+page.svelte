@@ -9119,6 +9119,7 @@
           skills: selectedSkillsSnapshot,
           attachmentIds,
           preferences,
+          preserveDraft: preserveComposer || Boolean(draft && draft !== draftText),
           clientUserMessageId,
           profileId: sessionProfileId
         })
@@ -12062,23 +12063,27 @@
     if (!selectedSessionId) {
       return;
     }
+    const sourceId = selectedSessionId;
+    const sourceProfile = selectedSessionProfileId;
+    const selectionVersion = sessionSelectionVersion;
     try {
       const response = await api.forkSession(
-        selectedSessionId,
+        sourceId,
         {
           mode,
           turnId: options.turnId ?? null,
           messageText: options.messageText ?? null
         },
-        profileIdForSession(selectedSessionId)
+        profileIdForSession(sourceId)
       );
       upsertSessionSummary(response.session);
-      await selectSession(response.session.id);
-      draft = response.draft;
-      scheduleComposerTextareaResize();
+      if (!matchesSessionSelection(sourceId, sourceProfile, selectionVersion)) return;
+      // Handoff drafts are persisted by the gateway. Restore them through
+      // the guarded read in selectSession so newer edits always win.
+      if (!await selectSession(response.session.id, response.session.profileId ?? sourceProfile)) return;
       noticeText = mode === "handoff" ? m.opened_handoff_thread() : m.opened_branch_thread();
     } catch (error) {
-      errorText = describeError(error);
+      if (matchesSessionSelection(sourceId, sourceProfile, selectionVersion)) errorText = describeError(error);
     }
   }
 

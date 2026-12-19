@@ -6682,6 +6682,9 @@ async fn queue_dispatch_resumes_thread_before_starting_turn() {
         .map(Vec::len)
         .unwrap_or_default();
 
+    save_session_draft_payload(&state, "default", session_id, "Next question", "queue")
+        .await
+        .unwrap();
     dispatch_session_queue_item_payload(
         &state,
         "default",
@@ -6692,6 +6695,11 @@ async fn queue_dispatch_resumes_thread_before_starting_turn() {
     )
     .await
     .unwrap();
+
+    let draft = get_session_draft_payload(&state, "default", session_id)
+        .await
+        .unwrap();
+    assert_eq!(draft["draft"], "Next question");
 
     let request_log = client.request("debug/requestLog", json!({})).await.unwrap();
     let methods = request_log

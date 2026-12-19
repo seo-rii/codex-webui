@@ -9354,7 +9354,7 @@ async fn send_turn_payload_starts_new_thread_when_resume_reports_thread_not_load
                 "cwd": workspace.display().to_string(),
                 "model": "gpt-5"
             }),
-            Some(&format!("client-new-thread-resume-not-loaded-{index}")),
+            Some(format!("client-new-thread-resume-not-loaded-{index}").as_str()),
         )
         .await
         .unwrap();

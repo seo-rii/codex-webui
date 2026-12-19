@@ -1840,7 +1840,50 @@ async fn resolve_active_turn_id_payload_with_hint(
     Ok(active_turn_id)
 }
 
-pub(crate) async fn send_turn_payload(
+// Only a submission from the composer consumes the saved draft. Queue
+// drains, tool fallbacks and resends can run while another draft is open.
+#[derive(Clone, Copy)]
+pub(crate) enum TurnOrigin<'a> {
+    Composer(Option<&'a str>),
+    Background(Option<&'a str>),
+}
+
+impl<'a> From<Option<&'a str>> for TurnOrigin<'a> {
+    fn from(client_id: Option<&'a str>) -> Self {
+        Self::Composer(client_id)
+    }
+}
+
+impl<'a> TurnOrigin<'a> {
+    pub(crate) fn from_request(params: &'a Value) -> Self {
+        let id = params.get("clientUserMessageId").and_then(Value::as_str);
+        if params["preserveDraft"] == true {
+            Self::Background(id)
+        } else {
+            Self::Composer(id)
+        }
+    }
+
+    fn client_id(self) -> Option<&'a str> {
+        match self {
+            Self::Composer(id) | Self::Background(id) => id,
+        }
+    }
+
+    async fn submitted_draft(
+        self,
+        state: &AppState,
+        profile_id: &str,
+        session_id: &str,
+    ) -> ApiResult<Option<Value>> {
+        match self {
+            Self::Composer(_) => session_draft_before_send(state, profile_id, session_id).await,
+            Self::Background(_) => Ok(None),
+        }
+    }
+}
+
+pub(crate) async fn send_turn_payload<'a>(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
@@ -1848,10 +1891,11 @@ pub(crate) async fn send_turn_payload(
     attachment_ids: Option<&Value>,
     selected_skills: Option<&Value>,
     preferences: Value,
-    client_user_message_id: Option<&str>,
+    origin: impl Into<TurnOrigin<'a>>,
 ) -> ApiResult<Value> {
     let trimmed_prompt = prompt.trim();
-    let client_user_message_id = normalize_client_user_message_id(client_user_message_id);
+    let origin = origin.into();
+    let client_user_message_id = normalize_client_user_message_id(origin.client_id());
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let runtime_key = runtime_session_key(&resolved_profile_id, session_id);
     if let Some(client_id) = client_user_message_id.as_deref() {
@@ -1863,7 +1907,9 @@ pub(crate) async fn send_turn_payload(
             }));
         }
     }
-    let draft_before_send = session_draft_before_send(state, profile_id, session_id).await?;
+    let draft_before_send = origin
+        .submitted_draft(state, profile_id, session_id)
+        .await?;
     clear_stale_session_runtime_activity_if_app_server_missing(
         state,
         profile_id,
@@ -2511,7 +2557,7 @@ pub(crate) fn is_async_question_reply(prompt: &str) -> bool {
         })
 }
 
-pub(crate) async fn steer_turn_payload(
+pub(crate) async fn steer_turn_payload<'a>(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
@@ -2519,13 +2565,16 @@ pub(crate) async fn steer_turn_payload(
     attachment_ids: Option<&Value>,
     selected_skills: Option<&Value>,
     expected_turn_id: Option<&str>,
-    client_user_message_id: Option<&str>,
+    origin: impl Into<TurnOrigin<'a>>,
 ) -> ApiResult<Value> {
     let trimmed_prompt = prompt.trim();
-    let client_user_message_id = normalize_client_user_message_id(client_user_message_id);
+    let origin = origin.into();
+    let client_user_message_id = normalize_client_user_message_id(origin.client_id());
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let runtime_key = runtime_session_key(&resolved_profile_id, session_id);
-    let draft_before_send = session_draft_before_send(state, profile_id, session_id).await?;
+    let draft_before_send = origin
+        .submitted_draft(state, profile_id, session_id)
+        .await?;
     let session_lock = session_operation_lock(state, &resolved_profile_id, session_id).await;
     let _session_guard = session_lock.lock().await;
     if let Some(client_id) = client_user_message_id.as_deref() {

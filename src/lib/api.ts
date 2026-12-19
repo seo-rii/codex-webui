@@ -939,6 +939,7 @@ export const api = {
       skills?: SelectedSkill[];
       attachmentIds: string[];
       preferences: Partial<SessionPreferences>;
+      preserveDraft?: boolean;
       clientUserMessageId?: string;
       profileId?: string | null;
     }
@@ -949,6 +950,7 @@ export const api = {
       skills: payload.skills ?? [],
       attachmentIds: payload.attachmentIds,
       preferences: payload.preferences,
+      preserveDraft: payload.preserveDraft ?? false,
       clientUserMessageId: payload.clientUserMessageId ?? null,
       profileId: payload.profileId ?? null
     });

@@ -390,7 +390,7 @@ pub(crate) async fn dispatch_queue_item(
             Some(&attachment_ids),
             Some(&selected_skills),
             expected_turn_id,
-            client_user_message_id,
+            TurnOrigin::Background(client_user_message_id),
         )
         .await
         .map(|_| ())
@@ -403,7 +403,7 @@ pub(crate) async fn dispatch_queue_item(
             Some(&attachment_ids),
             Some(&selected_skills),
             json!({}),
-            client_user_message_id,
+            TurnOrigin::Background(client_user_message_id),
         )
         .await
         .map(|_| ())

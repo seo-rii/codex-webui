@@ -39,6 +39,33 @@ test("builds only the static shell artifacts used by the rust gateway", async ()
   expect(fs.existsSync(path.join(projectRoot, ".svelte-kit", "output", "server", "entries", "endpoints"))).toBeFalsy();
 });
 
+test("restores the stored theme before the app bundle loads", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.addInitScript(() => localStorage.setItem("codex-webui.theme-mode", "dark"));
+  const blocked: string[] = [];
+  page.on("console", (message) => {
+    if (message.type() === "error" && /inline script.*content security policy/i.test(message.text())) {
+      blocked.push(message.text());
+    }
+  });
+  let releaseScripts!: () => void;
+  const waitForTheme = new Promise<void>((resolve) => { releaseScripts = resolve; });
+  await page.route(/\/_app\/immutable\/.*\.js(?:\?|$)/u, async (route) => {
+    await waitForTheme;
+    await route.continue();
+  });
+  try {
+    await page.goto("/", { waitUntil: "commit" });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#0b1220");
+  } finally {
+    releaseScripts();
+  }
+  await expect(page.getByTestId("login-form")).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  expect(blocked).toEqual([]);
+});
+
 test("serves the static shell under a base path and keeps login state after reload", async ({ baseURL, page }) => {
   if (!baseURL) {
     throw new Error("Expected Playwright baseURL to be configured.");

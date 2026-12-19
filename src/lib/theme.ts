@@ -163,7 +163,6 @@ export function initThemeRuntime() {
   let mode = readThemeMode();
   const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
-  applyThemeSettings(activeThemeSettings, mode);
   applyThemeMode(mode, false);
 
   const handleMediaChange = () => {

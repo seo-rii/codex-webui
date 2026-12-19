@@ -131,6 +131,57 @@ pub(crate) async fn set_session_highlight(
     }
 }
 
+fn request_blocking_mode(params: &Value) -> Option<bool> {
+    params
+        .get("isBlocking")
+        .or_else(|| params.get("is_blocking"))
+        .and_then(Value::as_bool)
+}
+
+fn request_attention_reason(method: &str, params: &Value) -> &'static str {
+    if method == "item/tool/requestUserInput" && request_blocking_mode(params) == Some(false) {
+        "question"
+    } else {
+        "approval"
+    }
+}
+
+// A voluntary question can coexist with a command approval. Keep the
+// blocking request prominent until it's resolved, then show what remains.
+async fn refresh_pending_request_highlight(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    runtime_key: &str,
+) {
+    let highlight = {
+        let pending = state.pending_server_requests.lock().await;
+        pending.get(runtime_key).and_then(|entries| {
+            entries
+                .values()
+                .map(|request| {
+                    (
+                        request_attention_reason(&request.method, &request.params),
+                        request.created_at_ms,
+                    )
+                })
+                .max_by_key(|(reason, at)| (*reason == "approval", *at))
+                .map(|(reason, at)| json!({"kind": "attention", "at": at, "reason": reason}))
+        })
+    };
+    set_session_highlight(state, profile_id, session_id, highlight).await;
+}
+
+async fn remove_pending_server_request(state: &AppState, runtime_key: &str, request_id: &str) {
+    let mut requests = state.pending_server_requests.lock().await;
+    if let Some(entries) = requests.get_mut(runtime_key) {
+        entries.remove(request_id);
+        if entries.is_empty() {
+            requests.remove(runtime_key);
+        }
+    }
+}
+
 pub(crate) async fn handle_server_request_resolved_notification(
     state: &AppState,
     profile_id: &str,
@@ -152,23 +203,8 @@ pub(crate) async fn handle_server_request_resolved_notification(
     record_resolved_server_request_tombstone(state, &runtime_key, &request_id, source.as_ref())
         .await;
 
-    let remaining = {
-        let mut pending_requests = state.pending_server_requests.lock().await;
-        let remaining = pending_requests
-            .get_mut(&runtime_key)
-            .map(|entries| {
-                entries.remove(&request_id);
-                entries.len()
-            })
-            .unwrap_or(0);
-        if remaining == 0 {
-            pending_requests.remove(&runtime_key);
-        }
-        remaining
-    };
-    if remaining == 0 {
-        set_session_highlight(state, profile_id, session_id, None).await;
-    }
+    remove_pending_server_request(state, &runtime_key, &request_id).await;
+    refresh_pending_request_highlight(state, profile_id, session_id, &runtime_key).await;
 }
 
 pub(crate) async fn clear_session_pending_requests(
@@ -217,15 +253,15 @@ pub(crate) async fn clear_session_pending_requests(
             items.retain(|item| {
                 let payload = item.get("payload").unwrap_or(&Value::Null);
                 let request_id = payload.get("requestId").and_then(Value::as_str);
-                let is_stale_approval = item.get("type").and_then(Value::as_str)
+                let is_stale_request = item.get("type").and_then(Value::as_str)
                     == Some("sessionAttention")
                     && item.get("sessionId").and_then(Value::as_str) == Some(session_id)
                     && payload
                         .get("reason")
                         .and_then(Value::as_str)
-                        .is_none_or(|reason| reason == "approval")
+                        .is_none_or(|reason| matches!(reason, "approval" | "question"))
                     && request_id.is_none_or(|id| removed_request_ids.contains(id));
-                !is_stale_approval
+                !is_stale_request
             });
             if items.len() == before {
                 return Ok(None);
@@ -259,7 +295,7 @@ pub(crate) async fn clear_session_pending_requests(
             )
             .await;
         }
-        let clear_approval_highlight = with_ui_state_read(state, profile_id, |ui_state| {
+        let clear_request_highlight = with_ui_state_read(state, profile_id, |ui_state| {
             Ok(ui_state
                 .get("highlightsByThreadId")
                 .and_then(Value::as_object)
@@ -269,12 +305,12 @@ pub(crate) async fn clear_session_pending_requests(
                         && highlight
                             .get("reason")
                             .and_then(Value::as_str)
-                            .is_none_or(|reason| reason == "approval")
+                            .is_none_or(|reason| matches!(reason, "approval" | "question"))
                 }))
         })
         .await
         .unwrap_or(false);
-        if clear_approval_highlight {
+        if clear_request_highlight {
             let _ = with_ui_state_write(state, profile_id, |ui_state| {
                 if let Some(highlights_by_thread_id) = ui_state
                     .get_mut("highlightsByThreadId")
@@ -501,7 +537,7 @@ async fn handle_profile_server_request_inner(
     let created_at_ms = now_unix_ms();
     let (request_was_new, evicted_requests) = {
         let mut pending_requests = state.pending_server_requests.lock().await;
-        let entries = pending_requests.entry(runtime_key).or_default();
+        let entries = pending_requests.entry(runtime_key.clone()).or_default();
         if entries.contains_key(&request_id) {
             (false, Vec::new())
         } else {
@@ -560,6 +596,9 @@ async fn handle_profile_server_request_inner(
         }
     }
 
+    // Modern requestUserInput clients use isBlocking. autoResolutionMs can
+    // still be present (even zero) and must not submit an unsolicited reply.
+    let reason = request_attention_reason(&request.method, &request.params);
     emit_session_notification(
         state,
         profile_id,
@@ -580,7 +619,7 @@ async fn handle_profile_server_request_inner(
             "method": "codex-webui/sessionAttention",
             "params": {
                 "sessionId": session_id,
-                "reason": "approval",
+                "reason": reason,
                 "requestId": request_id,
                 "requestMethod": request.method
             }
@@ -593,25 +632,17 @@ async fn handle_profile_server_request_inner(
         "sessionAttention",
         Some(&session_id),
         json!({
-            "reason": "approval",
+            "reason": reason,
             "requestId": request_id,
             "requestMethod": request.method
         }),
     )
     .await;
-    set_session_highlight(
-        state,
-        profile_id,
-        &session_id,
-        Some(json!({
-            "kind": "attention",
-            "at": now_unix_ms(),
-            "reason": "approval"
-        })),
-    )
-    .await;
+    refresh_pending_request_highlight(state, profile_id, &session_id, &runtime_key).await;
 
-    if request.method == "item/tool/requestUserInput" {
+    if request.method == "item/tool/requestUserInput"
+        && request_blocking_mode(&request.params).is_none()
+    {
         if let Some(auto_resolution_ms) = request
             .params
             .get("autoResolutionMs")
@@ -787,20 +818,7 @@ pub(crate) async fn resolve_server_request_payload(
     record_resolved_server_request_tombstone(state, &runtime_key, request_id, observed.as_ref())
         .await;
 
-    let remaining = {
-        let mut pending_requests = state.pending_server_requests.lock().await;
-        let remaining = pending_requests
-            .get_mut(&runtime_key)
-            .map(|entries| {
-                entries.remove(request_id);
-                entries.len()
-            })
-            .unwrap_or(0);
-        if remaining == 0 {
-            pending_requests.remove(&runtime_key);
-        }
-        remaining
-    };
+    remove_pending_server_request(state, &runtime_key, request_id).await;
 
     emit_session_notification(
         state,
@@ -816,9 +834,7 @@ pub(crate) async fn resolve_server_request_payload(
         }),
     )
     .await;
-    if remaining == 0 {
-        set_session_highlight(state, profile_id, session_id, None).await;
-    }
+    refresh_pending_request_highlight(state, profile_id, session_id, &runtime_key).await;
 
     Ok(json!({ "ok": true }))
 }

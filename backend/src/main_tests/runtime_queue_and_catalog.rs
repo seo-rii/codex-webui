@@ -8260,6 +8260,87 @@ async fn async_answer_steers_only_the_target_turn_and_preserves_the_composer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_user_input_mode_outlives_legacy_timeout_and_preserves_each_request() {
+    let sandbox = unique_test_dir("explicit-user-input");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], codex_home);
+    let session_id = "thread-explicit-input";
+    let key = runtime_session_key("default", session_id);
+    mark_test_session_active(&state, session_id).await;
+    for (id, flag, blocking) in [
+        (12, "isBlocking", false),
+        (14, "isBlocking", true),
+        (13, "is_blocking", false),
+    ] {
+        handle_profile_server_request(
+            &state,
+            "default",
+            "default",
+            &backend::codex_app_server::AppServerRequest {
+                id: json!(id),
+                method: "item/tool/requestUserInput".to_owned(),
+                params: json!({
+                    "threadId": session_id, "turnId": "turn-1",
+                    "itemId": format!("ask-{id}"), (flag): blocking, "autoResolutionMs": 0,
+                    "questions": [{"id":"color","question":"Color?","options":null}]
+                }),
+            },
+        )
+        .await;
+        let reason = with_ui_state_read(&state, "default", |ui| {
+            Ok(ui["highlightsByThreadId"][session_id]["reason"].clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(reason, if id == 12 { "question" } else { "approval" });
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let requests = state.pending_server_requests.lock().await;
+        assert_eq!(requests[&key].len(), 3);
+        assert_eq!(requests[&key]["12"].raw_id, 12);
+        assert_eq!(requests[&key]["13"].params["is_blocking"], false);
+    }
+    resolve_server_request_payload(
+        &state,
+        "default",
+        session_id,
+        "12",
+        json!({"answers":{"color":{"answers":["blue"]}}}),
+    )
+    .await
+    .unwrap();
+    handle_server_request_resolved_notification(
+        &state,
+        "default",
+        session_id,
+        &json!({"threadId":session_id,"requestId":14}),
+    )
+    .await;
+    let requests = state.pending_server_requests.lock().await;
+    assert_eq!(requests[&key].len(), 1);
+    assert!(requests[&key].contains_key("13"));
+    drop(requests);
+    let reason = with_ui_state_read(&state, "default", |ui| {
+        Ok(ui["highlightsByThreadId"][session_id]["reason"].clone())
+    })
+    .await
+    .unwrap();
+    assert_eq!(reason, "question");
+    clear_session_pending_requests(&state, "default", session_id).await;
+    let highlight = with_ui_state_read(&state, "default", |ui| {
+        Ok(ui["highlightsByThreadId"][session_id].clone())
+    })
+    .await
+    .unwrap();
+    assert!(highlight.is_null());
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_input_auto_resolution_clears_pending_request() {
     let sandbox = unique_test_dir("request-auto-resolution");
     let workspace = sandbox.join("workspace");

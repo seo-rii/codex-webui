@@ -263,6 +263,15 @@ test("streaming paints a burst once, saves drafts during activity and never repa
     await page.clock.runFor(32);
     await expect(reply).toHaveText(item.text);
 
+    const preferenceReads = await page.evaluateHandle(() => {
+      let count = 0;
+      const get = Storage.prototype.getItem;
+      Storage.prototype.getItem = function (key) {
+        if (key === "codex-webui.composer.send-on-enter") count++;
+        return get.call(this, key);
+      };
+      return () => { Storage.prototype.getItem = get; return count; };
+    });
     const paints = await reply.evaluateHandle((element) => {
       let count = 0;
       const observer = new MutationObserver(() => count++);
@@ -274,6 +283,7 @@ test("streaming paints a burst once, saves drafts during activity and never repa
     await page.clock.runFor(32);
     await expect(reply).toHaveText(item.text + burst.join(""));
     expect(await paints.evaluate((count) => count())).toBe(1);
+    expect(await preferenceReads.evaluate(count => count())).toBe(0);
 
     const draft = "Keep my next question";
     await page.locator(".composer-textarea").fill(draft);

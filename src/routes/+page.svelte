@@ -93,7 +93,7 @@
   } from "$lib/session-browser-cache";
   import {
     sessionCacheModeForStreamEvent,
-    sessionCachePersistDelay,
+    SessionCacheTimer,
     type SessionCachePersistMode
   } from "$lib/session-cache-policy";
   import {
@@ -1741,8 +1741,7 @@
     }
   >();
   let sessionListCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
-  let sessionDetailCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
-  let sessionDetailCachePersistMode: SessionCachePersistMode | null = null;
+  const sessionDetailCacheTimer = new SessionCacheTimer();
   let sessionDetailCachePersistInFlight = false;
   let queuedSessionDetailCachePersist: (() => void) | null = null;
   let sessionListRequestVersion = 0;
@@ -4905,9 +4904,7 @@
   }
 
   function cancelSessionDetailCachePersist() {
-    if (sessionDetailCachePersistTimer) clearTimeout(sessionDetailCachePersistTimer);
-    sessionDetailCachePersistTimer = null;
-    sessionDetailCachePersistMode = null;
+    sessionDetailCacheTimer.cancel();
     queuedSessionDetailCachePersist = null;
   }
 
@@ -4923,13 +4920,6 @@
     const selection = sessionSelectionVersion;
     const profileId = selectedSessionProfileId;
     if (!profileId) return;
-
-    if (sessionDetailCachePersistTimer) {
-      if (mode === "stream" && sessionDetailCachePersistMode !== "stream") {
-        return;
-      }
-      clearTimeout(sessionDetailCachePersistTimer);
-    }
 
     // A queued write can run after a profile switch, even for an identical
     // thread ID. Check the binding again before serializing the live state.
@@ -4954,12 +4944,7 @@
       }
     }
 
-    sessionDetailCachePersistMode = mode;
-    sessionDetailCachePersistTimer = setTimeout(() => {
-      sessionDetailCachePersistTimer = null;
-      sessionDetailCachePersistMode = null;
-      void persist();
-    }, sessionCachePersistDelay(mode));
+    sessionDetailCacheTimer.schedule(mode, persist);
   }
 
   function markConversationCacheDirty(mode: SessionCachePersistMode = "interactive") {
@@ -6578,6 +6563,7 @@
 
   function connectStream(sessionId: string, profileId: string | null, selectionVersion: number) {
     disconnectStream();
+    const scopeKey = sessionStateKey(sessionId, profileId);
     releaseSessionStream = api.subscribeSession(sessionId, (payload: StreamEvent) => {
       if (
         selectedSessionId !== sessionId ||
@@ -6586,7 +6572,6 @@
       ) {
         return;
       }
-      const scopeKey = sessionStateKey(sessionId, profileId);
       const previousStreamCursor = sessionStreamCursors.get(scopeKey) ?? null;
       const streamCursorResult = observeSelectedSessionStreamEvent(scopeKey, sessionId, profileId, payload);
       sessionEventRevisions.set(scopeKey, (sessionEventRevisions.get(scopeKey) ?? 0) + 1);
@@ -6709,9 +6694,8 @@
         }
 
         const previous = conversation;
-        conversation = applyLocalComposerPreferencesToConversation(
-          normalizeConversationExecutionState(applyStreamEvent(conversation, payload))
-        );
+        const next = normalizeConversationExecutionState(applyStreamEvent(previous, payload));
+        conversation = next.preferences === previous.preferences ? next : applyLocalComposerPreferencesToConversation(next);
         if (
           previous !== conversation &&
           payload.kind === "notification" &&
@@ -6719,7 +6703,7 @@
         ) {
           deferStreamPaint(previous, conversation);
         }
-        markConversationCacheDirty(sessionCacheModeForStreamEvent(payload));
+        if (previous !== conversation) markConversationCacheDirty(sessionCacheModeForStreamEvent(payload));
         if (
           pendingQueueModeSessionKey === scopeKey &&
           payload.kind === "notification" &&

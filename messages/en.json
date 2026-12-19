@@ -191,6 +191,7 @@
   "file_viewer_downloading": "Downloading...",
   "file_viewer_download_started": "Download started.",
   "file_viewer_download_failed": "Download failed.",
+  "file_viewer_discard_draft": "Discard unsaved changes to {name}?",
   "file_viewer_fit": "Fit",
   "file_viewer_actual_size": "Actual size",
   "file_viewer_zoom_in": "Zoom in",

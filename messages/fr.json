@@ -191,6 +191,7 @@
   "file_viewer_downloading": "Téléchargement...",
   "file_viewer_download_started": "Téléchargement démarré.",
   "file_viewer_download_failed": "Échec du téléchargement.",
+  "file_viewer_discard_draft": "Abandonner les modifications non enregistrées de {name} ?",
   "file_viewer_fit": "Ajuster",
   "file_viewer_actual_size": "Taille réelle",
   "file_viewer_zoom_in": "Zoom avant",

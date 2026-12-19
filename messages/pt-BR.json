@@ -191,6 +191,7 @@
   "file_viewer_downloading": "Baixando...",
   "file_viewer_download_started": "Download iniciado.",
   "file_viewer_download_failed": "Falha ao baixar.",
+  "file_viewer_discard_draft": "Descartar alterações não salvas em {name}?",
   "file_viewer_fit": "Ajustar",
   "file_viewer_actual_size": "Tamanho real",
   "file_viewer_zoom_in": "Ampliar",

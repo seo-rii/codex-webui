@@ -191,6 +191,7 @@
   "file_viewer_downloading": "ダウンロード中...",
   "file_viewer_download_started": "ダウンロードを開始しました。",
   "file_viewer_download_failed": "ダウンロードに失敗しました。",
+  "file_viewer_discard_draft": "{name} の未保存の変更を破棄しますか？",
   "file_viewer_fit": "全体表示",
   "file_viewer_actual_size": "実際のサイズ",
   "file_viewer_zoom_in": "拡大",

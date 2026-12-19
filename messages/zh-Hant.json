@@ -191,6 +191,7 @@
   "file_viewer_downloading": "正在下載...",
   "file_viewer_download_started": "已開始下載。",
   "file_viewer_download_failed": "下載失敗。",
+  "file_viewer_discard_draft": "要捨棄 {name} 中尚未儲存的變更嗎？",
   "file_viewer_fit": "符合視窗",
   "file_viewer_actual_size": "實際大小",
   "file_viewer_zoom_in": "放大",

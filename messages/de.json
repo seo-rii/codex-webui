@@ -191,6 +191,7 @@
   "file_viewer_downloading": "Wird heruntergeladen...",
   "file_viewer_download_started": "Download gestartet.",
   "file_viewer_download_failed": "Download fehlgeschlagen.",
+  "file_viewer_discard_draft": "Nicht gespeicherte Änderungen an {name} verwerfen?",
   "file_viewer_fit": "Einpassen",
   "file_viewer_actual_size": "Originalgröße",
   "file_viewer_zoom_in": "Vergrößern",

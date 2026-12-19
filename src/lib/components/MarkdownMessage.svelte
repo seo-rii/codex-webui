@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
   import { isLocalFileLink, renderMarkdown } from "$lib/markdown-renderer";
   import { m } from "$lib/paraglide/messages.js";
 
@@ -7,19 +6,16 @@
     text = "",
     compact = false,
     maxInitialChars = null,
-    expandLabel = "Show full message"
+    expandLabel = "Show full message",
+    onOpenLocalPath
   }: {
     text?: string | null;
     compact?: boolean;
     maxInitialChars?: number | null;
     expandLabel?: string;
+    onOpenLocalPath?: (href: string) => void | Promise<void>;
   } = $props();
 
-  const dispatch = createEventDispatcher<{
-    openLocalPath: {
-      href: string;
-    };
-  }>();
   let rootElement = $state<HTMLDivElement | null>(null);
   let expanded = $state(false);
 
@@ -125,16 +121,17 @@
     }
 
     const href = anchor.getAttribute("href")?.trim() ?? "";
-    if (!isLocalFileLink(href)) {
+    if (!onOpenLocalPath || !isLocalFileLink(href)) {
       return;
     }
 
     event.preventDefault();
-    dispatch("openLocalPath", { href });
+    void onOpenLocalPath(href);
   }
 </script>
 
 <div bind:this={rootElement} class={`markdown-body ${compact ? "markdown-body--compact" : ""}`}>
+  <!-- renderMarkdown escapes raw HTML and allowlists the rendered elements and attributes. -->
   {@html html}
   {#if shouldTruncate}
     <button class="markdown-body__expand" onclick={() => { expanded = true; }} type="button">

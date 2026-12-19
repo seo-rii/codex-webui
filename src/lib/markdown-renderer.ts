@@ -73,7 +73,7 @@ function safeHref(value: string) {
 }
 
 export function isLocalFileLink(href: string) {
-  return /^(?:\/(?![\\/])|\.{1,2}\/)/u.test(href);
+  return Boolean(href) && !/^(?:[a-z][a-z\d+.-]*:|[?#\\]|\/[\\/])/iu.test(href);
 }
 
 export function resolveLocalFileLink(href: string, directory: string) {
@@ -120,7 +120,12 @@ renderer.html = function ({ text: html }) {
 
 renderer.link = function ({ href, title, tokens }) {
   const safe = safeHref(href);
-  const body = this.parser.parseInline(tokens);
+  // A local image normally opens a file tab. Inside a link, keep its label
+  // and the enclosing link's destination instead of nesting two anchors.
+  const body = this.parser.parseInline(tokens.map((token) => {
+    if (token.type !== "image" || !isLocalFileLink(token.href)) return token;
+    return { type: "text" as const, raw: token.raw, text: token.text || token.href };
+  }));
   if (!safe) {
     return `<span>${body}</span>`;
   }

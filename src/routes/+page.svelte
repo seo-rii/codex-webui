@@ -215,6 +215,7 @@
     id: `file:${string}`;
     path: string;
     label: string;
+    draft: string | null;
   };
   type SubagentTaskEntry = {
     key: string;
@@ -2846,7 +2847,7 @@
     for (const tab of fileTabs) {
       tabs.push({
         id: tab.id,
-        label: tab.label,
+        label: tab.draft === null ? tab.label : `• ${tab.label}`,
         kind: "file"
       });
     }
@@ -11150,7 +11151,8 @@
     const nextTab: FileTab = {
       id,
       path: cleanPath,
-      label: baseName(cleanPath) || cleanPath
+      label: baseName(cleanPath) || cleanPath,
+      draft: null
     };
     fileTabs = [...fileTabs, nextTab];
     activeWorkspaceTabId = nextTab.id;
@@ -11158,6 +11160,8 @@
   }
 
   function closeFileTab(tabId: string) {
+    const tab = fileTabs.find((entry) => entry.id === tabId);
+    if (tab && tab.draft !== null && !window.confirm(m.file_viewer_discard_draft({ name: tab.label }))) return;
     fileTabs = fileTabs.filter((tab) => tab.id !== tabId);
     if (activeWorkspaceTabId === tabId) {
       activeWorkspaceTabId = "chat";
@@ -14784,7 +14788,7 @@
                     {#each turnModel.userItems as item (item.id)}
                       <div class="user-message ml-auto flex max-w-[94%] flex-col items-end gap-1 sm:max-w-[85%]">
                         <div class="user-bubble">
-                          <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)} text={getUserText(item)} />
+                          <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={getUserText(item)} />
                           {#if getUserAttachmentNames(item).length > 0}
                             <div class="mt-3 flex flex-wrap gap-2">
                               {#each getUserAttachmentNames(item) as name, index (index)}<span class="px-2 py-1 bg-white/80 rounded-lg border border-gray-200 text-[10px] font-bold text-gray-600 flex items-center gap-1.5"><FileText size={10} />{name}</span>{/each}
@@ -14807,7 +14811,7 @@
                     {#if optimisticAnchorTurnId === turn.id && visibleOptimisticMessage}
                       <div class="ml-auto flex max-w-[94%] flex-col items-end gap-2 opacity-70 sm:max-w-[85%]">
                         <div class="user-bubble">
-                          <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} text={visibleOptimisticMessage.prompt} />
+                          <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={visibleOptimisticMessage.prompt} />
                         </div>
                         {@render renderMessageTimestamp(visibleOptimisticMessage.createdAt, ui.userMessageTimestamp)}
                       </div>
@@ -14936,7 +14940,7 @@
                 {#if standaloneOptimisticMessage}
                   <div class="ml-auto flex max-w-[94%] flex-col items-end gap-2 opacity-70 sm:max-w-[85%]">
                     <div class="user-bubble">
-                      <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} text={standaloneOptimisticMessage.prompt} />
+                      <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={standaloneOptimisticMessage.prompt} />
                     </div>
                   </div>
                 {/if}
@@ -16241,14 +16245,18 @@
         {/if}
       {:else if activeFileTab}
         {#if FileWorkspaceView}
-          <FileWorkspaceView
-            filePath={activeFileTab.path}
-            readOnly={readOnlyRole}
-            onClose={() => closeFileTab(activeFileTab.id)}
-            onOpenDiff={(filePath) => void openGitDiffFromPath(filePath)}
-            onOpenGit={(filePath) => void openGitWorkspaceFileFromPath(filePath)}
-            onOpenLocalPath={(href) => openFileFromMessage(href, activeFileTab?.path.replace(/[^\\/]*$/u, ""))}
-          />
+          {#key activeFileTab.id}
+            {@const tab = activeFileTab}
+            <FileWorkspaceView
+              bind:draft={tab.draft}
+              filePath={tab.path}
+              readOnly={readOnlyRole}
+              onClose={() => closeFileTab(tab.id)}
+              onOpenDiff={(filePath) => void openGitDiffFromPath(filePath)}
+              onOpenGit={(filePath) => void openGitWorkspaceFileFromPath(filePath)}
+              onOpenLocalPath={(href) => openFileFromMessage(href, tab.path.replace(/[^\\/]*$/u, ""))}
+            />
+          {/key}
         {:else}
           <div class="workspace-loading-card h-full">
             <RefreshCw size={16} class="animate-spin text-gray-300" />
@@ -17576,7 +17584,7 @@
       <MarkdownMessage
         expandLabel={ui.showFullMessage}
         maxInitialChars={largeMarkdownInitialChars}
-        on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)}
+        onOpenLocalPath={openFileFromMessage}
         text={String(item.text ?? "")}
       />
     </div>
@@ -17706,14 +17714,14 @@
       <div class="space-y-3 bg-white/85 px-4 py-3">
         {#if String(item.text ?? "").trim()}
           <div class="rounded-xl border border-amber-100 bg-white px-3 py-3">
-            <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)} text={String(item.text ?? "")} />
+            <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={String(item.text ?? "")} />
           </div>
         {/if}
         {#if Array.isArray(item.summary) && item.summary.length > 0}
           <div class="space-y-2">
             {#each item.summary as summaryEntry, index (`${item.id}:summary:${index}`)}
               <div class="rounded-xl border border-amber-100/70 bg-amber-50/60 px-3 py-2.5 text-sm leading-relaxed text-gray-700">
-                <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)} text={summaryEntry} />
+                <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={summaryEntry} />
               </div>
             {/each}
           </div>
@@ -17727,7 +17735,7 @@
         <span class="text-[10px] font-bold uppercase tracking-widest text-amber-700">{ui.plannedStrategy}</span>
       </div>
       <div class="bg-white/80 px-4 py-3 text-gray-700">
-        <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} on:openLocalPath={(event: CustomEvent<{ href: string }>) => openFileFromMessage(event.detail.href)} text={String(item.text ?? "")} />
+        <MarkdownMessage compact expandLabel={ui.showFullMessage} maxInitialChars={compactMarkdownInitialChars} onOpenLocalPath={openFileFromMessage} text={String(item.text ?? "")} />
       </div>
     </div>
   {:else if item.type === "contextCompaction"}

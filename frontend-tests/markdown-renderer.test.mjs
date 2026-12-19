@@ -16,6 +16,21 @@ test("local images use the file viewer while remote Markdown images stay embedde
   assert.equal(resolveLocalFileLink("/C:/Project/a.png", ""), "C:/Project/a.png");
 });
 
+test("relative media in a Markdown document resolves locally and linked images keep the outer destination", () => {
+  const html = renderMarkdown("![Logo](assets/logo.png) [Photo](photo.jpg) [![Label](thumb.svg)](guide.md)", "Copy");
+  assert.equal((html.match(/<a /gu) ?? []).length, 3);
+  assert.match(html, /href="assets\/logo.png"/u);
+  assert.doesNotMatch(html, /src="assets|href="thumb/u);
+  assert.match(html, /href="guide.md"[^>]*>Label<\/a>/u);
+  assert.equal(resolveLocalFileLink("assets/logo.png", "/repo/docs/"), "/repo/docs/assets/logo.png");
+  for (const path of ["assets/logo.png", "photo.jpg", "guide.md", "한글.md", "Makefile"]) {
+    assert.equal(isLocalFileLink(path), true);
+  }
+  for (const url of ["", "#section", "?query", "https://host/img", "//host/file.png", "mailto:me@example.org", "data:text/plain,test"]) {
+    assert.equal(isLocalFileLink(url), false);
+  }
+});
+
 test("renders explicit code languages with shared lowlight highlighting", () => {
   const html = renderMarkdown("```js\nconst value = 1;\n```", "Copy code");
 

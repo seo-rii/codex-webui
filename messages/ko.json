@@ -191,6 +191,7 @@
   "file_viewer_downloading": "다운로드 중...",
   "file_viewer_download_started": "다운로드를 시작했습니다.",
   "file_viewer_download_failed": "다운로드에 실패했습니다.",
+  "file_viewer_discard_draft": "{name}의 저장하지 않은 변경 사항을 버릴까요?",
   "file_viewer_fit": "맞춤",
   "file_viewer_actual_size": "실제 크기",
   "file_viewer_zoom_in": "확대",

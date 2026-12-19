@@ -191,6 +191,7 @@
   "file_viewer_downloading": "正在下载...",
   "file_viewer_download_started": "已开始下载。",
   "file_viewer_download_failed": "下载失败。",
+  "file_viewer_discard_draft": "放弃对 {name} 所做的未保存更改？",
   "file_viewer_fit": "适应窗口",
   "file_viewer_actual_size": "实际大小",
   "file_viewer_zoom_in": "放大",

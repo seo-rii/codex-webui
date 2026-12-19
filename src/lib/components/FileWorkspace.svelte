@@ -14,6 +14,7 @@
 
   let {
     filePath,
+    draft = $bindable(null),
     readOnly = false,
     onClose,
     onOpenDiff,
@@ -21,6 +22,7 @@
     onOpenLocalPath
   }: {
     filePath: string;
+    draft?: string | null;
     readOnly?: boolean;
     onClose: () => void | Promise<void>;
     onOpenDiff?: (filePath: string) => void | Promise<void>;
@@ -30,7 +32,7 @@
 
   let payload = $state.raw<EditableFilePayload | null>(null);
   let binary = $state.raw<BinaryMedia | null>(null);
-  let editorValue = $state("");
+  const editorValue = $derived(draft ?? payload?.content ?? "");
   let loading = $state(true);
   let downloading = $state(false);
   let saving = $state(false);
@@ -67,7 +69,6 @@
     downloading = false;
     payload = null;
     binary = null;
-    editorValue = "";
     loadError = "";
     errorText = "";
     noticeText = "";
@@ -80,7 +81,7 @@
         const next = await api.getEditableFile(path);
         if (signal.aborted) return;
         payload = next;
-        editorValue = next.content;
+        if (draft === next.content) draft = null;
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -100,7 +101,7 @@
       const next = await api.saveEditableFile(payload.path, editorValue);
       if (signal.aborted) return;
       payload = next;
-      editorValue = next.content;
+      draft = null;
       if (mode === "edit") mode = "source";
     } catch (error) {
       if (!signal.aborted) errorText = describeUiError(error);
@@ -260,16 +261,18 @@
         {/key}
       {:else if payload && mode === "preview"}
         <div class="markdown">
-          <MarkdownMessage
-            text={editorValue}
-            on:openLocalPath={(event: CustomEvent<{ href: string }>) => void onOpenLocalPath?.(event.detail.href)}
-          />
+          <MarkdownMessage text={editorValue} {onOpenLocalPath} />
         </div>
       {:else if payload}
         {#await import("$lib/components/MonacoTextEditor.svelte")}
           {@render spinner()}
         {:then { default: Editor }}
-          <Editor bind:value={editorValue} height={panelHeight} path={activePath} readonly={mode !== "edit" || !canEdit || saving} />
+          <Editor
+            bind:value={() => editorValue, (value) => { draft = value === payload?.content ? null : value; }}
+            height={panelHeight}
+            path={activePath}
+            readonly={mode !== "edit" || !canEdit || saving}
+          />
         {:catch error}
           <div class="empty" role="alert">{describeUiError(error)}</div>
         {/await}

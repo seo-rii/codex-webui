@@ -252,6 +252,36 @@ test("a stale detail cannot settle a new turn that started after the read", () =
   assert.equal(merged.thread.turns.at(-1).status, "inProgress");
 });
 
+test("an authoritative window can name a live turn before its questions reach disk", () => {
+  const previous = detailWithItems([], "completed");
+  const question = {
+    id: "ask", type: "agentMessage", delivery: "async", phase: "final_answer",
+    text: "Choose", questions: [{ title: "Choose", options: ["A", "B"] }]
+  };
+  const current = applyStreamEvent(createConversationState(previous), {
+    kind: "notification", method: "turn/started",
+    params: { turn: { id: "live", startedAt: 3, status: "inProgress", items: [question] } }
+  });
+  const live = current.thread.turns.at(-1);
+  current.thread.turns.unshift({ ...previous.thread.turns[0], id: "omitted" });
+  const snapshot = {
+    ...previous, activeTurnId: "live", thread: { ...previous.thread, status: "running" }
+  };
+  const refreshed = mergeConversationState(current, snapshot, false);
+  assert.deepEqual(refreshed.thread.turns.map(turn => turn.id), ["turn-1", "live"]);
+  assert.equal(refreshed.thread.turns.at(-1), live);
+  assert.equal(refreshed.activeTurnId, live.id);
+  assert.equal(getTurnHistoryItems(live).dialogueItems[0].id, "ask");
+  const caughtUp = mergeConversationState(refreshed, {
+    ...snapshot, thread: { ...snapshot.thread, turns: [...snapshot.thread.turns, { ...live, items: [] }] }
+  }, false);
+  assert.equal(caughtUp.thread.turns.length, 2);
+  assert.equal(caughtUp.thread.turns.at(-1).items[0].id, "ask");
+  const rolledBack = mergeConversationState(refreshed, previous, false);
+  assert.deepEqual(rolledBack.thread.turns.map(turn => turn.id), ["turn-1"]);
+  assert.equal(rolledBack.activeTurnId, null);
+});
+
 test("a replayed start does not reopen a completed turn", () => {
   const previous = detailWithItems([], "completed");
   const turn = { ...previous.thread.turns[0], status: "inProgress", completedAt: null };

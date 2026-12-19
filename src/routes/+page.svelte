@@ -7007,7 +7007,7 @@
       };
     }
     let nextConversation =
-      currentConversation && existingConversationMatches && (!replaceTranscriptWindow || preserveStreamedState)
+      currentConversation && existingConversationMatches && (!replaceTranscriptWindow || preserveStreamedState || detail.activeTurnId)
         ? mergeConversationState(currentConversation, detail, preserveStreamedState)
         : createConversationState(detail);
     if (flushPendingEvents) {

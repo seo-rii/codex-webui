@@ -839,20 +839,41 @@ test("delayed session reads cannot reopen answered questions or discard newer on
     await expect.poll(() => Boolean(initial)).toBe(true);
     hold = true;
     emit({ kind: "notification", method: "turn/started", params: { turn } }, 1);
-    emit({ kind: "notification", method: "thread/tokenUsage/updated", params: {} }, 3);
-    await expect.poll(() => delayed).toBeTruthy();
-    emit(question("older"), 4);
-    emit(question("new"), 5);
-    emit({ kind: "notification", method: "serverRequest/resolved", params: { requestId: "older" } }, 6);
+    emit({ kind: "notification", method: "item/completed", params: {
+      turnId: turn.id, item: {
+        id: "async", type: "agentMessage", delivery: "async", phase: "final_answer",
+        text: "Live question", questions: [{ title: "Live question" }]
+      }
+    } }, 2);
     const cards = page.getByTestId("user-questions");
+    const live = cards.filter({ hasText: "Live question" }).getByRole("textbox");
+    await live.fill("Keep this too");
+    // No event lands during the read. The server already knows the active ID
+    // but the rollout still contains only the previous, completed turn.
+    emit({ kind: "notification", method: "thread/tokenUsage/updated", params: {} }, 4);
+    await expect.poll(() => delayed).toBeTruthy();
+    client!.send(JSON.stringify({ kind: "response", id: delayed, ok: true, result: {
+      ...initial!, streamEpoch: "new-connection", streamSequence: 4, activeTurnId: turn.id,
+      thread: { ...(initial!.thread as object), status: "running" },
+      pendingRequests: [question("recovered")]
+    }}));
+    await expect(cards.filter({ hasText: "Request recovered" })).toBeVisible();
+    await expect(live).toHaveValue("Keep this too");
+    delayed = undefined;
+    emit({ kind: "notification", method: "thread/tokenUsage/updated", params: {} }, 6);
+    await expect.poll(() => delayed).toBeTruthy();
+    emit(question("older"), 7);
+    emit(question("new"), 8);
+    emit({ kind: "notification", method: "serverRequest/resolved", params: { requestId: "older" } }, 9);
     const newer = cards.filter({ hasText: "Request new" });
     await newer.getByRole("textbox").fill("Keep this response");
     client!.send(JSON.stringify({ kind: "response", id: delayed, ok: true, result: {
-      ...initial!, streamEpoch: "new-connection", streamSequence: 3, activeTurnId: turn.id,
+      ...initial!, streamEpoch: "new-connection", streamSequence: 6, activeTurnId: turn.id,
       thread: { ...(initial!.thread as object), status: "running", turns: [turn] },
       pendingRequests: [question("older"), question("other")]
     }}));
     await expect(cards.filter({ hasText: "Request other" })).toBeVisible();
+    await expect(live).toHaveValue("Keep this too");
     await expect(cards.filter({ hasText: "Request older" })).toHaveCount(0);
     await expect(newer.getByRole("textbox")).toHaveValue("Keep this response");
     const submit = newer.getByRole("button", { name: "Send answer" });

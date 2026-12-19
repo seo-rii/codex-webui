@@ -885,10 +885,23 @@ function sortTurns(turns: CodexTurn[]) {
     .map((entry) => entry.turn);
 }
 
-function mergeTurns(existingTurns: CodexTurn[], incomingTurns: CodexTurn[], retainExistingOnly = true) {
+function mergeTurns(
+  existingTurns: CodexTurn[],
+  incomingTurns: CodexTurn[],
+  retainExistingOnly = true,
+  activeTurnId: string | null = null
+) {
   if (!retainExistingOnly) {
     const existingById = new Map(existingTurns.map((turn) => [turn.id, turn] as const));
-    return normalizeTurnOrder(incomingTurns.map((turn) => mergeTurn(existingById.get(turn.id), turn)));
+    // The runtime can name the active turn before its first row reaches the
+    // rollout. Keep just that turn when replacing a window or rolling back.
+    let missingActive = activeTurnId ? existingById.get(activeTurnId) : undefined;
+    const merged = incomingTurns.map((turn) => {
+      if (turn.id === activeTurnId) missingActive = undefined;
+      return mergeTurn(existingById.get(turn.id), turn);
+    });
+    if (missingActive) merged.push(missingActive);
+    return normalizeTurnOrder(merged);
   }
   // Turn objects also key the render cache. Only replace rows present in
   // this notification or hydration chunk.
@@ -974,7 +987,7 @@ export function mergeConversationState(
   retainCurrentOnlyTurns = true
 ): ConversationState {
   const incomingSettled = !isLiveThreadStatus(detail.thread.status) && !detail.activeTurnId;
-  const mergedTurns = mergeTurns(current.thread.turns, detail.thread.turns, retainCurrentOnlyTurns).map((turn) =>
+  const mergedTurns = mergeTurns(current.thread.turns, detail.thread.turns, retainCurrentOnlyTurns, detail.activeTurnId).map((turn) =>
     incomingSettled && turn.status === "inProgress" &&
     (!retainCurrentOnlyTurns || detail.thread.turns.some((candidate) => candidate.id === turn.id))
       ? {

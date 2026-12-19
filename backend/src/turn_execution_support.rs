@@ -2471,6 +2471,30 @@ pub(crate) async fn start_session_compaction_payload(
     result
 }
 
+// Codex matches answers from different clients by parsing the complete
+// envelope. Prefixing a skill or translating its JSON breaks that association.
+fn is_async_question_reply(prompt: &str) -> bool {
+    let Some(body) = prompt
+        .strip_prefix("<send_user_message_question_reply>")
+        .and_then(|text| text.strip_suffix("</send_user_message_question_reply>"))
+    else {
+        return false;
+    };
+    let Ok(data) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let replies = data
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&data));
+    !replies.is_empty()
+        && replies.iter().all(|reply| {
+            reply["questionItemId"].is_string()
+                && reply["question"].is_string()
+                && reply["answer"].is_string()
+        })
+}
+
 pub(crate) async fn steer_turn_payload(
     state: &AppState,
     profile_id: &str,
@@ -2510,7 +2534,10 @@ pub(crate) async fn steer_turn_payload(
     let attachments =
         resolve_selected_attachment_records(state, profile_id, session_id, attachment_ids).await?;
     let requested_selected_skills = selected_skills_from_value(selected_skills);
-    let next_selected_skills = if requested_selected_skills.is_empty() {
+    let question_reply = attachments.is_empty()
+        && requested_selected_skills.is_empty()
+        && is_async_question_reply(trimmed_prompt);
+    let next_selected_skills = if requested_selected_skills.is_empty() && !question_reply {
         with_ui_state_read(state, profile_id, |ui_state| {
             Ok(session_selected_skills_from_ui_state(ui_state, session_id))
         })
@@ -2545,7 +2572,7 @@ pub(crate) async fn steer_turn_payload(
     .await?;
     let mut effective_prompt = trimmed_prompt.to_string();
     let mut resolved_output_language = None;
-    if language_bridge_enabled(&preferences) {
+    if !question_reply && language_bridge_enabled(&preferences) {
         let cwd = preferences
             .get("cwd")
             .and_then(Value::as_str)
@@ -2616,7 +2643,9 @@ pub(crate) async fn steer_turn_payload(
         .lock()
         .await
         .insert(runtime_key, active_turn_id.clone());
-    clear_session_draft_payload(state, profile_id, session_id).await?;
+    if !question_reply {
+        clear_session_draft_payload(state, profile_id, session_id).await?;
+    }
     Ok(json!({
         "ok": true,
         "turnId": active_turn_id

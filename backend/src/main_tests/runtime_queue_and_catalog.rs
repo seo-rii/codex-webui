@@ -8194,6 +8194,72 @@ async fn resolved_notification_tombstones_late_server_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_answer_steers_only_the_target_turn_and_preserves_the_composer() {
+    let sandbox = unique_test_dir("async-question-steer");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state =
+        test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], codex_home);
+    let session = "thread-async";
+    app_server_client(&state, "default")
+        .await
+        .unwrap()
+        .request(
+            "thread/seed",
+            json!({
+                "thread": {
+                    "id":session,"cwd":workspace,"status":"running",
+                    "turns":[{"id":"turn-1","status":"inProgress","items":[]}]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    with_ui_state_write(&state, "default", |ui| {
+        ui["preferencesByThreadId"][session] = json!({"languageBridgeEnabled":true});
+        ui["skillsByThreadId"][session] = json!([{"name":"saved","path":"skill.md"}]);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    save_session_draft_payload(&state, "default", session, "Unrelated draft", "message")
+        .await
+        .unwrap();
+    let replies = json!([{"questionItemId": r#"["request_user_input_async","call-3",0]"#, "question":"Color?", "answer":"파랑"}]);
+    let answer = format!(
+        "<send_user_message_question_reply>\n{replies}\n</send_user_message_question_reply>"
+    );
+    steer_turn_payload(
+        &state,
+        "default",
+        session,
+        &answer,
+        None,
+        None,
+        Some("turn-1"),
+        Some("reply-1"),
+    )
+    .await
+    .unwrap();
+    let thread = read_thread_payload(&state, "default", session, true)
+        .await
+        .unwrap();
+    let params = &thread["lastTurnSteer"];
+    assert_eq!(params["expectedTurnId"], "turn-1");
+    assert_eq!(
+        params["input"],
+        json!([{"type":"text","text":answer,"text_elements":[]}])
+    );
+    let draft = get_session_draft_payload(&state, "default", session)
+        .await
+        .unwrap();
+    assert_eq!(draft["draft"], "Unrelated draft");
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_input_auto_resolution_clears_pending_request() {
     let sandbox = unique_test_dir("request-auto-resolution");
     let workspace = sandbox.join("workspace");

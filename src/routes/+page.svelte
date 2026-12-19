@@ -51,7 +51,7 @@
   import { api } from "$lib/api";
   import { resolveLocalFileLink } from "$lib/markdown-renderer";
   import {
-    applyStreamEvent,
+    applyStreamEvent as reduceStreamEvent,
     createConversationState,
     getCommandOutput,
     getTurnHistoryItems,
@@ -508,6 +508,9 @@
   let sessionTurnVersionsById = $state<Record<string, string>>({});
   // A validator belongs to the merged turn, not every snapshot with that id.
   const completionVersionsByTurn = new WeakMap<CodexTurn, string>();
+  let completionReadSequence = 0;
+  const completionRequestOrder = new WeakMap<Promise<SessionLatestCompletedTurnPayload>, number>();
+  const appliedCompletionReads = new Map<string, number>();
   const readOnlyRole = $derived(webRole === "viewer");
 
   $effect(() => {
@@ -1182,7 +1185,10 @@
       : { expectedTurnId: turn.id, afterTurnId: null };
   }
 
-  function applySessionStreamEvent(sessionId: string, current: ConversationState, event: StreamEvent) {
+  // Both live and queued notifications need the same completion handling.
+  // Synthetic status changes elsewhere only reduce local state.
+  function applyStreamEvent(current: ConversationState, event: StreamEvent) {
+    const sessionId = current.thread.id;
     if (event.kind === "notification") {
       if (event.method === "turn/completed") {
         const turn = event.params.turn as { id?: unknown } | undefined;
@@ -1196,7 +1202,7 @@
         scheduleSelectedSessionCompletionRefresh(sessionId, current.activeTurnId);
       }
     }
-    return applyStreamEvent(current, event);
+    return reduceStreamEvent(current, event);
   }
 
   function getConversationDisplayTitle(state: ConversationState | null | undefined) {
@@ -2011,7 +2017,7 @@
       return currentConversation;
     }
 
-    return applyStreamEvent(currentConversation, {
+    return reduceStreamEvent(currentConversation, {
       kind: "notification",
       method: "thread/status/changed",
       params: { status: currentConversation.thread.status }
@@ -5641,17 +5647,24 @@
     const requestActiveTurnId = conversation?.thread.id === sessionId ? conversation.activeTurnId : null;
     const scopeKey = sessionStateKey(sessionId, profileId);
     const requestStreamCursor = sessionStreamCursors.get(scopeKey) ?? null;
-    const payload = await api.getSessionLatestCompletedTurn(
+    const request = api.getSessionLatestCompletedTurn(
       sessionId,
       expectedTurnId,
       afterTurnId,
       knownCompletionVersion,
       profileId
     );
+    // Identical WebSocket reads share one promise and its original order.
+    const readSequence = completionRequestOrder.get(request) ?? ++completionReadSequence;
+    completionRequestOrder.set(request, readSequence);
+    const payload = await request;
     if (
       selectedSessionId !== sessionId ||
       selectedSessionProfileId !== profileId ||
-      sessionSelectionVersion !== selectionVersion
+      sessionSelectionVersion !== selectionVersion ||
+      // A broad tail read and a turn-specific retry can resolve out of order.
+      // Only a successful read for the same turn supersedes an older response.
+      (payload.turnId && (appliedCompletionReads.get(payload.turnId) ?? 0) > readSequence)
     ) {
       return {
         settled: true,
@@ -5673,6 +5686,7 @@
       expectedTurnId,
       requestActiveTurnId
     );
+    if (applied && payload.turnId) appliedCompletionReads.set(payload.turnId, readSequence);
     const completionChanged =
       !requireCompletionVersionChange ||
       !baselineCompletionVersion ||
@@ -5876,6 +5890,7 @@
     sessionDetailMetadataVersion = null;
     sessionDetailSourceUpdatedAt = 0;
     sessionTurnVersionsById = {};
+    appliedCompletionReads.clear();
     loadingDetail = false;
     sessionsBusy = false;
     sending = false;
@@ -6412,6 +6427,7 @@
     sessionDetailMetadataVersion = null;
     sessionDetailSourceUpdatedAt = 0;
     sessionTurnVersionsById = {};
+    appliedCompletionReads.clear();
     pendingSteerResume = null;
     optimisticMessage = null;
     sendIntent = null;
@@ -6677,6 +6693,7 @@
     sessionDetailMetadataVersion = null;
     sessionDetailSourceUpdatedAt = 0;
     sessionTurnVersionsById = {};
+    appliedCompletionReads.clear();
     syncSelectedSessionInUrl(sessionId);
     draftPersistencePaused = previousDraftPersistencePaused;
 
@@ -6827,7 +6844,7 @@
         }
 
         conversation = applyLocalComposerPreferencesToConversation(
-          normalizeConversationExecutionState(applySessionStreamEvent(sessionId, conversation, payload))
+          normalizeConversationExecutionState(applyStreamEvent(conversation, payload))
         );
         markConversationCacheDirty(sessionCacheModeForStreamEvent(payload));
         if (
@@ -6946,7 +6963,7 @@
 
     delete pendingSessionEvents[scopeKey];
     return queued.reduce(
-      (current, event) => (applyComputerFrameEvent(event, sessionId) ? current : applySessionStreamEvent(sessionId, current, event)),
+      (current, event) => (applyComputerFrameEvent(event, sessionId) ? current : applyStreamEvent(current, event)),
       nextConversation
     );
   }
@@ -7706,7 +7723,7 @@
           const statusReconciledConversation =
             summary.status === undefined || summary.status === null
               ? conversation
-              : applyStreamEvent(conversation, {
+              : reduceStreamEvent(conversation, {
                   kind: "notification",
                   method: "thread/status/changed",
                   params: { status: nextStatus }

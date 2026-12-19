@@ -173,6 +173,7 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
   let client: WebSocketRoute;
   let initialDetail: Record<string, unknown>;
   let delayedRead: string | undefined;
+  let olderCompletion: string | undefined;
   let reconnect = false;
   const notify = (method: string, params: Record<string, unknown>, sequence: number) => {
     client.send(JSON.stringify({ kind: "event", sessionId, event: {
@@ -180,8 +181,8 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
     }}));
   };
 
-  // Keep authentication and the first history read real. Control only the order
-  // of the two replies normally racing after a stream gap.
+  // Keep authentication and the first history read real. Delay both a detail
+  // snapshot and an older completion read across a repeated turn/completed.
   await page.addInitScript(() => { Object.defineProperty(window, "DecompressionStream", { value: undefined }); });
   await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
     const server = socket.connectToServer();
@@ -197,7 +198,12 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
           }
           initialReadId = request.id;
         }
-        if (reconnect && request.method === "session/latestCompletedTurn/get" && request.params.expectedTurnId === turnId) {
+        if (reconnect && request.method === "session/latestCompletedTurn/get" &&
+            (request.params.expectedTurnId === turnId || (olderCompletion && !request.params.expectedTurnId))) {
+          if (request.params.expectedTurnId === turnId) {
+            olderCompletion = request.id;
+            return;
+          }
           socket.send(JSON.stringify({ kind: "response", id: request.id, ok: true, result: {
             turnId, turn: { ...turn, items: [final] }, turnPosition: 1, completionVersion: "done",
             threadStatus: "completed", threadUpdatedAt: Date.now(), sourceStable: true, settled: true, expectedTurnReady: true
@@ -223,7 +229,16 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
     notify("turn/completed", { turn }, 1);
     notify("thread/tokenUsage/updated", {}, 3);
     const latest = page.locator(`[data-turn-id="${turnId}"]`);
+    await expect.poll(() => olderCompletion).toBeTruthy();
+    // A missing turn id requests the general tail, which is not deduplicated
+    // against the in-flight targeted lookup above.
+    notify("turn/completed", {}, 4);
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();
+    client!.send(JSON.stringify({ kind: "response", id: olderCompletion, ok: true, result: {
+      turnId, turn: { ...turn, items: [{ ...final, text: "Outdated completion from a slower earlier read", completionLineage: "earlier" }] },
+      turnPosition: 1, completionVersion: "earlier", threadStatus: "completed", threadUpdatedAt: turn.startedAt,
+      sourceStable: true, settled: true, expectedTurnReady: true
+    }}));
     await expect.poll(() => delayedRead).toBeTruthy();
     client!.send(JSON.stringify({ kind: "response", id: delayedRead, ok: true, result: {
       ...initialDetail!, streamEpoch: "reconnected", streamSequence: 3,
@@ -233,11 +248,11 @@ test("a delayed reconnect snapshot and partial stream cannot hide the completed 
     }}));
     await expect(latest.getByText("Reconnected prompt")).toBeVisible();
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();
-    notify("item/started", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: "" } }, 4);
-    notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "The completed" }, 5);
-    notify("item/completed", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: answer } }, 6);
-    notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "answer is visible" }, 7);
-    notify("item/completed", { turnId, item: { id: "work", type: "agentMessage", phase: "commentary", text: "Late progress" } }, 8);
+    notify("item/started", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: "" } }, 5);
+    notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "The completed" }, 6);
+    notify("item/completed", { turnId, item: { type: "agentMessage", id: "native", phase: "final_answer", text: answer } }, 7);
+    notify("item/agentMessage/delta", { turnId, itemId: "native", delta: "answer is visible" }, 8);
+    notify("item/completed", { turnId, item: { id: "work", type: "agentMessage", phase: "commentary", text: "Late progress" } }, 9);
     const history = latest.getByRole("button", { name: /1 work item/i });
     await expect(history).toBeVisible();
     await expect(latest.getByText(answer, { exact: true })).toBeVisible();

@@ -80,6 +80,32 @@ export function buildTranscriptLayout(input: TranscriptLayoutInput): TranscriptL
   };
 }
 
+// For a fixed turn order and gap, only offsets after a resized turn can change.
+// Search from the end so a streaming reply touches just the newest turn.
+export function updateTranscriptHeights(layout: TranscriptLayout, changedHeights: ReadonlyMap<string, number>, gap: number) {
+  const { turnIds, extents, offsets } = layout;
+  const count = turnIds.length;
+  const spacing = Math.max(0, gap);
+  let firstChanged = count;
+  let remaining = changedHeights.size;
+  for (let index = count - 1; index >= 0 && remaining > 0; index -= 1) {
+    const height = changedHeights.get(turnIds[index]);
+    if (height === undefined) continue;
+    remaining -= 1;
+    if (!Number.isFinite(height) || height <= 0) continue;
+    const extent = height + (index < count - 1 ? spacing : 0);
+    if (extent === extents[index]) continue;
+    extents[index] = extent;
+    firstChanged = index;
+  }
+  if (firstChanged === count) return false;
+  for (let index = firstChanged; index < count; index += 1) {
+    offsets[index + 1] = offsets[index] + extents[index];
+  }
+  layout.totalHeight = offsets[count];
+  return true;
+}
+
 function firstOffsetAtLeast(offsets: number[], target: number) {
   let lower = 0;
   let upper = offsets.length;

@@ -89,6 +89,7 @@
   import {
     buildTranscriptLayout,
     computeTranscriptWindowFromLayout,
+    updateTranscriptHeights,
     EMPTY_TRANSCRIPT_LAYOUT,
     EMPTY_TRANSCRIPT_WINDOW,
     type TranscriptLayout,
@@ -4470,20 +4471,17 @@
 
   function flushTranscriptTurnMeasurements() {
     transcriptMeasurementFrame = null;
-    let changed = false;
     for (const [turnId, nextHeight] of pendingTranscriptTurnHeights) {
       const previousHeight = transcriptTurnHeights.get(turnId) ?? 0;
       if (Math.abs(nextHeight - previousHeight) < 1) {
+        pendingTranscriptTurnHeights.delete(turnId);
         continue;
       }
       transcriptTurnHeights.set(turnId, nextHeight);
-      changed = true;
     }
+    if (!pendingTranscriptTurnHeights.size) return;
+    updateTranscriptHeights(transcriptTurnLayout, pendingTranscriptTurnHeights, transcriptTurnGap);
     pendingTranscriptTurnHeights.clear();
-    if (!changed) {
-      return;
-    }
-    rebuildTranscriptTurnLayout();
     refreshTranscriptTurnWindow();
     if (stickTranscriptToBottom || forceTranscriptScroll || pendingTranscriptBottomScroll) {
       scheduleTranscriptScrollToBottom();

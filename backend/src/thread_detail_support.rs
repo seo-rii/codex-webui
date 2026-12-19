@@ -119,6 +119,27 @@ fn detail_item_type(item: &Value) -> &str {
     )
 }
 
+fn has_async_questions(item: &Value) -> bool {
+    item["questions"].as_array().is_some_and(|questions| {
+        questions.iter().any(|question| {
+            question["title"]
+                .as_str()
+                .is_some_and(|title| !title.trim().is_empty())
+        })
+    })
+}
+
+// Codex also marks asynchronous messages as final_answer. Delivery and
+// structured questions distinguish them from the turn's actual reply.
+pub(crate) fn is_async_agent_message(item: &Value) -> bool {
+    (item["delivery"] == "async" || has_async_questions(item))
+        && detail_item_type(item) == "agentMessage"
+}
+
+fn is_reply_candidate(item: &Value) -> bool {
+    detail_item_type(item) == "agentMessage" && !is_async_agent_message(item)
+}
+
 pub(crate) fn agent_message_text(item: &Value) -> Option<std::borrow::Cow<'_, str>> {
     fn text_field<'a>(value: &'a Value, fields: &[&str]) -> Option<&'a str> {
         std::iter::once(value)
@@ -161,7 +182,7 @@ pub(crate) fn final_agent_index(turn: &Value, status: &str, items: &[Value]) -> 
     let mut legacy = None;
     let mut commentary = None;
     for (index, item) in items.iter().enumerate().rev() {
-        if detail_item_type(item) != "agentMessage" || agent_message_text(item).is_none() {
+        if !is_reply_candidate(item) || agent_message_text(item).is_none() {
             continue;
         }
         match item["phase"].as_str() {
@@ -227,11 +248,18 @@ pub(crate) fn summarize_session_turn_for_detail_payload(
                     .as_str()
                     .is_none_or(|text| text.trim().is_empty())
             {
-                Some(agent_message_text(item)?)
+                Some(
+                    agent_message_text(item)
+                        .or_else(|| has_async_questions(item).then_some("".into()))?,
+                )
             } else {
                 None
             };
-            if collapsed && item_type != "userMessage" && final_index != Some(item_index) {
+            if collapsed
+                && item_type != "userMessage"
+                && final_index != Some(item_index)
+                && !is_async_agent_message(item)
+            {
                 hidden_item_count += 1;
                 return None;
             }
@@ -316,7 +344,7 @@ fn summarize_completed_turn_tail_payload(turn: &Value, turn_index: usize) -> Val
     let turn_id = summarized["id"].as_str().unwrap_or("turn").to_owned();
     if let Some(items) = summarized["items"].as_array_mut() {
         for item in items {
-            if item["type"] == "agentMessage" && item["phase"] != "commentary" {
+            if is_reply_candidate(item) && item["phase"] != "commentary" {
                 let content_version = payload_cache_version(&json!({
                     "turnId": turn_id,
                     "type": "agentMessage",
@@ -448,6 +476,12 @@ struct RolloutTurnIndex {
     current: Option<usize>,
     by_id: HashMap<String, usize>,
     item_indices: Vec<Option<Box<RolloutItemIndex>>>,
+    pending_async: HashMap<usize, Vec<PendingAsyncMessage>>,
+}
+
+struct PendingAsyncMessage {
+    index: usize,
+    identified: bool,
 }
 
 #[derive(Default)]
@@ -521,6 +555,7 @@ impl RolloutTurnIndex {
             }
         }
         self.item_indices.truncate(keep);
+        self.pending_async.retain(|index, _| *index < keep);
         self.current = keep.checked_sub(1);
     }
 
@@ -543,6 +578,54 @@ impl RolloutTurnIndex {
             return;
         }
         items.push(item);
+    }
+
+    // Async tools write both a function call (with the ID used to answer)
+    // and an agent event (typically without an ID). Pair each occurrence once
+    // within its turn, retaining repeated prompts and the native event text.
+    fn push_async_message(
+        &mut self,
+        turns: &mut [Value],
+        turn: usize,
+        mut item: Value,
+        offset: u64,
+    ) {
+        let id = item["id"].as_str().filter(|id| !id.is_empty());
+        let identified = id.is_some();
+        if let Some(id) = id
+            && self
+                .item_position(turn, turns[turn]["items"].as_array().unwrap(), id)
+                .is_some()
+        {
+            return;
+        }
+        if !identified {
+            item["id"] = Value::String(format!(
+                "{}:agent:{offset}",
+                turns[turn]["id"].as_str().unwrap_or("turn")
+            ));
+        }
+        let items = turns[turn]["items"].as_array_mut().unwrap();
+        let pending = self.pending_async.entry(turn).or_default();
+        if let Some(slot) = pending.iter().position(|other| {
+            other.identified != identified && same_async_message(&item, &items[other.index])
+        }) {
+            let previous = pending.remove(slot).index;
+            if identified {
+                items[previous]["id"] = item["id"].take();
+                // An already indexed event had a synthetic ID.
+                self.item_indices[turn] = None;
+            } else {
+                item["id"] = items[previous]["id"].take();
+                items[previous] = item;
+            }
+        } else {
+            pending.push(PendingAsyncMessage {
+                index: items.len(),
+                identified,
+            });
+            items.push(item);
+        }
     }
 
     fn update_item(
@@ -608,7 +691,7 @@ fn confirm_rollout_final(
         return;
     };
     let index = if let Some(index) = items.iter().rposition(|item| {
-        item["type"] == "agentMessage"
+        is_reply_candidate(item)
             && rollout_phase_can_confirm_final(item["phase"].as_str())
             && item["text"].as_str() == Some(text)
     }) {
@@ -641,6 +724,87 @@ fn parse_function_call_arguments(payload: &Value) -> Value {
         .or_else(|| payload.get("arguments").cloned())
         .or_else(|| payload.get("input").cloned())
         .unwrap_or_else(|| json!({}))
+}
+
+fn same_async_message(a: &Value, b: &Value) -> bool {
+    match (a["questions"].as_array(), b["questions"].as_array()) {
+        (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| a["title"] == b["title"] && a["options"] == b["options"])
+        }
+        (left, right) => {
+            left.is_none_or(Vec::is_empty)
+                && right.is_none_or(Vec::is_empty)
+                && a["text"] == b["text"]
+        }
+    }
+}
+
+fn is_async_message_tool(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some("request_user_input_async" | "send_user_message_async" | "send_message_to_user_async")
+    )
+}
+
+fn async_message_from_rollout_call(payload: &Value) -> Option<Value> {
+    if !is_async_message_tool(payload["name"].as_str())
+        || !matches!(payload["namespace"].as_str(), None | Some("message_user"))
+    {
+        return None;
+    }
+    let id = payload["call_id"].as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut args = parse_function_call_arguments(payload);
+    let (text, questions) = if payload["name"] == "send_message_to_user_async" {
+        let text = args["message"].as_str()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        (text.to_owned(), Value::Null)
+    } else {
+        // Rebuild the native display text only from the typed arguments. A
+        // regular request_user_input has a different schema and RPC lifecycle.
+        let questions = args.get_mut("questions")?.take();
+        let mut text = String::new();
+        for question in questions.as_array()? {
+            let title = question["title"].as_str()?;
+            if title.trim().is_empty() {
+                return None;
+            }
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(title);
+            if !question["options"].is_null() {
+                let options = question["options"].as_array()?;
+                if options.is_empty() {
+                    return None;
+                }
+                for option in options {
+                    let option = option.as_str()?;
+                    if option.trim().is_empty() {
+                        return None;
+                    }
+                    text.push_str("\n- ");
+                    text.push_str(option);
+                }
+            }
+        }
+        if text.is_empty() {
+            return None;
+        }
+        (text, questions)
+    };
+    Some(json!({
+        "id": id, "type": "agentMessage", "phase": "final_answer",
+        "delivery": "async", "text": text, "questions": questions
+    }))
 }
 
 fn copy_rollout_item_metadata(payload: &Value, item: &mut serde_json::Map<String, Value>) {
@@ -1482,6 +1646,11 @@ fn parse_requested_rollout_record(
         ("response_item", "function_call_output" | "custom_tool_call_output") => {
             &["output", "result"]
         }
+        ("response_item", "function_call")
+            if is_async_message_tool(string_field("name").as_deref()) =>
+        {
+            &[]
+        }
         ("response_item", "function_call" | "custom_tool_call")
             if !matches!(
                 string_field("name").as_deref(),
@@ -1599,6 +1768,7 @@ struct RolloutPayloadHeader {
     kind: String,
     role: Option<String>,
     phase: Option<String>,
+    name: Option<String>,
     call_id: Option<String>,
     turn_id: Option<String>,
     id: Option<String>,
@@ -1610,6 +1780,8 @@ struct RolloutItemHeader {
     #[serde(rename = "type", default)]
     kind: String,
     id: Option<String>,
+    delivery: Option<String>,
+    questions: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1625,7 +1797,7 @@ struct RolloutReasoningText {
 
 fn parse_rollout_summary_record(line: &str) -> serde_json::Result<Option<Value>> {
     // Serde skips unknown fields without allocating their contents. Tool output,
-    // image data and argument strings never enter the compact turn window.
+    // image data and ordinary tool arguments stay out of the compact window.
     let Ok(record) = serde_json::from_str::<RolloutRecordHeader>(line) else {
         // Older and unrelated records can use other envelope shapes. Validate
         // their JSON with the regular reader before classifying them as corrupt.
@@ -1636,6 +1808,9 @@ fn parse_rollout_summary_record(line: &str) -> serde_json::Result<Option<Value>>
         ("response_item", "message")
             if is_final_assistant_response(payload.role.as_deref(), payload.phase.as_deref()) =>
         {
+            return serde_json::from_str(line).map(Some);
+        }
+        ("response_item", "function_call") if is_async_message_tool(payload.name.as_deref()) => {
             return serde_json::from_str(line).map(Some);
         }
         ("response_item", "function_call" | "custom_tool_call") => (payload.call_id, None),
@@ -1666,6 +1841,14 @@ fn parse_rollout_summary_record(line: &str) -> serde_json::Result<Option<Value>>
         ) => (payload.call_id.or(payload.id), None),
         ("event_msg", "entered_review_mode" | "exited_review_mode") => (None, None),
         ("event_msg", "item_started" | "item_completed") => {
+            if payload.kind == "item_completed"
+                && payload.item.as_ref().is_some_and(|item| {
+                    normalize_session_item_type_name(&item.kind) == "agentMessage"
+                        && (item.delivery.as_deref() == Some("async") || item.questions.is_some())
+                })
+            {
+                return serde_json::from_str(line).map(Some);
+            }
             let Some(item) = payload.item.filter(|item| {
                 matches!(
                     item.kind.as_str(),
@@ -1745,6 +1928,30 @@ pub(crate) fn build_turn_window_from_rollout_records(
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+
+        if record_type == "event_msg" && matches!(payload_type, "agent_message" | "item_completed")
+        {
+            let message = if payload_type == "item_completed" {
+                &payload["item"]
+            } else {
+                payload
+            };
+            if is_async_agent_message(message) {
+                let text = agent_message_text(message).unwrap_or_default();
+                if text.is_empty() && !has_async_questions(message) {
+                    continue;
+                }
+                let index =
+                    turn_index.item_target(&mut turns, payload["turn_id"].as_str(), timestamp_ms);
+                let item = json!({
+                    "id": message["id"], "type": "agentMessage", "text": text,
+                    "phase": message["phase"], "delivery": "async", "questions": message["questions"],
+                    "memoryCitation": message.get("memory_citation").or_else(|| message.get("memoryCitation"))
+                });
+                turn_index.push_async_message(&mut turns, index, item, record_identity);
+                continue;
+            }
+        }
 
         match (record_type, payload_type) {
             ("summary_work", _) => {
@@ -2265,6 +2472,17 @@ pub(crate) fn build_turn_window_from_rollout_records(
                 }
             }
             ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
+                if payload_type == "function_call"
+                    && let Some(item) = async_message_from_rollout_call(payload)
+                {
+                    let index = turn_index.item_target(
+                        &mut turns,
+                        payload["turn_id"].as_str(),
+                        timestamp_ms,
+                    );
+                    turn_index.push_async_message(&mut turns, index, item, record_identity);
+                    continue;
+                }
                 let index = turn_index.ensure(&mut turns, None, timestamp_ms);
                 let item = command_item_from_rollout_function_call(payload);
                 if let Some(call_id) = item.get("id").and_then(Value::as_str) {
@@ -2402,7 +2620,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
         for entry in finals.pending.into_iter().rev() {
             if matches!(entry.source, RolloutFinalSource::TaskComplete)
                 && let Some(legacy) = items[..entry.index].iter().rposition(|item| {
-                    item["type"] == "agentMessage"
+                    is_reply_candidate(item)
                         && item["phase"] == "commentary"
                         && item["text"] == items[entry.index]["text"]
                 })
@@ -2420,7 +2638,7 @@ pub(crate) fn build_turn_window_from_rollout_records(
         // An earlier row identified by task_complete wins over stale replays.
         if let Some(index) = confirmed
             && items[index + 1..].iter().any(|item| {
-                item["type"] == "agentMessage"
+                is_reply_candidate(item)
                     && matches!(item["phase"].as_str(), Some("final_answer" | "finalAnswer"))
             })
         {
@@ -2917,23 +3135,44 @@ fn restore_native_reply(turn: &mut Value, native: &Value) {
     let Some(items) = native["items"].as_array() else {
         return;
     };
+    let id = turn["id"].as_str().unwrap_or("turn").to_owned();
+    let Some(local) = turn["items"].as_array_mut() else {
+        return;
+    };
+    let synthetic_prefix = format!("{id}:agent:");
+    for (index, item) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| is_async_agent_message(item))
+    {
+        let message = normalize_session_item_payload(item, &id, index);
+        if let Some(previous) = local.iter_mut().find(|previous| {
+            is_async_agent_message(previous)
+                && (previous["id"] == message["id"]
+                    || (previous["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with(&synthetic_prefix))
+                        && same_async_message(previous, &message)))
+        }) {
+            *previous = message;
+        } else {
+            local.push(message);
+        }
+    }
     let Some(index) = final_agent_index(native, status, items) else {
         return;
     };
-    let id = turn["id"].as_str().unwrap_or("turn");
-    let reply = normalize_session_item_payload(&items[index], id, index);
-    if let Some(local) = turn["items"].as_array_mut() {
-        if let Some(previous) = local.iter().rposition(|item| {
-            item["type"] == "agentMessage"
-                && (item["id"] == reply["id"]
-                    || (item["phase"] == reply["phase"]
-                        && item["text"].as_str().is_some()
-                        && item["text"] == reply["text"]))
-        }) {
-            local.remove(previous);
-        }
-        local.push(reply);
+    let reply = normalize_session_item_payload(&items[index], &id, index);
+    if let Some(previous) = local.iter().rposition(|item| {
+        is_reply_candidate(item)
+            && (item["id"] == reply["id"]
+                || (item["phase"] == reply["phase"]
+                    && item["text"].as_str().is_some()
+                    && item["text"] == reply["text"]))
+    }) {
+        local.remove(previous);
     }
+    local.push(reply);
     turn["status"] = json!(status);
     for field in ["completedAt", "durationMs", "error"] {
         if !native[field].is_null() {
@@ -4307,7 +4546,7 @@ pub(crate) async fn session_latest_completed_turn_payload(
     if let Some(turn) = summarized_turn.as_mut()
         && turn["items"]
             .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["type"] == "agentMessage"))
+            .is_some_and(|items| items.iter().any(is_reply_candidate))
         && let Err(error) = apply_language_bridge_translations_to_turns(
             state,
             profile_id,
@@ -4714,6 +4953,155 @@ fn compact_rollout_recovers_user_and_final_across_a_jumbo_tool_record() {
     assert_eq!(first["items"][1]["text"], "answer");
     assert_eq!(first["items"][1]["phase"], "final_answer");
     assert_eq!(window.turns[1]["items"][0]["text"], "follow-up");
+}
+
+#[test]
+fn async_questions_survive_live_compaction_and_native_reply_reconciliation() {
+    let mut turn = json!({"id":"t","status":"inProgress","items":[
+        {"type":"agentMessage","id":"t:agent:10","phase":"final_answer","delivery":"async","text":"Same"},
+        {"type":"agent_message","id":"q","text":"","questions":[{"title":"Choose","options":["A","B"]}]},
+        {"type":"agentMessage","text":"","questions":null},
+        {"type":"commandExecution","id":"hidden"}
+    ]});
+    let items = turn["items"].as_array().unwrap();
+    assert_eq!(final_agent_index(&turn, "completed", items), None);
+    let compact =
+        summarize_session_turn_for_detail_payload(&turn, 0, SessionTurnDetailMode::Collapsed);
+    assert_eq!(compact["items"].as_array().unwrap().len(), 2);
+    assert_eq!(compact["items"][1]["questions"][0]["title"], "Choose");
+    assert_eq!(compact["hiddenItemCount"], 1);
+
+    let native = json!({"id":"t","status":"completed","items":[
+        {"type":"agentMessage","id":"answer","phase":"final_answer","text":"Same"},
+        {"type":"agentMessage","id":"call","phase":"final_answer","delivery":"async","text":"Same"},
+        {"type":"agentMessage","id":"follow-up","phase":"final_answer","delivery":"async","text":"New"}
+    ]});
+    restore_native_reply(&mut turn, &native);
+    let tail = summarize_completed_turn_tail_payload(&turn, 0);
+    let items = tail["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["id"], "call");
+    assert_eq!(items[2]["id"], "follow-up");
+    assert_eq!(items[3]["id"], "answer");
+    assert!(
+        items[..3]
+            .iter()
+            .all(|item| item["completionLineage"].is_null())
+    );
+    assert!(items[3]["completionLineage"].is_string());
+}
+
+#[test]
+fn async_rollout_keeps_call_ids_and_pairs_only_matching_events_in_all_views() {
+    fn parse_requested(line: &str) -> serde_json::Result<Option<Value>> {
+        parse_requested_rollout_record(line, None)
+    }
+    let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}});
+    let questions = json!([{"title":"Which?","options":["A","B"]},{"title":"Why?"}]);
+    let call = |id, name, args: Value| {
+        json!({"type":"response_item","payload":{
+            "type":"function_call","namespace":"message_user","name":name,
+            "call_id":id,"arguments":args.to_string()
+        }})
+    };
+    let ask = call(
+        "ask",
+        "request_user_input_async",
+        json!({"questions":questions}),
+    );
+    let repeat = call(
+        "repeat",
+        "send_user_message_async",
+        json!({"questions":questions}),
+    );
+    let send = call(
+        "send",
+        "send_message_to_user_async",
+        json!({"message":" Same "}),
+    );
+    let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"ask","output":"tool result"}});
+    let question = json!({"type":"event_msg","payload":{
+        "type":"agent_message","phase":"final_answer","delivery":"async","message":"Which?\n- A\n- B\n\nWhy?",
+        "questions":[{"title":"Which?","options":["A","B"]},{"title":"Why?","options":null}]
+    }});
+    let notice = json!({"type":"event_msg","payload":{
+        "type":"agent_message","phase":"final_answer","delivery":"async","message":"Same"
+    }});
+    let complete = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Same"}});
+    for rows in [
+        vec![&start, &ask, &repeat, &send, &output, &complete],
+        vec![
+            &start, &question, &ask, &output, &repeat, &question, &notice, &send, &complete,
+        ],
+        vec![
+            &start, &ask, &repeat, &question, &question, &output, &complete, &send, &notice,
+        ],
+    ] {
+        for parse in [
+            parse_rollout_summary_record,
+            parse_rollout_detail_record,
+            parse_requested,
+        ] {
+            let mut parsed = ParsedRolloutLines::default();
+            for (index, row) in rows.iter().enumerate() {
+                parsed.push(row.to_string().as_bytes(), index as u64, parse);
+            }
+            let window = build_turn_window_from_rollout_records(
+                RolloutRecordWindow {
+                    records: parsed.records,
+                    truncated: false,
+                    corruption_detected: false,
+                    trailing_incomplete: false,
+                    changed_during_read: false,
+                    file_size: 0,
+                    modified_at_ms: None,
+                },
+                1,
+            );
+            let turn = &window.turns[0];
+            assert_eq!(turn["items"].as_array().unwrap().len(), 4);
+            let tail = summarize_completed_turn_tail_payload(turn, 0);
+            assert_eq!(tail["hiddenItemCount"], 0);
+            let items = tail["items"].as_array().unwrap();
+            assert_eq!(items.len(), 4);
+            assert_eq!(items[0]["id"], "ask");
+            assert_eq!(items[1]["id"], "repeat");
+            assert_eq!(items[0]["text"], question["payload"]["message"]);
+            assert_eq!(items[0]["questions"][0]["options"], json!(["A", "B"]));
+            assert!(items[0]["result"].is_null());
+            let notice = items.iter().find(|item| item["id"] == "send").unwrap();
+            assert_eq!(notice["text"], "Same");
+            assert_eq!(notice["delivery"], "async");
+            assert!(notice["completionLineage"].is_null());
+            let final_index = final_agent_index(&tail, "completed", items).unwrap();
+            assert_eq!(items[final_index]["text"], "Same");
+            assert!(items[final_index]["completionLineage"].is_string());
+        }
+    }
+}
+
+#[test]
+fn async_tools_require_a_known_name_and_structured_arguments() {
+    let mut payload = json!({"name":"request_user_input","call_id":"q","arguments":{"questions":[{"title":"Title"}]}});
+    assert!(async_message_from_rollout_call(&payload).is_none());
+    payload["name"] = json!("request_user_input_async");
+    for questions in [
+        json!([]),
+        json!([{"title":" "}]),
+        json!([{"title":"Title","options":[]}]),
+        json!([{"title":"Title","options":[" "]}]),
+        json!([{"title":"Title","options":[{"label":"A","description":"RPC option"}]}]),
+    ] {
+        payload["arguments"]["questions"] = questions;
+        assert!(async_message_from_rollout_call(&payload).is_none());
+    }
+    payload["arguments"]["questions"] = json!([{"title":" Title ","options":[" A "]}]);
+    assert_eq!(
+        async_message_from_rollout_call(&payload).unwrap()["text"],
+        " Title \n-  A "
+    );
+    payload["arguments"] = json!("not valid json");
+    assert!(async_message_from_rollout_call(&payload).is_none());
 }
 
 #[test]

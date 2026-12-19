@@ -1209,7 +1209,10 @@
     if (!state) {
       return null;
     }
-    return getDisplayThreadTitle(state.thread.name, deriveConversationSummaryPreview(state.thread.preview, state.thread.turns));
+    if (!isPlaceholderThreadTitle(state.thread.name)) {
+      return formatValue(state.thread.name);
+    }
+    return inferDisplayThreadTitle(deriveConversationSummaryPreview(state.thread.preview, state.thread.turns));
   }
 
   function readLocalSendOnEnterPreference() {
@@ -1805,17 +1808,14 @@
   let titleInputElement = $state<HTMLInputElement | undefined>(undefined);
   let composerTextareaElement = $state<HTMLTextAreaElement | undefined>(undefined);
   let composerPanelElement = $state<HTMLFormElement | undefined>(undefined);
-  let composerToolbarElement = $state<HTMLDivElement | undefined>(undefined);
+  let composerToolbarWidth = $state(0);
   let filePickerElement = $state<HTMLInputElement | undefined>(undefined);
   let fakeTopLoadPercent = $state(0);
   let transcriptScrollFrame: number | null = null;
   let composerTextareaResizeFrame: number | null = null;
   let transcriptResizeObserver: ResizeObserver | null = null;
   let transcriptDockResizeObserver: ResizeObserver | null = null;
-  let composerToolbarResizeObserver: ResizeObserver | null = null;
-  let composerToolbarCompact = $state(true);
   let transcriptDockReservePx = $state(152);
-  let transcriptScrollGeneration = 0;
   let transcriptUserScrollIntentUntil = 0;
   let transcriptProgrammaticScrollUntil = 0;
   let pendingInitialTranscriptScrollSessionId = $state<string | null>(null);
@@ -1838,12 +1838,28 @@
   let pendingComposerMutationRevision = $state(0);
   let lastLoadedConversationId = $state<string | null>(null);
   let lastActiveLiveTurnId = $state<string | null>(null);
-  const visibleTranscriptTurns = $derived.by(() => {
-    if (!conversation) {
-      return [];
-    }
-    return conversation.thread.turns.slice(transcriptTurnWindow.start, transcriptTurnWindow.end);
-  });
+  // Apply every delta to the authoritative state immediately. Only the view
+  // waits for a paint. A completion, snapshot or session switch replaces the
+  // object and therefore bypasses the pending paint without replaying it.
+  let deferredPaint = $state.raw<{ before: ConversationState; latest: ConversationState } | null>(null);
+  let paintFrame: number | null = null;
+  const transcript = $derived(deferredPaint?.latest === conversation ? deferredPaint.before : conversation);
+  const transcriptSessionId = $derived(transcript?.thread.id ?? null);
+  const transcriptTurnCount = $derived(transcript?.thread.turns.length ?? 0);
+  const transcriptFirstTurnId = $derived(transcript?.thread.turns[0]?.id ?? null);
+  const transcriptLastTurnId = $derived(transcript?.thread.turns.at(-1)?.id ?? null);
+  const visibleTranscriptTurns = $derived(
+    transcript?.thread.turns.slice(transcriptTurnWindow.start, transcriptTurnWindow.end) ?? []
+  );
+
+  function deferStreamPaint(previous: ConversationState, latest: ConversationState) {
+    const before = deferredPaint?.latest === previous ? deferredPaint.before : previous;
+    deferredPaint = { before, latest };
+    paintFrame ??= window.requestAnimationFrame(() => {
+      paintFrame = null;
+      deferredPaint = null;
+    });
+  }
 
   function selectedSessionStateKey() {
     return selectedSessionId ? sessionStateKey(selectedSessionId, selectedSessionProfileId) : null;
@@ -2317,7 +2333,7 @@
   });
   const serverQueuedMessages = $derived(selectedSessionQueue?.items ?? ([] as SessionQueueItem[]));
   const hasPendingQueueRequests = $derived.by(() => selectedSessionQueuedRequestCount > 0);
-  const activeTurn = $derived.by(() => getConversationLiveTurn());
+  const activeTurn = $derived.by(() => getConversationLiveTurn(transcript));
   const activeLiveTurnSubagents = $derived.by(() => {
     if (!activeTurn) {
       return [] as SubagentTaskEntry[];
@@ -2708,12 +2724,14 @@
     return null;
   });
   const subagentTasks = $derived.by(() => {
-    if (!conversation) {
+    if (!transcript) {
       return [] as SubagentTaskEntry[];
     }
 
     const tasks: SubagentTaskEntry[] = [];
-    for (const turn of [...conversation.thread.turns].reverse()) {
+    const turns = transcript.thread.turns;
+    for (let index = turns.length - 1; index >= 0; index--) {
+      const turn = turns[index];
       for (const item of turn.items) {
         if (item.type !== "collabAgentToolCall") {
           continue;
@@ -2744,11 +2762,11 @@
     if (streamedFrame) {
       return streamedFrame;
     }
-    if (!conversation || conversation.thread.id !== selectedSessionId) {
+    if (!transcript || transcript.thread.id !== selectedSessionId) {
       return null;
     }
-    for (let turnIndex = conversation.thread.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
-      const turn = conversation.thread.turns[turnIndex];
+    for (let turnIndex = transcript.thread.turns.length - 1; turnIndex >= 0; turnIndex -= 1) {
+      const turn = transcript.thread.turns[turnIndex];
       for (let itemIndex = turn.items.length - 1; itemIndex >= 0; itemIndex -= 1) {
         const item = turn.items[itemIndex];
         if (item.type !== "dynamicToolCall" && item.type !== "mcpToolCall") {
@@ -2783,7 +2801,7 @@
           transport: "websocket",
           frameMode: "snapshot",
           fpsHint: 1,
-          updatedAt: turn.completedAt ?? conversation.thread.updatedAt ?? Date.now()
+          updatedAt: turn.completedAt ?? transcript.thread.updatedAt ?? Date.now()
         } satisfies ComputerFramePayload;
       }
     }
@@ -3298,6 +3316,9 @@
       }
       sessionDetailCachePersistMode = null;
       queuedSessionDetailCachePersist = null;
+      if (paintFrame !== null) {
+        cancelAnimationFrame(paintFrame);
+      }
       if (transcriptScrollFrame !== null) {
         cancelAnimationFrame(transcriptScrollFrame);
       }
@@ -3443,7 +3464,7 @@
   });
 
   $effect(() => {
-    const nextDisplayTitle = getConversationDisplayTitle(conversation) ?? "";
+    const nextDisplayTitle = getConversationDisplayTitle(transcript) ?? "";
     const activeTitleInput = titleInputElement;
     if (
       activeTitleInput &&
@@ -3496,63 +3517,26 @@
   });
 
   $effect(() => {
-    if (
-      !conversation ||
-      !transcriptElement ||
-      (!stickTranscriptToBottom && !forceTranscriptScroll && !pendingTranscriptBottomScroll)
-    ) {
-      return;
+    if (!transcriptElement || loadingOlderTurns) return;
+    const initial = isInitialTranscriptScrollPending();
+    if (loadingDetail && !initial) return;
+    if (transcriptSessionId === null) {
+      if (!loadingDetail || !initial) return;
+      requestTranscriptBottomScroll(true);
     }
-    scheduleTranscriptScrollToBottom();
+    if (stickTranscriptToBottom || forceTranscriptScroll || pendingTranscriptBottomScroll) {
+      scheduleTranscriptScrollToBottom();
+    }
   });
 
   $effect(() => {
-    if (
-      !transcriptElement ||
-      !loadingDetail ||
-      conversation ||
-      !isInitialTranscriptScrollPending()
-    ) {
-      return;
-    }
-    requestTranscriptBottomScroll(true);
-    scheduleTranscriptScrollToBottom();
-  });
-
-  $effect(() => {
-    if (!transcriptElement || !conversation) {
-      return;
-    }
-    if (!inlineGenerationState && !loadingDetail && !sending && !pendingTranscriptBottomScroll) {
-      return;
-    }
-    if (!stickTranscriptToBottom && !forceTranscriptScroll && !pendingTranscriptBottomScroll) {
-      return;
-    }
-    scheduleTranscriptScrollToBottom();
-  });
-
-  $effect(() => {
-    if (
-      !transcriptElement ||
-      !conversation ||
-      loadingDetail ||
-      loadingOlderTurns ||
-      (!pendingTranscriptBottomScroll && !forceTranscriptScroll)
-    ) {
-      return;
-    }
-    scheduleTranscriptScrollToBottom();
-  });
-
-  $effect(() => {
-    const sessionId = conversation?.thread.id ?? null;
-    const turnCount = conversation?.thread.turns.length ?? 0;
-    const firstTurnId = conversation?.thread.turns[0]?.id ?? null;
-    const lastTurnId = conversation?.thread.turns.at(-1)?.id ?? null;
+    const sessionId = transcriptSessionId;
+    const lastTurnId = transcriptLastTurnId;
     const sessionChanged = transcriptTurnWindowSessionId !== sessionId;
-    turnCount;
-    firstTurnId;
+    // Recompute the window when turns are prepended or appended. The resize
+    // observers already handle height changes within an existing turn.
+    transcriptTurnCount;
+    transcriptFirstTurnId;
 
     if (sessionChanged) {
       transcriptTurnWindowSessionId = sessionId;
@@ -3678,67 +3662,20 @@
     };
   });
 
-  $effect(() => {
-    if (typeof window === "undefined" || activeWorkspaceTabId !== "chat") {
-      composerToolbarResizeObserver?.disconnect();
-      composerToolbarResizeObserver = null;
-      return;
-    }
-
-    const toolbarSignature = [
-      composerSettingsSummary.model,
-      composerSettingsSummary.speed,
-      running ? "running" : "idle",
-      composerQueueModeActive ? "queue" : "send",
-      draftAttachments.length
-    ].join(":");
-    toolbarSignature;
-
-    const syncComposerToolbarCompact = () => {
-      const toolbar = composerToolbarElement;
-      if (!toolbar) {
-        return;
-      }
-
-      const modelWidthBias = Math.max(
-        0,
-        Math.min(isMobileLayout ? 56 : 84, (composerSettingsSummary.model.length - 9) * (isMobileLayout ? 3 : 4))
-      );
-      const threshold =
-        (conversation
-          ? running
-            ? isMobileLayout
-              ? 430
-              : 560
-            : isMobileLayout
-              ? 338
-              : 470
-          : isMobileLayout
-            ? 220
-            : 340) +
-        modelWidthBias +
-        (composerSettingsSummary.speed === "flex" ? (isMobileLayout ? 10 : 18) : 0) +
-        (draftAttachments.length > 0 ? (isMobileLayout ? 8 : 12) : 0);
-
-      composerToolbarCompact = toolbar.clientWidth < threshold;
-    };
-
-    const toolbar = composerToolbarElement;
-    if (!toolbar) {
-      return;
-    }
-
-    syncComposerToolbarCompact();
-    composerToolbarResizeObserver?.disconnect();
-    composerToolbarResizeObserver = new ResizeObserver(() => {
-      syncComposerToolbarCompact();
-    });
-    composerToolbarResizeObserver.observe(toolbar);
-
-    return () => {
-      composerToolbarResizeObserver?.disconnect();
-      composerToolbarResizeObserver = null;
-    };
+  const composerToolbarCompact = $derived.by(() => {
+    const modelWidthBias = Math.max(
+      0,
+      Math.min(isMobileLayout ? 56 : 84, (composerSettingsSummary.model.length - 9) * (isMobileLayout ? 3 : 4))
+    );
+    const baseWidth = transcriptSessionId === null
+      ? (isMobileLayout ? 220 : 340)
+      : running ? (isMobileLayout ? 430 : 560) : (isMobileLayout ? 338 : 470);
+    const threshold =
+      baseWidth +
+      modelWidthBias +
+      (composerSettingsSummary.speed === "flex" ? (isMobileLayout ? 10 : 18) : 0) +
+      (draftAttachments.length > 0 ? (isMobileLayout ? 8 : 12) : 0);
+    return composerToolbarWidth < threshold;
   });
 
   $effect(() => {
@@ -4515,8 +4452,9 @@
     ensureTranscriptTurnLayout();
     const effectiveAnchorTurnId = anchorTurnId ?? transcriptPinnedTurnId;
     const effectiveAnchorAlignment = anchorTurnId ? anchorAlignment : transcriptPinnedTurnAlignment;
+    const ids = transcriptTurnLayout.turnIds;
     const anchorIndex = effectiveAnchorTurnId
-      ? transcriptTurnLayout.turnIds.indexOf(effectiveAnchorTurnId)
+      ? effectiveAnchorTurnId === ids.at(-1) ? ids.length - 1 : ids.indexOf(effectiveAnchorTurnId)
       : undefined;
     const nextWindow = computeTranscriptWindowFromLayout({
       layout: transcriptTurnLayout,
@@ -4634,7 +4572,6 @@
       cancelAnimationFrame(transcriptScrollFrame);
     }
     transcriptScrollFrame = null;
-    transcriptScrollGeneration += 1;
   }
 
   function requestTranscriptBottomScroll(force = false) {
@@ -4706,68 +4643,63 @@
       return;
     }
 
-    if (transcriptScrollFrame !== null) {
-      cancelAnimationFrame(transcriptScrollFrame);
-    }
+    // A single frame runs after Svelte flushes its DOM updates. Reuse it
+    // when a turn measurement and a dock resize arrive in the same frame.
+    if (transcriptScrollFrame !== null) return;
 
-    const generation = ++transcriptScrollGeneration;
+    let lastHeight = -1;
+    let stableFrames = 0;
+    const startedAt = window.performance.now();
 
-    void tick().then(() => {
-      let lastHeight = -1;
-      let stableFrames = 0;
-      const startedAt = window.performance.now();
+    const step = () => {
+      if (!transcriptElement) {
+        transcriptScrollFrame = null;
+        return;
+      }
+      const initialScrollPending = isInitialTranscriptScrollPending();
+      if (loadingOlderTurns || (loadingDetail && !initialScrollPending)) {
+        transcriptScrollFrame = null;
+        return;
+      }
+      if (
+        (transcriptAutoScrollSuspendedByUser && !forceTranscriptScroll && !pendingTranscriptBottomScroll && !initialScrollPending) ||
+        (!stickTranscriptToBottom && !forceTranscriptScroll && !pendingTranscriptBottomScroll && !initialScrollPending)
+      ) {
+        transcriptScrollFrame = null;
+        forceTranscriptScroll = false;
+        pendingTranscriptBottomScroll = false;
+        return;
+      }
 
-      const step = () => {
-        if (generation !== transcriptScrollGeneration) {
-          return;
-        }
-        if (!transcriptElement) {
-          transcriptScrollFrame = null;
-          return;
-        }
-        const initialScrollPending = isInitialTranscriptScrollPending();
-        if (loadingOlderTurns || (loadingDetail && !initialScrollPending)) {
-          transcriptScrollFrame = null;
-          return;
-        }
-        if (
-          (transcriptAutoScrollSuspendedByUser && !forceTranscriptScroll && !pendingTranscriptBottomScroll && !initialScrollPending) ||
-          (!stickTranscriptToBottom && !forceTranscriptScroll && !pendingTranscriptBottomScroll && !initialScrollPending)
-        ) {
-          transcriptScrollFrame = null;
-          forceTranscriptScroll = false;
-          pendingTranscriptBottomScroll = false;
-          return;
-        }
-
-        const nextHeight = transcriptElement.scrollHeight;
+      const nextHeight = transcriptElement.scrollHeight;
+      if (nextHeight - transcriptElement.scrollTop - transcriptElement.clientHeight > 1) {
         scrollTranscript(nextHeight);
+      }
 
-        if (nextHeight === lastHeight) {
-          stableFrames += 1;
-        } else {
-          lastHeight = nextHeight;
-          stableFrames = 0;
-        }
+      if (nextHeight === lastHeight) {
+        stableFrames += 1;
+      } else {
+        lastHeight = nextHeight;
+        stableFrames = 0;
+      }
 
-        if (stableFrames >= 2 || window.performance.now() - startedAt >= 900) {
-          const keepInitialScrollPendingForDetailLoad = loadingDetail && initialScrollPending;
-          transcriptScrollFrame = null;
-          if (!keepInitialScrollPendingForDetailLoad) {
-            pendingTranscriptBottomScroll = false;
-            forceTranscriptScroll = false;
-            if (initialScrollPending) {
-              clearInitialTranscriptScrollPending();
-            }
+      if (stableFrames >= 2 || window.performance.now() - startedAt >= 900) {
+        const keepInitialScrollPendingForDetailLoad = loadingDetail && initialScrollPending;
+        transcriptScrollFrame = null;
+        if (!keepInitialScrollPendingForDetailLoad) {
+          pendingTranscriptBottomScroll = false;
+          forceTranscriptScroll = false;
+          if (initialScrollPending) {
+            clearInitialTranscriptScrollPending();
           }
-          return;
         }
-
-        transcriptScrollFrame = window.requestAnimationFrame(step);
-      };
+        return;
+      }
 
       transcriptScrollFrame = window.requestAnimationFrame(step);
-    });
+    };
+
+    transcriptScrollFrame = window.requestAnimationFrame(step);
   }
 
   function getTranscriptNow() {
@@ -6843,9 +6775,17 @@
           }
         }
 
+        const previous = conversation;
         conversation = applyLocalComposerPreferencesToConversation(
           normalizeConversationExecutionState(applyStreamEvent(conversation, payload))
         );
+        if (
+          previous !== conversation &&
+          payload.kind === "notification" &&
+          (payload.method.endsWith("/delta") || payload.method.endsWith("Delta"))
+        ) {
+          deferStreamPaint(previous, conversation);
+        }
         markConversationCacheDirty(sessionCacheModeForStreamEvent(payload));
         if (
           pendingQueueModeSessionKey === scopeKey &&
@@ -7966,10 +7906,13 @@
     }
   }
 
+  // Only a change of draft or destination should restart the debounce.
+  const draftSessionId = $derived(selectedSessionId === conversation?.thread.id ? selectedSessionId : null);
+  const draftProfileId = $derived(draftSessionId ? profileIdForSession(draftSessionId) : null);
+
   $effect(() => {
-    const selectedBinding = getSelectedSessionBinding();
-    const sessionId = selectedBinding?.sessionId ?? null;
-    const profileId = sessionId ? profileIdForSession(sessionId) : null;
+    const sessionId = draftSessionId;
+    const profileId = draftProfileId;
     const scopeKey = sessionId ? sessionStateKey(sessionId, profileId) : null;
     const currentDraft = draft;
     const intent: "message" | "queue" = composerQueueModeActive ? "queue" : "message";
@@ -14006,8 +13949,10 @@
     });
   }
 
+  const composerPreferences = $derived(conversation?.preferences);
+
   function getComposerSettingsSummary() {
-    if (!conversation) {
+    if (!composerPreferences) {
       return {
         model: ui.settings,
         speed: "auto" as SessionPreferences["speed"],
@@ -14019,16 +13964,16 @@
       {
         key: "reasoning",
         icon: "psychology_alt",
-        label: `${m.reasoning()} ${conversation.preferences.effort ?? "auto"}`,
-        text: conversation.preferences.effort ?? "auto"
+        label: `${m.reasoning()} ${composerPreferences.effort ?? "auto"}`,
+        text: composerPreferences.effort ?? "auto"
       }
     ];
 
-    if ((conversation.preferences.personality ?? "pragmatic") !== "pragmatic") {
+    if ((composerPreferences.personality ?? "pragmatic") !== "pragmatic") {
       indicators.push({
         key: "personality",
-        icon: conversation.preferences.personality === "friendly" ? "mood" : "horizontal_rule",
-        label: getPersonalityOptionLabel(conversation.preferences.personality),
+        icon: composerPreferences.personality === "friendly" ? "mood" : "horizontal_rule",
+        label: getPersonalityOptionLabel(composerPreferences.personality),
         text: null
       });
     }
@@ -14046,7 +13991,7 @@
       });
     }
 
-    if (isPlanModeEnabled(conversation.preferences)) {
+    if (isPlanModeEnabled(composerPreferences)) {
       indicators.push({
         key: "plan",
         icon: "checklist",
@@ -14055,18 +14000,18 @@
       });
     }
 
-    if ((conversation.preferences.speed ?? "auto") !== "auto") {
+    if ((composerPreferences.speed ?? "auto") !== "auto") {
       indicators.push({
         key: "speed",
-        icon: conversation.preferences.speed === "fast" ? "bolt" : "swap_driving_apps",
-        label: `Speed ${conversation.preferences.speed}`,
+        icon: composerPreferences.speed === "fast" ? "bolt" : "swap_driving_apps",
+        label: `Speed ${composerPreferences.speed}`,
         text: null
       });
     }
 
     return {
       model: selectedModel?.displayName ?? m.auto_model(),
-      speed: conversation.preferences.speed ?? "auto",
+      speed: composerPreferences.speed ?? "auto",
       indicators
     };
   }
@@ -14597,44 +14542,44 @@
                     <div class="h-4 bg-gray-50 rounded w-5/6"></div>
                   </div>
                 </div>
-              {:else if conversation}
-                {#if !selectedSessionId && !conversation.thread.turns.length && !visibleOptimisticMessage && !sending}
+              {:else if conversation && transcript}
+                {#if !selectedSessionId && !transcript.thread.turns.length && !visibleOptimisticMessage && !sending}
                   <div class="thread-intro flex flex-col items-center gap-3 px-3 text-center">
                     <span class="codex-mark" aria-hidden="true"><Terminal size={24} strokeWidth={2.5} /></span>
                     <h2 class="text-xl font-semibold tracking-tight sm:text-2xl">{m.new_thread_question()}</h2>
-                    {#if conversation.preferences.cwd}
-                      <span class="flex max-w-full items-center gap-1.5 text-sm text-gray-500" title={conversation.preferences.cwd}>
+                    {#if transcript.preferences.cwd}
+                      <span class="flex max-w-full items-center gap-1.5 text-sm text-gray-500" title={transcript.preferences.cwd}>
                         <Folder size={15} class="shrink-0" />
-                        <span class="truncate">{baseName(conversation.preferences.cwd)}</span>
+                        <span class="truncate">{baseName(transcript.preferences.cwd)}</span>
                       </span>
                     {/if}
                   </div>
                 {/if}
-                {#if conversation.goal}
+                {#if transcript.goal}
                   <div class="goal-chip sticky top-3 z-[44] mb-6 flex min-w-0 items-center justify-between gap-2 rounded-2xl border border-amber-200/80 bg-white/95 px-3 py-2 shadow-sm backdrop-blur">
                     <div class="min-w-0 flex items-center gap-2">
                       <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-amber-100 bg-amber-50 text-amber-700">
                         <ListTodo size={14} />
                       </span>
                       <div class="min-w-0">
-                        <p class="truncate text-[11px] font-bold text-gray-800">{conversation.goal.objective}</p>
+                        <p class="truncate text-[11px] font-bold text-gray-800">{transcript.goal.objective}</p>
                         <p class="mt-0.5 text-[10px] text-gray-500">
-                          {conversation.goal.status} · {formatTokenCount(conversation.goal.tokensUsed)}
-                          {#if conversation.goal.tokenBudget !== null}
-                            / {formatTokenCount(conversation.goal.tokenBudget)}
+                          {transcript.goal.status} · {formatTokenCount(transcript.goal.tokensUsed)}
+                          {#if transcript.goal.tokenBudget !== null}
+                            / {formatTokenCount(transcript.goal.tokenBudget)}
                           {/if}
                         </p>
                       </div>
                     </div>
                     <div class="flex shrink-0 items-center gap-1">
-                      {#if goalPrimaryAction(conversation.goal.status)}
+                      {#if goalPrimaryAction(transcript.goal.status)}
                         <button
                           class="ui-animated-button ui-animated-button--soft rounded-lg border border-gray-200 bg-white px-2 py-1 text-[10px] font-bold text-gray-600 hover:bg-gray-50 disabled:opacity-50"
                           disabled={readOnlyRole}
-                          onclick={() => void handleGoalPrimaryAction(conversation?.goal?.status)}
+                          onclick={() => void handleGoalPrimaryAction(transcript?.goal?.status)}
                           type="button"
                         >
-                          {goalPrimaryActionLabel(conversation.goal.status)}
+                          {goalPrimaryActionLabel(transcript.goal.status)}
                         </button>
                       {/if}
                       <button
@@ -14649,7 +14594,7 @@
                   </div>
                 {/if}
 
-                {#if manualCompactPrompt && manualCompactPrompt.sessionId === conversation.thread.id}
+                {#if manualCompactPrompt && manualCompactPrompt.sessionId === transcript.thread.id}
                   <div
                     class="rounded-2xl border px-3 py-3 shadow-sm"
                     style="border-color: rgba(245, 158, 11, 0.38); background: color-mix(in srgb, var(--panel-strong) 88%, rgba(245, 158, 11, 0.12)); color: var(--ink-strong);"
@@ -14790,8 +14735,8 @@
                 {#each visibleTranscriptTurns as turn, visibleTurnIndex (turn.id)}
                   {@const turnModel = getTurnRenderModel(turn)}
                   {@const collapsedProgressCount = Math.max(turn.hiddenItemCount ?? 0, turnModel.collapsedItems.length)
-                    + (turn.id !== conversation.activeTurnId && conversation.livePlans[turn.id] ? 1 : 0)
-                    + (turn.id !== conversation.activeTurnId && conversation.liveDiffs[turn.id] ? 1 : 0)}
+                    + (turn.id !== transcript.activeTurnId && transcript.livePlans[turn.id] ? 1 : 0)
+                    + (turn.id !== transcript.activeTurnId && transcript.liveDiffs[turn.id] ? 1 : 0)}
                   <div
                     class={`space-y-4 rounded-2xl px-1 py-2 transition-colors sm:px-2 ${
                       sessionTurnSearchFocusedTurnId === turn.id
@@ -14799,7 +14744,7 @@
                         : "border border-transparent"
                     }`}
                     data-turn-id={turn.id}
-                    style={`margin-bottom:${transcriptTurnWindow.start + visibleTurnIndex < conversation.thread.turns.length - 1 ? transcriptTurnGap : 0}px`}
+                    style={`margin-bottom:${transcriptTurnWindow.start + visibleTurnIndex < transcript.thread.turns.length - 1 ? transcriptTurnGap : 0}px`}
                     use:measureTranscriptTurn={turn.id}
                   >
                     {#each turnModel.userItems as item (item.id)}
@@ -14868,13 +14813,13 @@
                           {/if}
                         </div>
 
-                        {#if isTurnLogExpanded(turn.id) && conversation.livePlans[turn.id] && turn.id !== conversation.activeTurnId}
+                        {#if isTurnLogExpanded(turn.id) && transcript.livePlans[turn.id] && turn.id !== transcript.activeTurnId}
                           <div class="turn-card-shell w-full min-w-0 border border-amber-100 rounded-xl bg-amber-50/30 overflow-hidden">
                             <div class="turn-card-header turn-card-header--amber px-4 py-2 border-b border-amber-100 flex items-center gap-2 text-[10px] font-bold text-amber-700 uppercase tracking-widest" data-sticky-level="0"><ListTodo size={12} /><span>{ui.livePlan}</span></div>
                             <div class="p-4 text-sm text-gray-700 space-y-3">
-                              {#if conversation.livePlans[turn.id].explanation}<p class="leading-relaxed">{conversation.livePlans[turn.id].explanation}</p>{/if}
+                              {#if transcript.livePlans[turn.id].explanation}<p class="leading-relaxed">{transcript.livePlans[turn.id].explanation}</p>{/if}
                               <ul class="space-y-1.5 pl-2">
-                                {#each conversation.livePlans[turn.id].plan as step (`${step.step}:${step.status}`)}
+                                {#each transcript.livePlans[turn.id].plan as step (`${step.step}:${step.status}`)}
                                   <li class="flex items-start gap-2 text-xs">
                                     <span class="mt-1 flex-shrink-0 w-1.5 h-1.5 rounded-full {step.status === 'completed' ? 'bg-emerald-500' : 'bg-amber-400 animate-pulse'}"></span>
                                     <span class="font-medium {step.status === 'completed' ? 'text-gray-400 line-through' : 'text-gray-600'}">{step.step}</span>
@@ -14884,8 +14829,8 @@
                             </div>
                           </div>
                         {/if}
-                        {#if isTurnLogExpanded(turn.id) && conversation.liveDiffs[turn.id] && turn.id !== conversation.activeTurnId}
-                          {@const turnDiffStats = diffLineStats(conversation.liveDiffs[turn.id])}
+                        {#if isTurnLogExpanded(turn.id) && transcript.liveDiffs[turn.id] && turn.id !== transcript.activeTurnId}
+                          {@const turnDiffStats = diffLineStats(transcript.liveDiffs[turn.id])}
                           <div class="turn-card-shell group bg-gray-50 border border-gray-200 rounded-xl overflow-hidden">
                             <button
                               class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between px-4 py-2 text-[10px] font-bold text-gray-500 uppercase tracking-widest hover:bg-gray-100 transition-colors"
@@ -14903,11 +14848,11 @@
                             {#if isLiveDiffExpanded(turn.id)}
                               <div class="turn-card-expand border-t border-gray-200 bg-white" transition:slide|local={{ duration: 220 }}>
                                 <div class="flex items-center justify-end gap-3 px-4 py-2 bg-white">
-                                  <button class="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[10px] font-bold text-gray-700 hover:bg-gray-50 transition-colors" onclick={() => openLiveDiffTab(turn.id, conversation!.liveDiffs[turn.id]!)} type="button">{ui.openTab}</button>
+                                  <button class="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-[10px] font-bold text-gray-700 hover:bg-gray-50 transition-colors" onclick={() => openLiveDiffTab(turn.id, transcript!.liveDiffs[turn.id]!)} type="button">{ui.openTab}</button>
                                 </div>
-                                {#if parseAggregatedDiffViews(conversation.liveDiffs[turn.id]).length > 0}
+                                {#if parseAggregatedDiffViews(transcript.liveDiffs[turn.id]).length > 0}
                                   <div class="border-t border-gray-200 bg-white">
-                                    {#each parseAggregatedDiffViews(conversation.liveDiffs[turn.id]) as change, index (`${index}:${change.path}`)}
+                                    {#each parseAggregatedDiffViews(transcript.liveDiffs[turn.id]) as change, index (`${index}:${change.path}`)}
                                       <div class="border-b border-gray-100 last:border-b-0">
                                         <button class="turn-card-header turn-card-header--neutral flex w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-gray-50 transition-colors" data-sticky-level="1" onclick={() => toggleFileChangeEntry(turn.id, `live-diff:${turn.id}`, change)} type="button">
                                           <div class="min-w-0">
@@ -14929,7 +14874,7 @@
                                     {/each}
                                   </div>
                                 {:else}
-                                  <pre class="border-t border-gray-200 bg-gray-50/30 p-4 text-xs font-mono overflow-x-auto text-gray-600">{conversation.liveDiffs[turn.id]}</pre>
+                                  <pre class="border-t border-gray-200 bg-gray-50/30 p-4 text-xs font-mono overflow-x-auto text-gray-600">{transcript.liveDiffs[turn.id]}</pre>
                                 {/if}
                               </div>
                             {/if}
@@ -15456,7 +15401,7 @@
                     </div>
                   {/if}
 
-                  <div bind:this={composerToolbarElement} class={`composer-toolbar flex items-center gap-1.5 px-2 pb-2 sm:px-2.5 sm:pb-2.5 ${composerToolbarCompact ? "flex-wrap" : "flex-nowrap"}`}>
+                  <div bind:clientWidth={composerToolbarWidth} class={`composer-toolbar flex items-center gap-1.5 px-2 pb-2 sm:px-2.5 sm:pb-2.5 ${composerToolbarCompact ? "flex-wrap" : "flex-nowrap"}`}>
                     <div class={`flex min-w-0 items-center gap-1.25 sm:gap-1.5 ${composerToolbarCompact ? "basis-full flex-1" : "flex-1"}`}>
                       <input bind:this={filePickerElement} disabled={readOnlyRole || uploading} hidden multiple onchange={(event) => void uploadFiles((event.currentTarget as HTMLInputElement).files)} type="file" />
                       <button class="ui-animated-button ui-animated-button--icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-gray-500 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50" aria-label={ui.addAttachments} disabled={readOnlyRole || uploading} onclick={promptAttachmentPicker} title={ui.addAttachments} type="button">{#if uploading}<RefreshCw size={15} class="animate-spin" />{:else}<Paperclip size={17} />{/if}</button>

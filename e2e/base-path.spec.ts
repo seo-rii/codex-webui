@@ -183,6 +183,79 @@ test("loads historical commands only when their rows are opened", async ({ page,
   }
 });
 
+test("streaming paints a burst once, saves drafts during activity and never repaints over a completion", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: "start" }],
+    ["event_msg", { type: "user_message", message: "Previous question" }],
+    ["event_msg", { type: "task_complete", turn_id: "start" }]
+  ]);
+  const turnId = "streaming-turn";
+  const item = { id: "answer", type: "agentMessage", phase: "final_answer", text: "Start" };
+  const saves: string[] = [];
+  let client: WebSocketRoute;
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((message) => {
+      const request = JSON.parse(String(message));
+      if (request.params?.sessionId === sessionId) {
+        if (request.method === "session/subscribe") client = socket;
+        if (request.method === "session/draft/save") saves.push(request.params.draft);
+      }
+      server.send(message);
+    });
+  });
+  const notify = (method: string, params: object) => client.send(JSON.stringify({
+    kind: "event", sessionId, event: { kind: "notification", method, params }
+  }));
+  const delta = (text: string) => notify("item/agentMessage/delta", { turnId, itemId: item.id, delta: text });
+  try {
+    await page.clock.install();
+    await page.goto(`${baseURL}/?session=${sessionId}`);
+    await expect(page.getByText("Previous question", { exact: true })).toBeVisible();
+    await expect.poll(() => Boolean(client)).toBe(true);
+    notify("turn/started", { turn: { id: turnId, status: "inProgress", items: [] } });
+    notify("item/started", { turnId, item });
+    const reply = page.locator(`[data-turn-id="${turnId}"] .final-reply .markdown-body`);
+    await expect(reply).toHaveText(item.text);
+    await page.clock.pauseAt(new Date(Date.now() + 5_000));
+
+    const paints = await reply.evaluateHandle((element) => {
+      let count = 0;
+      const observer = new MutationObserver(() => count++);
+      observer.observe(element, { childList: true, characterData: true, subtree: true });
+      return () => { observer.disconnect(); return count; };
+    });
+    const burst = Array.from({ length: 40 }, (_, index) => ` chunk${index}`);
+    for (const text of burst) delta(text);
+    await page.clock.runFor(32);
+    await expect(reply).toHaveText(item.text + burst.join(""));
+    expect(await paints.evaluate((count) => count())).toBe(1);
+
+    const draft = "Keep my next question";
+    await page.locator(".composer-textarea").fill(draft);
+    for (let step = 0; step < 6; step++) {
+      delta(" more");
+      await page.clock.runFor(60);
+    }
+    await expect.poll(() => saves).toEqual([draft]);
+    delta(" still writing");
+    await page.clock.runFor(400);
+
+    // Complete while a partial update is waiting for the next animation frame.
+    delta(" obsolete");
+    const complete = { ...item, text: "Confirmed final answer" };
+    notify("item/completed", { turnId, item: complete });
+    notify("turn/completed", { turn: { id: turnId, status: "completed", items: [complete] } });
+    await expect(reply).toHaveText(complete.text);
+    await page.clock.runFor(32);
+    await expect(reply).toHaveText(complete.text);
+    expect(saves).toEqual([draft]);
+  } finally {
+    fs.unlinkSync(rollout);
+  }
+});
+
 test("a delayed reconnect snapshot and partial stream cannot hide the completed reply", async ({ page, baseURL }, testInfo) => {
   await login(page);
   const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [

@@ -961,3 +961,79 @@ test("sidebar keeps the selected profile and visible row when another profile ha
     fs.unlinkSync(rollout);
   }
 });
+
+test("a slow session read cannot erase a saved draft or drop edits on a quick round trip", async ({ page, baseURL }, testInfo) => {
+  await login(page);
+  const fixtures = ["one", "two"].map(name => writeSession(testInfo.config.metadata.codexHome, [
+    ["event_msg", { type: "task_started", turn_id: name }],
+    ["event_msg", { type: "user_message", message: "Question " + name }],
+    ["event_msg", { type: "task_complete", turn_id: name, last_agent_message: "Result " + name }]
+  ]));
+  const [first, second] = fixtures.map(entry => entry.sessionId);
+  const stored = new Map([[first, "Already on disk"], [second, "Other draft"]]);
+  const writes: [string, string][] = [];
+  const reads: string[] = [];
+  let releaseDetail: (() => void) | undefined;
+  let releaseSave: (() => void) | undefined;
+  let holdDetail = true;
+  await page.routeWebSocket(/\/ws(?:\?|$)/u, socket => {
+    const server = socket.connectToServer();
+    socket.onMessage(message => {
+      const { method, params, id } = JSON.parse(String(message));
+      const sessionId = params?.sessionId;
+      if (holdDetail && method === "session/get" && sessionId === first) {
+        holdDetail = false;
+        releaseDetail = () => server.send(message);
+        return;
+      }
+      if (stored.has(sessionId) && method?.startsWith("session/draft/")) {
+        const respond = () => socket.send(JSON.stringify({ kind: "response", id, ok: true, result: {
+          sessionId, draft: stored.get(sessionId), intent: "message", updatedAt: 1
+        }}));
+        if (method === "session/draft/get") {
+          reads.push(sessionId);
+        } else {
+          const text = params.draft ?? "";
+          writes.push([sessionId, text]);
+          if (text === "Leaving immediately") {
+            releaseSave = () => { stored.set(sessionId, text); respond(); };
+            return;
+          }
+          stored.set(sessionId, text);
+        }
+        respond();
+        return;
+      }
+      server.send(message);
+    });
+  });
+  const select = (id: string) => page.locator('[data-session-id="' + id + '"] .session-row').evaluate(btn => (btn as HTMLElement).click());
+  const input = page.locator(".composer-textarea");
+  try {
+    await page.clock.install();
+    await page.goto(baseURL + "/?session=" + first);
+    await expect.poll(() => Boolean(releaseDetail)).toBe(true);
+    await page.clock.pauseAt(new Date(Date.now() + 5_000));
+    await page.clock.runFor(500);
+    expect(writes).toEqual([]);
+    expect(reads).toContain(first);
+    releaseDetail!();
+    await expect(input).toHaveValue("Already on disk");
+    await page.clock.runFor(500);
+    expect(writes).toEqual([]);
+    await input.fill("Leaving immediately");
+    await select(second);
+    await expect(input).toHaveValue("Other draft");
+    await expect.poll(() => Boolean(releaseSave)).toBe(true);
+    await select(first);
+    releaseSave!();
+    await expect(input).toHaveValue("Leaving immediately");
+    await page.clock.runFor(500);
+    expect(writes).toEqual([[first, "Leaving immediately"]]);
+    await input.fill("");
+    await page.clock.runFor(500);
+    await expect.poll(() => writes).toEqual([[first, "Leaving immediately"], [first, ""]]);
+  } finally {
+    for (const { rollout } of fixtures) fs.unlinkSync(rollout);
+  }
+});

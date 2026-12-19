@@ -136,7 +136,6 @@ const DEDUPED_READ_METHODS = new Set([
   "runtime/processes/list",
   "runtime/quota",
   "runtime/status",
-  "session/draft/get",
   "session/get",
   "session/goal/get",
   "session/itemDetail/get",

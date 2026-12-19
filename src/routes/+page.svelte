@@ -63,6 +63,7 @@
     sessionStateKey,
     type ConversationState
   } from "$lib/chat-state";
+  import { SessionDrafts } from "$lib/session-drafts";
   import { CODEX_SLASH_COMMANDS, findCodexSlashCommand, type CodexSlashCommandEntry } from "$lib/codex-commands";
   import AuthLoginOverlay from "$lib/components/AuthLoginOverlay.svelte";
   import FolderBrowserDialog from "$lib/components/FolderBrowserDialog.svelte";
@@ -477,7 +478,9 @@
   let viewerGitRepoPath = $state<string | null>(null);
   let pendingSteerResume = $state<PendingSteerResumeState | null>(null);
   let dismissedQueueResumeBySessionId = $state<Record<string, boolean>>({});
-  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const sessionDrafts = new SessionDrafts((key, error) => {
+    if (selectedSessionStateKey() === key) errorText = describeError(error);
+  });
   let draftPersistencePaused = $state(false);
   let mobileSidebarOpen = $state(false);
   let isMobileLayout = $state(false);
@@ -1320,6 +1323,8 @@
       title?: string | null;
     } = {}
   ) {
+    sessionDrafts.flush();
+    sessionDrafts.reset();
     sessionSelectionVersion += 1;
     clearHydrationRefresh();
     disconnectStream();
@@ -1576,20 +1581,21 @@
     }
 
     const draftState = conversation;
-    const draftTextSnapshot = draft;
-    const draftAttachmentSnapshot = [...draftAttachments];
+    const draftSelection = sessionSelectionVersion;
+    const folder = activeSessionFolder;
     const draftTitleSnapshot = titleDraft.trim();
     const draftSelectedSkillsSnapshot = [...draftSelectedSkills];
     const nextTitle = draftTitleSnapshot && !isPlaceholderThreadTitle(draftTitleSnapshot, getDefaultThreadTitle()) ? draftTitleSnapshot : null;
 
     const created = await api.createSession(draftState.preferences, nextTitle, draftSelectedSkillsSnapshot);
+    if (authenticated !== true) return null;
     upsertSessionSummary(created);
-    if (activeSessionFolder) {
+    if (folder) {
       try {
         const response = await api.updateSessionOrganization(
           created.id,
           {
-            tags: [activeSessionFolder]
+            tags: [folder]
           },
           profileIdForSession(created.id)
         );
@@ -1607,6 +1613,7 @@
       }
     }
     const now = Date.now();
+    if (draftSelection !== sessionSelectionVersion) return null;
     const createdProfileId = created.profileId ?? profileIdForSession(created.id);
     const createdSelectionVersion = sessionSelectionVersion + 1;
     sessionSelectionVersion = createdSelectionVersion;
@@ -1667,8 +1674,7 @@
     });
     markConversationCacheDirty();
 
-    draft = draftTextSnapshot;
-    draftAttachments = draftAttachmentSnapshot;
+    // The composer stays editable while the server creates a thread.
     draftSelectedSkills = [];
     scheduleComposerTextareaResize();
 
@@ -3164,6 +3170,7 @@
     let hiddenStartedAt: number | null = document.hidden ? Date.now() : null;
     const handleVisibilityChange = () => {
       if (document.hidden) {
+        sessionDrafts.flush();
         hiddenStartedAt = Date.now();
         return;
       }
@@ -3253,9 +3260,7 @@
       if (saveTimer) {
         clearTimeout(saveTimer);
       }
-      if (draftSaveTimer) {
-        clearTimeout(draftSaveTimer);
-      }
+      sessionDrafts.reset();
       if (sessionTurnSearchTimer) {
         clearTimeout(sessionTurnSearchTimer);
       }
@@ -5691,6 +5696,7 @@
   }
 
   function resetWorkspaceState() {
+    sessionDrafts.reset();
     sessionSelectionVersion += 1;
     disconnectStream();
     clearHydrationRefresh();
@@ -6192,6 +6198,9 @@
 
     const summaryForSelection = findSelectedSessionSummary(sessions, sessionId, profileId);
     const resolvedProfileId = profileId ?? summaryForSelection?.profileId ?? sessionProfileIdsBySessionId[sessionId] ?? activeProfileId;
+    sessionDrafts.flush();
+    sessionDrafts.reset();
+    draftPersistencePaused = false;
     const selectionScopeKey = sessionStateKey(sessionId, resolvedProfileId);
     const selectionVersion = sessionSelectionVersion + 1;
     sessionSelectionVersion = selectionVersion;
@@ -6455,10 +6464,7 @@
     draftPersistencePaused = true;
     clearHydrationRefresh();
     clearStaleSessionCatchup();
-    if (draftSaveTimer) {
-      clearTimeout(draftSaveTimer);
-      draftSaveTimer = null;
-    }
+    sessionDrafts.reset();
 
     const nextPendingSessionEvents = { ...pendingSessionEvents };
     const sourcePendingSessionEvents = nextPendingSessionEvents[sourceScopeKey] ?? [];
@@ -7236,6 +7242,15 @@
     const requestSelectionVersion = selectionVersion ?? sessionSelectionVersion;
     const sessionProfileId = expectedProfileId ?? profileIdForSession(sessionId);
     const scopeKey = sessionStateKey(sessionId, sessionProfileId);
+    // Reading a draft is independent of the transcript. Start both RPCs now,
+    // but validate the live turn before offering to resume a saved steer.
+    const draftRead = loadDraft && !readOnlyRole && !draft && !draftAttachments.length && !pendingSteerResume
+      ? sessionDrafts.read(scopeKey, () => api.getSessionDraft(sessionId, sessionProfileId))
+      : null;
+    function restoreDraft(state: ConversationState) {
+      if (draftRead) void loadSavedDraft(sessionId, state.activeTurnId, state.preferences.steeringResumeMode,
+        sessionProfileId, requestSelectionVersion, draftRead);
+    }
     const requestEventRevision = sessionEventRevisions.get(scopeKey) ?? 0;
     const requestStreamCursor = sessionStreamCursors.get(scopeKey) ?? null;
     const knownTurnVersions =
@@ -7286,15 +7301,7 @@
           applySessionSummaryUpdate(buildSessionSummaryFromConversation(nextConversation));
         }
       }
-      if (loadDraft) {
-        await loadSavedDraft(
-          sessionId,
-          nextConversation.activeTurnId,
-          nextConversation.preferences.steeringResumeMode,
-          sessionProfileId,
-          requestSelectionVersion
-        );
-      }
+      restoreDraft(nextConversation);
       clearHydrationRefresh();
       clearStaleSessionCatchup();
       updateSessionRecoveryPrompt(sessionId, nextConversation);
@@ -7311,15 +7318,7 @@
         detail.patch.baseCacheVersion !== sessionDetailCacheVersion
       ) {
         scheduleSelectedSessionStateRefresh(sessionId, 0, replaceWithRecentWindow);
-        if (loadDraft && conversation?.thread.id === sessionId) {
-          await loadSavedDraft(
-            sessionId,
-            conversation.activeTurnId,
-            conversation.preferences.steeringResumeMode,
-            sessionProfileId,
-            requestSelectionVersion
-          );
-        }
+        if (conversation?.thread.id === sessionId) restoreDraft(conversation);
         return conversation?.thread.id === sessionId ? conversation : null;
       }
       const patchedDetail = applySessionDetailPatch(detail);
@@ -7398,15 +7397,7 @@
           clearStaleSessionCatchup();
         }
       }
-      if (loadDraft) {
-        await loadSavedDraft(
-          nextDetail.thread.id,
-          nextConversation.activeTurnId,
-          nextConversation.preferences.steeringResumeMode,
-          sessionProfileId,
-          requestSelectionVersion
-        );
-      }
+      restoreDraft(nextConversation);
       preserveTranscriptScrollAfterDataUpdate(isInitialTranscriptScrollPending(nextDetail.thread.id) || replaceWithRecentWindow);
       return nextConversation;
     }
@@ -7446,15 +7437,7 @@
         preserveStreamedState ? null : detail.cacheVersion
       );
     }
-    if (loadDraft) {
-      await loadSavedDraft(
-        detail.thread.id,
-        nextConversation.activeTurnId,
-        nextConversation.preferences.steeringResumeMode,
-        sessionProfileId,
-        requestSelectionVersion
-      );
-    }
+    restoreDraft(nextConversation);
     if (
       replaceWithRecentWindow &&
       staleSessionCatchup?.sessionId === detail.thread.id
@@ -7862,53 +7845,19 @@
     }
   }
 
-  // Only a change of draft or destination should restart the debounce.
   const draftSessionId = $derived(selectedSessionId === conversation?.thread.id ? selectedSessionId : null);
   const draftProfileId = $derived(draftSessionId ? profileIdForSession(draftSessionId) : null);
 
   $effect(() => {
     const sessionId = draftSessionId;
+    if (!sessionId || draftPersistencePaused || readOnlyRole) return;
     const profileId = draftProfileId;
-    const scopeKey = sessionId ? sessionStateKey(sessionId, profileId) : null;
-    const currentDraft = draft;
-    const intent: "message" | "queue" = composerQueueModeActive ? "queue" : "message";
-    const hasPendingSteerResume =
-      pendingSteerResume &&
-      scopeKey === sessionStateKey(pendingSteerResume.sessionId, pendingSteerResume.profileId) &&
-      !currentDraft.trim();
-
-    if (!sessionId || draftPersistencePaused || hasPendingSteerResume) {
-      return;
-    }
-
-    if (draftSaveTimer) {
-      clearTimeout(draftSaveTimer);
-    }
-
-    draftSaveTimer = setTimeout(async () => {
-      draftSaveTimer = null;
-      try {
-        if (!scopeKey || selectedSessionStateKey() !== scopeKey) {
-          return;
-        }
-        if (currentDraft.trim()) {
-          await api.saveSessionDraft(sessionId, currentDraft, intent, profileId);
-        } else {
-          await api.clearSessionDraft(sessionId, profileId);
-        }
-      } catch (error) {
-        if (scopeKey && selectedSessionStateKey() === scopeKey) {
-          errorText = describeError(error);
-        }
-      }
-    }, 260);
-
-    return () => {
-      if (draftSaveTimer) {
-        clearTimeout(draftSaveTimer);
-        draftSaveTimer = null;
-      }
-    };
+    const text = draft;
+    if (pendingSteerResume && !text.trim()) return;
+    const intent = composerQueueModeActive ? "queue" : "message";
+    sessionDrafts.edit(sessionStateKey(sessionId, profileId), text, () => text.trim()
+      ? api.saveSessionDraft(sessionId, text, intent, profileId)
+      : api.clearSessionDraft(sessionId, profileId));
   });
 
   function getResumeDraftKey(sessionId: string, profileId: string | null, updatedAt: number | null) {
@@ -7920,76 +7869,50 @@
     activeTurnId: string | null,
     resumeMode: SessionPreferences["steeringResumeMode"],
     profileId: string | null,
-    selectionVersion: number
+    selectionVersion: number,
+    read: NonNullable<ReturnType<SessionDrafts["read"]>>
   ) {
-    draftPersistencePaused = true;
+    const saved = await read.saved;
+    if (!saved || !read.current() || !matchesSessionSelection(sessionId, profileId, selectionVersion)) return;
+    const hasLocalComposerState = draft.length > 0 || draftAttachments.length > 0;
+    if (hasLocalComposerState) {
+      pendingSteerResume = null;
+      return;
+    }
 
-    try {
-      const saved = await api.getSessionDraft(sessionId, profileId);
-      if (
-        selectedSessionId !== sessionId ||
-        selectedSessionProfileId !== profileId ||
-        sessionSelectionVersion !== selectionVersion
-      ) {
+    const savedDraft = saved.draft.trim();
+    if (!savedDraft) {
+      pendingSteerResume = null;
+      draft = "";
+      return;
+    }
+
+    const resumeKey = getResumeDraftKey(sessionId, profileId, saved.updatedAt);
+    if (saved.intent === "steer" && activeTurnId && conversation?.activeTurnId === activeTurnId) {
+      if (resumeMode === "auto" && !handledResumeDraftKeys.has(resumeKey)) {
+        handledResumeDraftKeys.add(resumeKey);
+        sessionDrafts.reset(saved.draft);
+        draft = saved.draft;
+        pendingSteerResume = null;
+        await sendSteerPrompt(saved.draft, true);
         return;
       }
 
-      const hasLocalComposerState = draft.length > 0 || draftAttachments.length > 0;
-      if (hasLocalComposerState) {
-        pendingSteerResume = null;
-        return;
-      }
-
-      const savedDraft = saved.draft.trim();
-      if (!savedDraft) {
-        pendingSteerResume = null;
+      if (!handledResumeDraftKeys.has(resumeKey)) {
+        pendingSteerResume = {
+          sessionId,
+          profileId,
+          draft: saved.draft,
+          updatedAt: saved.updatedAt
+        };
         draft = "";
         return;
       }
-
-      const resumeKey = getResumeDraftKey(sessionId, profileId, saved.updatedAt);
-      if (saved.intent === "steer" && activeTurnId) {
-        if (resumeMode === "auto" && !handledResumeDraftKeys.has(resumeKey)) {
-          handledResumeDraftKeys.add(resumeKey);
-          draft = saved.draft;
-          pendingSteerResume = null;
-          await sendSteerPrompt(saved.draft, true);
-          return;
-        }
-
-        if (!handledResumeDraftKeys.has(resumeKey)) {
-          pendingSteerResume = {
-            sessionId,
-            profileId,
-            draft: saved.draft,
-            updatedAt: saved.updatedAt
-          };
-          draft = "";
-          return;
-        }
-      }
-
-      pendingSteerResume = null;
-      draft = saved.draft;
-    } catch (error) {
-      if (
-        selectedSessionId === sessionId &&
-        selectedSessionProfileId === profileId &&
-        sessionSelectionVersion === selectionVersion
-      ) {
-        errorText = describeError(error);
-      }
-    } finally {
-      queueMicrotask(() => {
-        if (
-          selectedSessionId === sessionId &&
-          selectedSessionProfileId === profileId &&
-          sessionSelectionVersion === selectionVersion
-        ) {
-          draftPersistencePaused = false;
-        }
-      });
     }
+
+    pendingSteerResume = null;
+    sessionDrafts.reset(saved.draft);
+    draft = saved.draft;
   }
 
   function keepSavedDraftInComposer() {
@@ -8003,12 +7926,8 @@
     handledResumeDraftKeys.add(
       getResumeDraftKey(pendingSteerResume.sessionId, pendingSteerResume.profileId, pendingSteerResume.updatedAt)
     );
-    draftPersistencePaused = true;
     draft = pendingSteerResume.draft;
     pendingSteerResume = null;
-    queueMicrotask(() => {
-      draftPersistencePaused = false;
-    });
   }
 
   async function discardSavedDraft() {
@@ -8020,7 +7939,7 @@
     const profileId = profileIdForSession(sessionId);
     const scopeKey = sessionStateKey(sessionId, profileId);
     try {
-      await api.clearSessionDraft(sessionId, profileId);
+      await sessionDrafts.write(scopeKey, () => api.clearSessionDraft(sessionId, profileId));
       if (selectedSessionStateKey() !== scopeKey) {
         return;
       }
@@ -9187,8 +9106,8 @@
       recordComposerHistory(prompt);
       rememberLastComposerPromptChip(sessionId, prompt);
       if (!preserveComposer) {
-        draft = "";
-        draftAttachments = [];
+        if (draft === draftText) draft = "";
+        draftAttachments = draftAttachments.filter(file => !attachmentIds.includes(file.id));
         closeFileMentionSearch();
         scheduleComposerTextareaResize();
         composerSettingsOpen = false;
@@ -9203,16 +9122,17 @@
           clientUserMessageId,
           profileId: sessionProfileId
         })
-      .then(() => {
-        scheduleSessionRefresh(80);
-        scheduleSelectedSessionStateRefresh(sessionId, 80);
-      })
+        .then(() => {
+          scheduleSessionRefresh(80);
+          if (selectedSessionBindingMatches(sessionId, sessionProfileId)) scheduleSelectedSessionStateRefresh(sessionId, 80);
+        })
         .catch((error) => {
           if (pendingQueueModeSessionKey === sessionStateKey(sessionId, sessionProfileId)) {
             clearPendingQueueMode(sessionId, sessionProfileId);
           }
           clearOptimisticMessageState(sessionId, sessionProfileId, prompt);
-          if (!preserveComposer && selectedSessionId === sessionId && !draft.trim() && draftAttachments.length === 0) {
+          if (!selectedSessionBindingMatches(sessionId, sessionProfileId)) return;
+          if (!preserveComposer && !draft.trim() && draftAttachments.length === 0) {
             draft = draftText;
             draftAttachments = attachmentSnapshot;
             scheduleComposerTextareaResize();
@@ -9294,7 +9214,9 @@
       closeFileMentionSearch();
       scheduleComposerTextareaResize();
       composerSettingsOpen = false;
-      void api.clearSessionDraft(sessionId, sessionProfileId).catch(() => {});
+      sessionDrafts.reset();
+      void sessionDrafts.write(sessionStateKey(sessionId, sessionProfileId),
+        () => api.clearSessionDraft(sessionId, sessionProfileId)).catch(() => {});
     }
 
     const scopeKey = sessionStateKey(sessionId, sessionProfileId);
@@ -9452,6 +9374,8 @@
     const sessionId = selectedBinding.sessionId;
     const sessionProfileId = profileIdForSession(sessionId);
     const normalizedPrompt = prompt.trim();
+    const selectionVersion = sessionSelectionVersion;
+    const submittedDraft = draft;
     const steerAttachmentSnapshot =
       clearComposer || draft.trim() === normalizedPrompt ? [...draftAttachments] : [];
     const attachmentIds = steerAttachmentSnapshot.map((attachment) => attachment.id);
@@ -9486,20 +9410,23 @@
         sessionProfileId
       );
       scheduleSessionRefresh(80);
+      if (!matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) return;
       scheduleSelectedSessionStateRefresh(sessionId, 80);
       recordComposerHistory(normalizedPrompt);
       rememberLastComposerPromptChip(sessionId, normalizedPrompt);
-      if (clearComposer || draft.trim() === normalizedPrompt) {
+      draftAttachments = draftAttachments.filter(file => !attachmentIds.includes(file.id));
+      if (draft === submittedDraft && (clearComposer || draft.trim() === normalizedPrompt)) {
         draft = "";
-        draftAttachments = [];
         closeFileMentionSearch();
         scheduleComposerTextareaResize();
-        void api.clearSessionDraft(sessionId, sessionProfileId).catch(() => {});
+        sessionDrafts.reset();
+        void sessionDrafts.write(sessionStateKey(sessionId, sessionProfileId),
+          () => api.clearSessionDraft(sessionId, sessionProfileId)).catch(() => {});
       }
       pendingSteerResume = null;
     } catch (error) {
       clearOptimisticMessageState(sessionId, sessionProfileId, normalizedPrompt);
-      errorText = describeError(error);
+      if (matchesSessionSelection(sessionId, sessionProfileId, selectionVersion)) errorText = describeError(error);
     } finally {
       finishComposerMutation(mutationSignature);
       sending = false;
@@ -9912,11 +9839,10 @@
         return;
       }
 
-      const response = await api.uploadAttachments(
-        materialized.sessionId,
-        Array.from(files),
-        profileIdForSession(materialized.sessionId)
-      );
+      const version = sessionSelectionVersion;
+      const profileId = profileIdForSession(materialized.sessionId);
+      const response = await api.uploadAttachments(materialized.sessionId, Array.from(files), profileId);
+      if (!matchesSessionSelection(materialized.sessionId, profileId, version)) return;
       draftAttachments = [...draftAttachments, ...response.attachments];
     } catch (error) {
       errorText = describeError(error);
@@ -9937,12 +9863,11 @@
     if (!selectedBinding) {
       return;
     }
+    const version = sessionSelectionVersion;
+    const profileId = profileIdForSession(selectedBinding.sessionId);
     try {
-      await api.deleteAttachment(
-        selectedBinding.sessionId,
-        attachmentId,
-        profileIdForSession(selectedBinding.sessionId)
-      );
+      await api.deleteAttachment(selectedBinding.sessionId, attachmentId, profileId);
+      if (!matchesSessionSelection(selectedBinding.sessionId, profileId, version)) return;
       draftAttachments = draftAttachments.filter((attachment) => attachment.id !== attachmentId);
     } catch (error) {
       errorText = describeError(error);
@@ -10007,17 +9932,14 @@
     try {
       if (selectedSessionMoveRequested) {
         draftPersistencePaused = true;
-        if (draftSaveTimer) {
-          clearTimeout(draftSaveTimer);
-          draftSaveTimer = null;
-        }
-        if (draft.trim()) {
-          await api.saveSessionDraft(
-            session.id,
-            draft,
-            composerQueueModeActive ? "queue" : "message",
-            requestedSourceProfileId
-          );
+        const text = draft;
+        const intent = composerQueueModeActive ? "queue" : "message";
+        const key = sessionStateKey(session.id, requestedSourceProfileId);
+        if (text.trim()) {
+          sessionDrafts.reset(text);
+          await sessionDrafts.write(key, () => api.saveSessionDraft(session.id, text, intent, requestedSourceProfileId));
+        } else {
+          await sessionDrafts.flush(key);
         }
       }
       const response = await api.moveSessionProfile(

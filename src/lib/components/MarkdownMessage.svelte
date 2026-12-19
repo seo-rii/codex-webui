@@ -1,5 +1,9 @@
+<script module lang="ts">
+  let highlighter: Promise<typeof import("$lib/markdown-highlighter")> | undefined;
+</script>
+
 <script lang="ts">
-  import { isLocalFileLink, renderMarkdown } from "$lib/markdown-renderer";
+  import { isLocalFileLink, prepareCodeBlocks, renderMarkdown, type MarkdownCodeBlock } from "$lib/markdown-renderer";
   import { m } from "$lib/paraglide/messages.js";
 
   let {
@@ -31,8 +35,30 @@
   );
 
   function renderMessage(element: HTMLDivElement) {
+    let previous: MarkdownCodeBlock[] = [];
     $effect(() => {
-      element.replaceChildren(renderMarkdown(visibleText, m.copy_code()));
+      const fragment = renderMarkdown(visibleText, m.copy_code());
+      const blocks = prepareCodeBlocks(fragment, previous);
+      previous = blocks;
+      element.replaceChildren(fragment);
+      if (!blocks.some((block) => !block.ready)) return;
+
+      // Show code immediately and coalesce token bursts before running grammars.
+      let cancelled = false;
+      const timer = window.setTimeout(async () => {
+        try {
+          highlighter ??= import("$lib/markdown-highlighter");
+          const { highlightCodeBlocks } = await highlighter;
+          if (!cancelled) highlightCodeBlocks(blocks);
+        } catch {
+          // A failed optional chunk must leave the message usable.
+          highlighter = undefined;
+        }
+      }, 60);
+      return () => {
+        cancelled = true;
+        window.clearTimeout(timer);
+      };
     });
     element.addEventListener("click", handleClick);
     return () => element.removeEventListener("click", handleClick);

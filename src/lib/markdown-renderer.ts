@@ -1,8 +1,5 @@
-import { toHtml } from "hast-util-to-html";
-import { createLowlight, common } from "lowlight";
 import { Marked, Renderer } from "marked";
 
-const sharedLowlight = createLowlight(common);
 const copyLabelMarker = "__CODEX_WEBUI_COPY_CODE_LABEL__";
 const markdownAllowedTags = new Set([
   "a",
@@ -92,10 +89,6 @@ const renderer = new Renderer();
 
 renderer.code = function ({ text: code, lang }) {
   const normalizedLanguage = lang?.trim().toLowerCase() ?? "";
-  const highlighted =
-    normalizedLanguage && sharedLowlight.registered(normalizedLanguage)
-      ? toHtml(sharedLowlight.highlight(normalizedLanguage, code))
-      : escapeHtml(code);
   const languageClass = normalizedLanguage ? ` language-${escapeHtml(normalizedLanguage)}` : "";
   const languageLabel = normalizedLanguage || "text";
 
@@ -110,7 +103,7 @@ renderer.code = function ({ text: code, lang }) {
         <span data-copy-code-label>${copyLabelMarker}</span>
       </button>
     </div>
-    <pre class="p-4 overflow-x-auto text-sm leading-relaxed"><code class="hljs${languageClass}">${highlighted}</code></pre>
+    <pre class="p-4 overflow-x-auto text-sm leading-relaxed"><code class="hljs${languageClass}">${escapeHtml(code)}</code></pre>
   </div>`;
 };
 
@@ -223,4 +216,31 @@ export function renderMarkdown(text: string, copyLabel: string) {
   const escapedCopyLabel = escapeHtml(copyLabel);
   const parsed = (marked.parse(text) as string).replaceAll(copyLabelMarker, () => escapedCopyLabel);
   return sanitizeRenderedMarkdown(parsed);
+}
+
+export type MarkdownCodeBlock = {
+  node: HTMLElement;
+  language: string;
+  text: string;
+  ready: boolean;
+};
+
+// While a response streams, keep already highlighted blocks from the previous
+// render of this message only. No global cache of conversation text or DOM.
+export function prepareCodeBlocks(fragment: DocumentFragment | string, previous: MarkdownCodeBlock[]) {
+  const blocks: MarkdownCodeBlock[] = [];
+  if (typeof fragment === "string") return blocks;
+  for (const node of fragment.querySelectorAll<HTMLElement>("pre > code.hljs[class*='language-']")) {
+    const language = /^hljs language-(\S+)/u.exec(node.className)?.[1];
+    const text = node.textContent;
+    if (!language || !text || /^(?:text|txt|plaintext)$/u.test(language)) continue;
+    const prior = previous[blocks.length];
+    if (prior?.ready && prior.language === language && prior.text === text) {
+      node.replaceWith(prior.node);
+      blocks.push(prior);
+    } else {
+      blocks.push({ node, language, text, ready: false });
+    }
+  }
+  return blocks;
 }

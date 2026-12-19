@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { isLocalFileLink, renderMarkdown, resolveLocalFileLink } from "../src/lib/markdown-renderer.ts";
+import { isLocalFileLink, prepareCodeBlocks, renderMarkdown, resolveLocalFileLink } from "../src/lib/markdown-renderer.ts";
 
 test("local images use the file viewer while remote Markdown images stay embedded", () => {
   const html = renderMarkdown("![Diagram](/tmp/one%20two.png) ![Icon](./icon.svg) ![Remote](https://example.org/logo.png)", "Copy");
@@ -31,12 +31,73 @@ test("relative media in a Markdown document resolves locally and linked images k
   }
 });
 
-test("renders explicit code languages with shared lowlight highlighting", () => {
-  const html = renderMarkdown("```js\nconst value = 1;\n```", "Copy code");
+test("labelled fences are readable and copyable before syntax highlighting loads", () => {
+  const html = renderMarkdown('~~~JS\nconst value = "<strong>";\n~~~', 'Copy "code"');
 
   assert.match(html, /language-js/u);
-  assert.match(html, /hljs-keyword/u);
-  assert.match(html, /data-copy-label="Copy code"/u);
+  assert.match(html, /const value = &quot;&lt;strong&gt;&quot;;/u);
+  assert.doesNotMatch(html, /hljs-keyword|<strong>/u);
+  assert.match(html, /data-copy-label="Copy &quot;code&quot;"/u);
+});
+
+function codeNode(language, textContent) {
+  return {
+    className: `hljs language-${language}`,
+    textContent,
+    replaceWith(node) { this.replacedBy = node; },
+    replaceChildren(fragment) { this.highlighted = fragment; },
+    ownerDocument: {
+      createDocumentFragment() {
+        return {
+          ownerDocument: this,
+          children: [],
+          append(child) { this.children.push(child); },
+          get textContent() {
+            return this.children.map((child) => typeof child === "string" ? child : child.textContent).join("");
+          }
+        };
+      },
+      createElement(tag) {
+        assert.equal(tag, "span");
+        return this.createDocumentFragment();
+      }
+    }
+  };
+}
+
+test("deferred highlighting preserves literal code and reuses completed blocks across streamed updates", async () => {
+  const { highlightCodeBlocks } = await import("../src/lib/markdown-highlighter.ts");
+  const text = 'const value = "<strong>&</strong>";';
+  const node = codeNode("js", text);
+  const original = prepareCodeBlocks({ querySelectorAll: () => [node] }, []);
+  highlightCodeBlocks(original);
+  assert.equal(node.highlighted.children[0].className, "hljs-keyword");
+  assert.equal(node.highlighted.textContent, text);
+  const same = codeNode("js", text);
+  const next = prepareCodeBlocks({ querySelectorAll: () => [same] }, original);
+  assert.equal(same.replacedBy, node);
+  assert.equal(next[0].ready, true);
+
+  for (const changed of [codeNode("ts", text), codeNode("js", text + " // update")]) {
+    const updated = prepareCodeBlocks({ querySelectorAll: () => [changed] }, next);
+    assert.equal(changed.replacedBy, undefined);
+    assert.equal(updated[0].ready, false);
+  }
+});
+
+test("plain or unknown code and failures keep their source without blocking other blocks", async () => {
+  const { highlightCodeBlocks } = await import("../src/lib/markdown-highlighter.ts");
+  const plain = codeNode("text", "plain");
+  const unknown = codeNode("unrecognised-lang", "???");
+  const failed = codeNode("js", "const broken = true;");
+  failed.ownerDocument.createElement = () => { throw new Error("DOM error"); };
+  const valid = codeNode("js", "const value = 1;");
+  const blocks = prepareCodeBlocks({ querySelectorAll: () => [plain, unknown, failed, valid] }, []);
+  assert.equal(blocks.length, 3);
+  highlightCodeBlocks(blocks);
+  assert.equal(unknown.highlighted, undefined);
+  assert.equal(failed.highlighted, undefined);
+  assert.equal(valid.highlighted.textContent, valid.textContent);
 });
 
 test("renders unlabelled code without expensive automatic language detection", () => {

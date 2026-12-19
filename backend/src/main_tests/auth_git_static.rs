@@ -251,6 +251,8 @@ profiles:
     )
     .unwrap();
 
+    let (_, configured) = runtime_profiles_snapshot(&state.config);
+    assert!(std::ptr::eq(&*configured, &state.config.profiles));
     let mut config = (*state.config).clone();
     config.config_file_path = Some(config_path.clone());
     config.data_dir = data_dir;
@@ -287,6 +289,9 @@ profiles:
         Some("Renamed Work")
     );
 
+    let (_, cached) = runtime_profiles_snapshot(&state.config);
+    assert!(std::ptr::eq(&*profiles, &*cached));
+    let before_delete = profiles;
     let delete = delete_account_profile_payload(
         &state,
         "default",
@@ -312,6 +317,8 @@ profiles:
             .all(|profile| profile["id"].as_str() != Some("work"))
     );
     let (_, profiles) = runtime_profiles_snapshot(&state.config);
+    assert!(!std::ptr::eq(&*profiles, &*before_delete));
+    assert!(before_delete.contains_key("work"));
     assert!(!profiles.contains_key("work"));
 
     let _ = fs::remove_dir_all(sandbox);

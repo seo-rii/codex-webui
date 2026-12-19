@@ -80,6 +80,7 @@ fn test_state(project_root: PathBuf, allowed_roots: Vec<PathBuf>, codex_home: Pa
             allowed_roots,
             default_profile_id: profile_id,
             profiles,
+            profiles_from_env: false,
             data_dir: project_root.join(".data"),
             base_path: String::new(),
             static_dir: project_root.join("static"),

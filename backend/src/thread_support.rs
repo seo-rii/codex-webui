@@ -156,7 +156,7 @@ pub(crate) async fn move_session_profile_payload(
     let mut source_rollout_path = None;
     let mut source_archived = false;
     if source_profile_id == target_profile_id {
-        'profiles: for (candidate_profile_id, candidate_profile) in &profiles_snapshot {
+        'profiles: for (candidate_profile_id, candidate_profile) in profiles_snapshot.iter() {
             if candidate_profile_id == &target_profile_id {
                 continue;
             }

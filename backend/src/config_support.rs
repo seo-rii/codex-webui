@@ -1,11 +1,29 @@
 use super::*;
 
+type ProfileMap = HashMap<String, RuntimeProfile>;
+
+pub(crate) enum RuntimeProfiles<'a> {
+    Configured(&'a ProfileMap),
+    Reloaded(Arc<ProfileMap>),
+}
+
+impl std::ops::Deref for RuntimeProfiles<'_> {
+    type Target = ProfileMap;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Configured(map) => map,
+            Self::Reloaded(map) => map,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CachedRuntimeProfiles {
     checked_at: Instant,
     file_len: u64,
     modified_at: Option<SystemTime>,
-    snapshot: (String, HashMap<String, RuntimeProfile>),
+    snapshot: Option<(String, Arc<ProfileMap>)>,
 }
 
 static RUNTIME_PROFILES_CACHE: std::sync::OnceLock<
@@ -87,7 +105,8 @@ pub(crate) struct Config {
     pub(crate) project_root: PathBuf,
     pub(crate) allowed_roots: Vec<PathBuf>,
     pub(crate) default_profile_id: String,
-    pub(crate) profiles: HashMap<String, RuntimeProfile>,
+    pub(crate) profiles: ProfileMap,
+    pub(crate) profiles_from_env: bool,
     pub(crate) data_dir: PathBuf,
     pub(crate) base_path: String,
     pub(crate) static_dir: PathBuf,
@@ -196,6 +215,7 @@ impl Config {
             allowed_roots,
             default_profile_id,
             profiles,
+            profiles_from_env: optional_env("CODEX_WEBUI_PROFILES_JSON").is_some(),
             data_dir,
             base_path,
             static_dir,
@@ -598,62 +618,68 @@ fn runtime_profiles_from_shapes(
     (resolved_default_profile_id, profiles)
 }
 
-pub(crate) fn runtime_profiles_snapshot(
-    config: &Config,
-) -> (String, HashMap<String, RuntimeProfile>) {
-    if env::var("CODEX_WEBUI_PROFILES_JSON")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return (config.default_profile_id.clone(), config.profiles.clone());
+// Resolve a single profile without cloning every configured path. Readers
+// keep an immutable snapshot even if a file reload replaces the cache entry.
+pub(crate) fn runtime_profiles_snapshot(config: &Config) -> (String, RuntimeProfiles<'_>) {
+    let configured = || {
+        (
+            config.default_profile_id.clone(),
+            RuntimeProfiles::Configured(&config.profiles),
+        )
+    };
+    let from_file = |snapshot: &Option<(String, Arc<ProfileMap>)>| match snapshot {
+        Some((id, profiles)) => (id.clone(), RuntimeProfiles::Reloaded(Arc::clone(profiles))),
+        None => configured(),
+    };
+    if config.profiles_from_env {
+        return configured();
     }
-
-    let default_codex_home = config
-        .profiles
-        .get(&config.default_profile_id)
-        .or_else(|| config.profiles.values().next())
-        .map(|profile| profile.codex_home.clone())
-        .unwrap_or_else(|| config.data_dir.join("codex-home"));
-    let config_path = optional_env("CODEX_WEBUI_CONFIG_PATH")
-        .map(PathBuf::from)
-        .or_else(|| config.config_file_path.clone());
-    let Some(config_path) = config_path else {
-        return (config.default_profile_id.clone(), config.profiles.clone());
+    let Some(config_path) = config.config_file_path.as_ref() else {
+        return configured();
     };
 
     let now = Instant::now();
     let cache = RUNTIME_PROFILES_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Ok(cache) = cache.lock()
-        && let Some(entry) = cache.get(&config_path)
+        && let Some(entry) = cache.get(config_path)
         && now.saturating_duration_since(entry.checked_at) < RUNTIME_PROFILES_CACHE_CHECK_INTERVAL
     {
-        return entry.snapshot.clone();
+        return from_file(&entry.snapshot);
     }
 
-    let metadata = fs::metadata(&config_path).ok();
+    let metadata = fs::metadata(config_path).ok();
     let file_len = metadata.as_ref().map_or(0, fs::Metadata::len);
     let modified_at = metadata.as_ref().and_then(|value| value.modified().ok());
     if let Ok(mut cache) = cache.lock()
-        && let Some(entry) = cache.get_mut(&config_path)
+        && let Some(entry) = cache.get_mut(config_path)
         && entry.file_len == file_len
         && entry.modified_at == modified_at
     {
         entry.checked_at = now;
-        return entry.snapshot.clone();
+        return from_file(&entry.snapshot);
     }
 
     let snapshot = match read_runtime_profiles_from_config_path(Some(config_path.clone())) {
-        Ok(Some((yaml_default_profile_id, profiles))) => runtime_profiles_from_shapes(
-            yaml_default_profile_id.unwrap_or_else(|| config.default_profile_id.clone()),
-            &default_codex_home,
-            &config.data_dir,
-            profiles,
-        ),
-        Ok(None) | Err(_) => (config.default_profile_id.clone(), config.profiles.clone()),
+        Ok(Some((yaml_default_profile_id, profiles))) => {
+            let default_codex_home = config
+                .profiles
+                .get(&config.default_profile_id)
+                .or_else(|| config.profiles.values().next())
+                .map(|profile| profile.codex_home.clone())
+                .unwrap_or_else(|| config.data_dir.join("codex-home"));
+            let (default_id, profiles) = runtime_profiles_from_shapes(
+                yaml_default_profile_id.unwrap_or_else(|| config.default_profile_id.clone()),
+                &default_codex_home,
+                &config.data_dir,
+                profiles,
+            );
+            Some((default_id, Arc::new(profiles)))
+        }
+        Ok(None) | Err(_) => None,
     };
     if let Ok(mut cache) = cache.lock() {
         cache.insert(
-            config_path,
+            config_path.clone(),
             CachedRuntimeProfiles {
                 checked_at: now,
                 file_len,
@@ -662,7 +688,7 @@ pub(crate) fn runtime_profiles_snapshot(
             },
         );
     }
-    snapshot
+    from_file(&snapshot)
 }
 
 fn read_runtime_profiles_from_config_file()

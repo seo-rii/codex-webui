@@ -358,23 +358,52 @@ async fn list_app_server_threads(
     Ok(threads)
 }
 
+fn session_search_text(thread: Value) -> String {
+    let mut text = thread
+        .get("turns")
+        .map(Value::to_string)
+        .unwrap_or_else(|| "[]".to_owned());
+    // Release tool output before Unicode case mapping allocates another string.
+    drop(thread);
+    if text.is_ascii() {
+        text.make_ascii_lowercase();
+    } else {
+        text = text.to_lowercase();
+    }
+    if text.len() <= SESSION_SEARCH_TEXT_CACHE_MAX_BYTES {
+        // Eviction and metrics charge the cached string by its length.
+        text.shrink_to_fit();
+    }
+    text
+}
+
+#[test]
+fn session_search_text_preserves_json_escaping_and_unicode_lowercase() {
+    for body in ["ASCII\n\"Quoted\" \\ Path", "İstanbul ΟΣ 한글"] {
+        let thread = json!({"name": "excluded", "turns": [{"toolOutput": body}]});
+        let expected = thread["turns"].to_string().to_lowercase();
+        assert_eq!(session_search_text(thread), expected);
+    }
+    assert_eq!(session_search_text(json!({})), "[]");
+    assert_eq!(session_search_text(json!({"turns": []})), "[]");
+}
+
 async fn cached_session_search_text(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
-) -> ApiResult<String> {
+) -> ApiResult<Arc<String>> {
     let cache_key = session_search_text_cache_key(profile_id, session_id);
     {
         let mut cache = state.session_search_text_cache.lock().await;
         cache.retain(|_, entry| entry.created_at.elapsed() < SESSION_SEARCH_TEXT_CACHE_TTL);
         if let Some(cached) = cache.get(&cache_key) {
-            return Ok(cached.text.clone());
+            return Ok(Arc::clone(&cached.text));
         }
     }
 
     let thread = read_thread_payload(state, profile_id, session_id, true).await?;
-    let turns = thread.get("turns").cloned().unwrap_or_else(|| json!([]));
-    let text = tokio::task::spawn_blocking(move || turns.to_string().to_lowercase())
+    let text = tokio::task::spawn_blocking(move || Arc::new(session_search_text(thread)))
         .await
         .map_err(|error| {
             api_error(
@@ -391,7 +420,7 @@ async fn cached_session_search_text(
                 CachedSessionSearchText {
                     created_at: Instant::now(),
                     text_bytes: text.len(),
-                    text: text.clone(),
+                    text: Arc::clone(&text),
                 },
             );
         }

@@ -202,7 +202,7 @@ pub(crate) struct CachedSessionThreads {
 pub(crate) struct CachedSessionSearchText {
     pub(crate) created_at: Instant,
     pub(crate) text_bytes: usize,
-    pub(crate) text: String,
+    pub(crate) text: Arc<String>,
 }
 
 #[derive(Clone)]

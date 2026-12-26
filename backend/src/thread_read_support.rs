@@ -380,6 +380,35 @@ pub(crate) fn active_turn_id_from_turns(turns: &[Value]) -> Option<String> {
     })
 }
 
+pub(crate) const ACTIVE_TURN_LOOKUP_TIMEOUT: Duration = Duration::from_millis(350);
+
+// A single turn can confirm the expected live ID. Missing, stale or incomplete
+// pages do not establish that a turn has finished.
+pub(crate) async fn read_matching_active_turn(
+    client: &AppServerClient,
+    session_id: &str,
+    expected: &str,
+) -> Option<Value> {
+    let params = json!({
+        "threadId": session_id,
+        "sortDirection": "desc",
+        "limit": 1,
+        "itemsView": "full"
+    });
+    let mut response = client
+        .request_with_timeout(
+            "thread/turns/list",
+            params,
+            ACTIVE_TURN_LOOKUP_TIMEOUT,
+            false,
+        )
+        .await
+        .ok()?;
+    let turn = response.get_mut("data")?.as_array_mut()?.pop()?;
+    (turn["id"] == expected && turn["status"] == "inProgress" && turn["items"].is_array())
+        .then_some(turn)
+}
+
 pub(crate) async fn list_session_attachments_payload(
     state: &AppState,
     profile_id: &str,

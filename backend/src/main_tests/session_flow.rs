@@ -4241,7 +4241,7 @@ async fn send_after_interrupt_waits_for_the_writer_to_become_idle() {
     fs::remove_dir_all(sandbox).unwrap();
 }
 
-async fn session_detail_read_methods(client: &AppServerClient) -> Vec<String> {
+pub(super) async fn thread_read_methods(client: &AppServerClient) -> Vec<String> {
     let log = client.request("debug/requestLog", json!({})).await.unwrap();
     log["methods"]
         .as_array()
@@ -4338,7 +4338,7 @@ async fn session_detail_and_turn_search_payloads_use_rust_thread_reads() {
         .await
         .unwrap();
     let client = app_server_client(&state, "default").await.unwrap();
-    assert_eq!(session_detail_read_methods(&client).await, ["thread/read"]);
+    assert_eq!(thread_read_methods(&client).await, ["thread/read"]);
     assert_eq!(
         detail
             .get("thread")
@@ -5470,11 +5470,21 @@ async fn runtime_reconcile_preserves_turn_owned_by_live_app_server() {
         ui_state["runtimeStatusByThreadId"][session_id]["status"].as_str(),
         Some("running")
     );
-    let request_count = client
-        .request("debug/requestCount", json!({ "target": "thread/read" }))
+    assert_eq!(thread_read_methods(&client).await, ["thread/turns/list"]);
+
+    client
+        .request(
+            "debug/setError",
+            json!({"method":"thread/turns/list", "message":"method not found"}),
+        )
         .await
         .unwrap();
-    assert_eq!(request_count.get("count").and_then(Value::as_u64), Some(1));
+    let reconciled = reconcile_lost_runtime_activity_for_profile(&state, "default").await;
+    assert!(reconciled.is_empty());
+    assert_eq!(
+        thread_read_methods(&client).await,
+        ["thread/turns/list", "thread/turns/list", "thread/read"]
+    );
 
     let _ = fs::remove_dir_all(sandbox);
 }
@@ -5572,11 +5582,7 @@ async fn runtime_reconcile_preserves_manager_ownership_acquired_during_native_pr
     .await
     .unwrap();
     assert_eq!(status.as_str(), Some("running"));
-    let request_count = client
-        .request("debug/requestCount", json!({ "target": "thread/read" }))
-        .await
-        .unwrap();
-    assert_eq!(request_count.get("count").and_then(Value::as_u64), Some(1));
+    assert_eq!(thread_read_methods(&client).await, ["thread/read"]);
 
     let _ = fs::remove_dir_all(sandbox);
 }
@@ -5986,10 +5992,7 @@ async fn fresh_detail_recovers_async_questions_when_the_rollout_lags() {
         assert_eq!(detail["hydration"]["loadedTurns"], 1);
         assert_eq!(detail["hydration"]["remainingTurns"], 1, "{suffix}");
     }
-    assert_eq!(
-        session_detail_read_methods(&client).await,
-        ["thread/turns/list"; 3]
-    );
+    assert_eq!(thread_read_methods(&client).await, ["thread/turns/list"; 3]);
 
     // An older server must still supply the missing dialogue through thread/read.
     client
@@ -6049,7 +6052,7 @@ async fn final_reply_is_retained_when_native_read_settles_an_active_rollout() {
         .unwrap();
     // The latest turn belongs to a different request. Recover the earlier reply.
     assert_eq!(
-        session_detail_read_methods(&client).await,
+        thread_read_methods(&client).await,
         ["thread/turns/list", "thread/read"]
     );
     let turn = &detail["thread"]["turns"][0];

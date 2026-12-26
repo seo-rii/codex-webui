@@ -3143,35 +3143,20 @@ fn take_thread_turns(thread: &mut Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-// A page of one can confirm the expected live turn, but can't prove that
-// a missing or different turn has completed.
-async fn read_matching_active_turn(
+async fn read_matching_detail_turn(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
     expected: &str,
 ) -> Option<Value> {
-    let timeout = Duration::from_millis(350);
-    let mut response = tokio::time::timeout(timeout, async {
+    tokio::time::timeout(ACTIVE_TURN_LOOKUP_TIMEOUT, async {
         let client = app_server_client_for_session(state, profile_id, session_id)
             .await
             .ok()?;
-        let params = json!({
-            "threadId": session_id,
-            "sortDirection": "desc",
-            "limit": 1,
-            "itemsView": "full"
-        });
-        client
-            .request_with_timeout("thread/turns/list", params, timeout, false)
-            .await
-            .ok()
+        read_matching_active_turn(&client, session_id, expected).await
     })
     .await
-    .ok()??;
-    let turn = response.get_mut("data")?.as_array_mut()?.pop()?;
-    (turn["id"] == expected && turn["status"] == "inProgress" && turn["items"].is_array())
-        .then_some(turn)
+    .ok()?
 }
 
 async fn read_thread_for_detail_reconciliation(
@@ -3527,7 +3512,7 @@ pub(crate) async fn session_detail_payload(
     let deadline = tokio::time::Instant::now() + reconcile_timeout;
     if should_reconcile
         && let Some(id) = raw_active_turn_id_from_payload.as_deref()
-        && let Some(native) = read_matching_active_turn(state, profile_id, session_id, id).await
+        && let Some(native) = read_matching_detail_turn(state, profile_id, session_id, id).await
         && let Some(local) = visible_turns.iter_mut().rev().find(|turn| turn["id"] == id)
     {
         restore_native_dialogue(local, &native);
@@ -3626,7 +3611,7 @@ pub(crate) async fn session_detail_payload(
         let expected = state.active_turns.lock().await.get(&runtime_key).cloned();
         if let Some(id) = expected.as_deref()
             && !visible_turns.iter().any(|turn| turn["id"] == id)
-            && let Some(turn) = read_matching_active_turn(state, profile_id, session_id, id).await
+            && let Some(turn) = read_matching_detail_turn(state, profile_id, session_id, id).await
             && state
                 .active_turns
                 .lock()

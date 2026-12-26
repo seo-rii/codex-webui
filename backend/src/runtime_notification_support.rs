@@ -1317,6 +1317,20 @@ pub(crate) async fn reconcile_lost_runtime_activity_for_profile(
                 continue;
             }
         }
+        // Only probe when the fallback would need the entire turn history.
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(RUNTIME_ACTIVITY_RECONCILE_TIMEOUT_MS);
+        if manager_owns_cached_turn
+            && let Some(turn_id) = cached_turn_id.as_deref()
+            && read_matching_active_turn(&client, &session_id, turn_id)
+                .await
+                .is_some()
+        {
+            continue;
+        }
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            continue;
+        };
         let response = client
             .request_with_timeout(
                 "thread/read",
@@ -1324,7 +1338,7 @@ pub(crate) async fn reconcile_lost_runtime_activity_for_profile(
                     "threadId": session_id,
                     "includeTurns": manager_owns_cached_turn
                 }),
-                Duration::from_millis(RUNTIME_ACTIVITY_RECONCILE_TIMEOUT_MS),
+                remaining,
                 false,
             )
             .await;

@@ -2242,9 +2242,8 @@ async fn session_list_clears_stale_cached_active_turn_when_thread_completed() {
 
     let state =
         test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], codex_home);
-    app_server_client(&state, "default")
-        .await
-        .unwrap()
+    let client = app_server_client(&state, "default").await.unwrap();
+    client
         .request(
             "thread/seed",
             json!({
@@ -2312,6 +2311,10 @@ async fn session_list_clears_stale_cached_active_turn_when_thread_completed() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        session_flow::thread_read_methods(&client).await,
+        ["thread/turns/list", "thread/read"]
+    );
     let first = payload
         .get("sessions")
         .and_then(Value::as_array)
@@ -2454,9 +2457,8 @@ async fn session_list_keeps_stale_cached_active_turn_when_thread_still_active() 
 
     let state =
         test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], codex_home);
-    app_server_client(&state, "default")
-        .await
-        .unwrap()
+    let client = app_server_client(&state, "default").await.unwrap();
+    client
         .request(
             "thread/seed",
             json!({
@@ -2506,7 +2508,7 @@ async fn session_list_keeps_stale_cached_active_turn_when_thread_still_active() 
             "thread-stale-active-running".to_string(),
             json!({
                 "status": "running",
-                "updatedAt": now_unix_ms().saturating_sub(10_000)
+                "updatedAt": now_unix_ms().saturating_sub(61_000)
             }),
         );
         Ok(())
@@ -2524,6 +2526,10 @@ async fn session_list_keeps_stale_cached_active_turn_when_thread_still_active() 
     )
     .await
     .unwrap();
+    assert_eq!(
+        session_flow::thread_read_methods(&client).await,
+        ["thread/turns/list"]
+    );
     let first = payload
         .get("sessions")
         .and_then(Value::as_array)

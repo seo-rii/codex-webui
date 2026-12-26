@@ -802,59 +802,46 @@ pub(crate) async fn read_session_summary_ui_snapshot(
         let observed_cached_turn_id = state.active_turns.lock().await.get(&runtime_key).cloned();
         let mut observed_client = None;
         if has_cached_activity {
-            let has_active_turn = async {
-                let client = app_server_client_for_session(state, profile_id, &session_id)
-                    .await
-                    .map_err(|error| {
-                        api_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("Failed to connect to codex app-server: {error}"),
-                        )
-                    })?;
-                if let Some(turn_id) = observed_cached_turn_id.as_deref()
-                    && client.has_active_turn_id(turn_id).await
-                {
-                    observed_client = Some(client);
-                    return Ok::<bool, ApiError>(true);
-                }
-                let response = client
-                    .request_with_timeout(
-                        "thread/read",
-                        json!({
-                            "threadId": session_id.clone(),
-                            "includeTurns": true
-                        }),
-                        Duration::from_millis(ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS),
-                        false,
-                    )
-                    .await
-                    .map_err(|error| {
-                        api_error(
-                            StatusCode::BAD_GATEWAY,
-                            format!("Failed to read the session: {error}"),
-                        )
-                    })?;
-                observed_client = Some(client);
-                let turns = response
-                    .get("thread")
-                    .and_then(|thread| thread.get("turns"))
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                Ok::<bool, ApiError>(active_turn_id_from_turns(turns).is_some())
+            let Ok(client) = app_server_client_for_session(state, profile_id, &session_id).await
+            else {
+                continue;
+            };
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS);
+            if let Some(turn_id) = observed_cached_turn_id.as_deref()
+                && (client.has_active_turn_id(turn_id).await
+                    || read_matching_active_turn(&client, &session_id, turn_id)
+                        .await
+                        .is_some())
+            {
+                continue;
             }
-            .await
-            .ok();
-
-            match has_active_turn {
-                Some(true) => {
-                    continue;
-                }
-                Some(false) => {}
-                None => {
-                    continue;
-                }
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            else {
+                continue;
+            };
+            let Ok(response) = client
+                .request_with_timeout(
+                    "thread/read",
+                    json!({ "threadId": session_id, "includeTurns": true }),
+                    remaining,
+                    false,
+                )
+                .await
+            else {
+                continue;
+            };
+            if response
+                .get("thread")
+                .and_then(|thread| thread.get("turns"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .and_then(active_turn_id_from_turns)
+                .is_some()
+            {
+                continue;
             }
+            observed_client = Some(client);
         }
 
         let session_lock = session_operation_lock(state, &resolved_profile_id, &session_id).await;

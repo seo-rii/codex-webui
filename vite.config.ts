@@ -4,6 +4,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  // Preserve Mermaid's dynamic imports so each diagram loads only its own grammar.
+  worker: { format: "es" },
   plugins: [
     tailwindcss(),
     paraglideVitePlugin({

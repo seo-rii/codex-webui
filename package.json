@@ -63,6 +63,7 @@
     "lowlight": "^3.3.0",
     "lucide-svelte": "^1.0.1",
     "marked": "^17.0.0",
+    "mermaid": "^13.0.0",
     "monaco-editor": "^0.55.1",
     "postcss": "^8.5.9",
     "svelte": "^5.39.6",

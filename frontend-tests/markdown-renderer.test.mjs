@@ -40,6 +40,21 @@ test("labelled fences are readable and copyable before syntax highlighting loads
   assert.match(html, /data-copy-label="Copy &quot;code&quot;"/u);
 });
 
+test("Mermaid waits for the matching fence while keeping the escaped source copyable", () => {
+  const partial = "````Mermaid\nflowchart LR\n A --> B";
+  for (const suffix of ["", "\n```", "\n~~~~", " ````"]) {
+    assert.doesNotMatch(renderMarkdown(partial + suffix, "Copy"), /mermaid-block/u);
+  }
+  for (const source of [partial + "\n````", "~~~mermaid\nA --> B\n~~~~ "]) {
+    const html = renderMarkdown(source, "Copy");
+    assert.match(html, /code-block mermaid-block/u);
+    assert.match(html, /language-mermaid/u);
+    assert.match(html, /A --&gt; B/u);
+    assert.match(html, /data-copy-code/u);
+  }
+  assert.doesNotMatch(renderMarkdown("~~~mermaid-extra\nx\n~~~", "Copy"), /mermaid-block/u);
+});
+
 function codeNode(language, textContent) {
   return {
     className: `hljs language-${language}`,

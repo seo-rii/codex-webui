@@ -90,12 +90,21 @@ export function resolveLocalFileLink(href: string, directory: string) {
 
 const renderer = new Renderer();
 
-renderer.code = function ({ text: code, lang }) {
+// Marked also emits a code token for a streaming, unfinished fence. Wait for
+// its matching delimiter before submitting any source to the diagram worker.
+function hasClosingFence(raw: string) {
+  const opening = /^ {0,3}(`{3,}|~{3,})/u.exec(raw)?.[1];
+  const closing = /\n {0,3}(`{3,}|~{3,})[ \t]*\n*$/u.exec(raw)?.[1];
+  return opening && closing?.startsWith(opening);
+}
+
+renderer.code = function ({ text: code, lang, raw }) {
   const normalizedLanguage = lang?.trim().toLowerCase() ?? "";
   const languageClass = normalizedLanguage ? ` language-${escapeHtml(normalizedLanguage)}` : "";
   const languageLabel = normalizedLanguage || "text";
+  const diagram = /^mermaid(?:\s|$)/u.test(normalizedLanguage) && hasClosingFence(raw);
 
-  return `<div class="code-block group relative my-4 rounded-xl overflow-hidden border border-gray-200 bg-gray-50/50">
+  return `<div class="code-block${diagram ? " mermaid-block" : ""} group relative my-4 rounded-xl overflow-hidden border border-gray-200 bg-gray-50/50">
     <div class="flex items-center justify-between px-4 py-1.5 bg-gray-100/50 border-b border-gray-200 text-[10px] font-bold text-gray-500 uppercase tracking-widest">
       <span>${escapeHtml(languageLabel)}</span>
       <button aria-label="${copyLabelMarker}" class="code-copy-button" data-copy-code data-copy-label="${copyLabelMarker}" title="${copyLabelMarker}" type="button">
@@ -299,6 +308,7 @@ export function prepareCodeBlocks(fragment: DocumentFragment | string, previous:
     const language = /^hljs language-(\S+)/u.exec(node.className)?.[1];
     const text = node.textContent;
     if (!language || !text || /^(?:text|txt|plaintext)$/u.test(language)) continue;
+    if (language === "mermaid" && !node.closest(".mermaid-block")) continue;
     const prior = previous[blocks.length];
     if (prior?.ready && prior.language === language && prior.text === text) {
       node.replaceWith(prior.node);

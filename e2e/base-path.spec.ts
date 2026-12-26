@@ -186,6 +186,66 @@ test("loads historical commands only when their rows are opened", async ({ page,
 test.describe("optional Markdown highlighting", () => {
   test.use({ serviceWorkers: "block" });
 
+  test("details reveal Mermaid diagrams with copyable source and a fallback for invalid syntax", async ({ page, baseURL }, testInfo) => {
+    // Keep all three diagrams in view when the chat follows the growing reply.
+    await page.setViewportSize({ width: 1280, height: 1300 });
+    const source = "flowchart LR\n  A[Start] --> B[Done]";
+    const message = [
+      "<details><summary>**Plan**</summary>",
+      "",
+      "- Check the result",
+      "",
+      "~~~mermaid", source, "~~~",
+      "~~~mermaid", "invalid syntax", "~~~",
+      "~~~mermaid", "sequenceDiagram\n  A->>B: Hello", "~~~",
+      "</details>"
+    ].join("\n");
+    const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [
+      ["event_msg", { type: "task_started", turn_id: "diagrams" }],
+      ["event_msg", { type: "user_message", message: "Show the plan" }],
+      ["event_msg", { type: "agent_message", phase: "final_answer", message }],
+      ["event_msg", { type: "task_complete", turn_id: "diagrams", last_agent_message: message }]
+    ]);
+    try {
+      await login(page);
+      await page.goto(`${baseURL}/?session=${sessionId}`);
+      const details = page.locator('[data-turn-id="diagrams"] .final-reply details');
+      const summary = details.locator("summary");
+      await expect(summary.locator("strong")).toHaveText("Plan");
+      await expect(details.locator("li")).toBeHidden();
+      await expect(details.locator(".mermaid-preview")).toHaveCount(0);
+      await summary.click();
+      await expect(details.locator("li")).toBeVisible();
+      const diagrams = details.locator(".mermaid-block");
+      const first = diagrams.first();
+      const preview = first.locator(".mermaid-preview img");
+      await expect(preview).toBeVisible();
+      await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+      await expect(first.locator("pre")).toBeHidden();
+      await expect(diagrams.last().locator(".mermaid-preview img")).toBeVisible();
+      await expect(diagrams.nth(1).locator("pre")).toHaveText("invalid syntax");
+      await expect(diagrams.nth(1).locator("pre")).toBeVisible();
+      const copied = await page.evaluateHandle(() => {
+        let text = "";
+        Object.defineProperty(navigator, "clipboard", {
+          value: { writeText: async (value: string) => { text = value; } }
+        });
+        return () => text;
+      });
+      await first.locator("[data-copy-code]").click();
+      await expect.poll(() => copied.evaluate((read) => read())).toBe(source);
+      await first.locator(".mermaid-toggle").click();
+      await expect(first.locator("pre code")).toHaveText(source);
+      await expect(preview).toBeHidden();
+      await first.locator(".mermaid-toggle").click();
+      await expect(preview).toBeVisible();
+      await summary.click();
+      await expect(preview).toBeHidden();
+    } finally {
+      fs.unlinkSync(rollout);
+    }
+  });
+
   test("code in collapsed history remains copyable if the highlighter fails to load", async ({ page, baseURL }, testInfo) => {
     const code = 'const example = "<card>";';
     const { sessionId, rollout } = writeSession(testInfo.config.metadata.codexHome, [

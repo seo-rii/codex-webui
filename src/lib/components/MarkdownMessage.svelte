@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { observeDiagrams } from "$lib/markdown-mermaid";
   import { createMarkdownView, isLocalFileLink } from "$lib/markdown-renderer";
   import { m } from "$lib/paraglide/messages.js";
 
@@ -38,7 +39,10 @@
     const update = createMarkdownView(element);
     $effect(() => {
       const blocks = update(visibleText, m.copy_code());
-      if (!blocks.some((block) => !block.ready)) return;
+      const diagrams = blocks.filter((block) => block.language === "mermaid");
+      const stopDiagrams = diagrams.length ? observeDiagrams(diagrams) : undefined;
+      const pending = blocks.filter((block) => !block.ready && block.language !== "mermaid");
+      if (!pending.length) return stopDiagrams;
 
       // Show code immediately and coalesce token bursts before running grammars.
       let cancelled = false;
@@ -46,13 +50,14 @@
         try {
           highlighter ??= import("$lib/markdown-highlighter");
           const { highlightCodeBlocks } = await highlighter;
-          if (!cancelled) highlightCodeBlocks(blocks);
+          if (!cancelled) highlightCodeBlocks(pending);
         } catch {
           // A failed optional chunk must leave the message usable.
           highlighter = undefined;
         }
       }, 60);
       return () => {
+        stopDiagrams?.();
         cancelled = true;
         window.clearTimeout(timer);
       };
@@ -361,6 +366,22 @@
   .markdown-body :global(.code-block pre) {
     border-bottom-left-radius: inherit;
     border-bottom-right-radius: inherit;
+  }
+
+  .markdown-body :global(.mermaid-preview) {
+    overflow-x: auto;
+    padding: 1rem;
+  }
+
+  .markdown-body :global(.mermaid-preview img) {
+    display: block;
+    margin-inline: auto;
+    max-width: 100%;
+    height: auto;
+  }
+
+  .markdown-body :global(.mermaid-toggle) {
+    margin-inline: auto 0.4rem;
   }
 
   .markdown-body :global(.code-copy-button) {

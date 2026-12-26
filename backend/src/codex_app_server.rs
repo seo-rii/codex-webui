@@ -53,8 +53,9 @@ const APP_SERVER_READER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 static NEXT_APP_SERVER_CLIENT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const APP_SERVER_WEBSOCKET_QUEUE_CAPACITY: usize = 256;
+// A thread/read reply on the private Unix socket can exceed 200 MiB in a single frame.
 #[cfg(unix)]
-const APP_SERVER_HANDOFF_MAX_WEBSOCKET_MESSAGE_BYTES: usize = 128 << 20;
+const APP_SERVER_HANDOFF_MAX_WEBSOCKET_MESSAGE_BYTES: usize = 512 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppServerProfile {
@@ -3591,6 +3592,12 @@ mod tests {
             panic!("expected a large WebSocket response");
         };
         assert_eq!(response.len(), payload_bytes);
+
+        // Cover the observed response size without allocating it on every test run.
+        const OBSERVED_RESPONSE_BYTES: usize = 225_350_208;
+        let config = websocket.get_config();
+        assert!(config.max_frame_size.unwrap() >= OBSERVED_RESPONSE_BYTES);
+        assert!(config.max_message_size.unwrap() >= OBSERVED_RESPONSE_BYTES);
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(directory);

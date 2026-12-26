@@ -986,18 +986,22 @@ pub(crate) async fn read_session_summary_ui_snapshot(
 }
 
 pub(crate) fn value_text(value: &Value) -> Option<String> {
+    value_text_ref(value).map(str::to_owned)
+}
+
+pub(crate) fn value_text_ref(value: &Value) -> Option<&str> {
     match value {
         Value::String(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 None
             } else {
-                Some(trimmed.to_string())
+                Some(trimmed)
             }
         }
         Value::Object(object) => {
             for key in ["text", "title", "value", "name", "status", "state"] {
-                if let Some(text) = object.get(key).and_then(value_text) {
+                if let Some(text) = object.get(key).and_then(value_text_ref) {
                     return Some(text);
                 }
             }

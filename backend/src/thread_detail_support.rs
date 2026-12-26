@@ -358,46 +358,38 @@ fn summarize_completed_turn_tail_payload(turn: &Value, turn_index: usize) -> Val
     summarized
 }
 
-fn summarize_turn_for_rollback_target(turn: &Value) -> String {
-    let items = turn
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let text = items
-        .iter()
-        .find_map(|item| {
-            if item.get("type").and_then(Value::as_str) != Some("userMessage") {
+fn summarize_turn_for_rollback_target(turn: &Value, items: &[Value]) -> String {
+    let message = |kind: &str| {
+        items.iter().find_map(|item| {
+            if item["type"] != kind {
                 return None;
             }
             item.get("text")
                 .or_else(|| item.get("message"))
-                .and_then(value_text)
+                .and_then(value_text_ref)
         })
-        .or_else(|| {
-            items.iter().find_map(|item| {
-                if item.get("type").and_then(Value::as_str) != Some("agentMessage") {
-                    return None;
-                }
-                item.get("text")
-                    .or_else(|| item.get("message"))
-                    .and_then(value_text)
-            })
-        })
-        .or_else(|| turn.get("id").and_then(value_text))
-        .unwrap_or_else(|| "Rollback target".to_string())
-        .replace(['\r', '\n', '\t'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.chars().count() > 120 {
-        format!(
-            "{}...",
-            text.chars().take(120).collect::<String>().trim_end()
-        )
-    } else {
-        text
+    };
+    let text = message("userMessage")
+        .or_else(|| message("agentMessage"))
+        .or_else(|| value_text_ref(&turn["id"]))
+        .unwrap_or("Rollback target");
+
+    // Collapse whitespace only as far as the visible preview.
+    let mut was_space = false;
+    let mut chars = text.chars().filter_map(|ch| {
+        let space = ch.is_whitespace();
+        let repeated = space && was_space;
+        was_space = space;
+        (!repeated).then_some(if space { ' ' } else { ch })
+    });
+    let mut preview: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        if preview.ends_with(' ') {
+            preview.pop();
+        }
+        preview.push_str("...");
     }
+    preview
 }
 
 fn rollback_targets_from_turns(
@@ -414,11 +406,7 @@ fn rollback_targets_from_turns(
             if later_turns == 0 {
                 return None;
             }
-            let items = turn
-                .get("items")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let items = turn.get("items")?.as_array()?;
             if !items
                 .iter()
                 .any(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
@@ -429,19 +417,43 @@ fn rollback_targets_from_turns(
                 "turnId": turn.get("id").cloned().unwrap_or(Value::Null),
                 "turnIndex": loaded_start.saturating_add(index),
                 "numTurns": later_turns,
-                "preview": summarize_turn_for_rollback_target(turn),
+                "preview": summarize_turn_for_rollback_target(turn, items),
                 "startedAt": turn.get("startedAt").cloned().unwrap_or(Value::Null),
                 "completedAt": turn.get("completedAt").cloned().unwrap_or(Value::Null)
             }))
         })
         .collect::<Vec<_>>();
-    json!({
-        "targets": targets,
+    let mut payload = json!({
         "loadedStart": loaded_start,
         "loadedTurns": turns.len(),
         "totalTurns": known_total_turns.map(Value::from).unwrap_or(Value::Null),
         "truncatedBefore": truncated_before
-    })
+    });
+    payload["targets"] = Value::Array(targets);
+    payload
+}
+
+#[test]
+fn rollback_previews_bound_unicode_text_after_collapsing_whitespace() {
+    let turns = [
+        json!({"id":"a","items":[
+            {"type":"commandExecution","aggregatedOutput":"x".repeat(256 * 1024)},
+            {"type":"userMessage","text":{"value": format!("  {}\n\t  뒤쪽", "가".repeat(119))}}
+        ]}),
+        json!({"id":"b","items":[
+            {"type":"userMessage","text":"  "},
+            {"type":"agentMessage","message": format!("{}\t   b", "a".repeat(118))}
+        ]}),
+        json!({"id":"c","items":[{"type":"agentMessage","text":"no user"}]}),
+        json!({"id":"d","items":[{"type":"userMessage","text":"latest"}]}),
+    ];
+    let page = rollback_targets_from_turns(&turns, 5, Some(9), true);
+    let targets = page["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["preview"], format!("{}...", "가".repeat(119)));
+    assert_eq!(targets[0]["turnIndex"], 5);
+    assert_eq!(targets[0]["numTurns"], 3);
+    assert_eq!(targets[1]["preview"], format!("{} b", "a".repeat(118)));
 }
 
 fn parse_rollout_timestamp_ms(record: &Value) -> Option<i64> {
@@ -4459,10 +4471,10 @@ pub(crate) async fn session_rollback_targets_payload(
     let turns = thread
         .get("turns")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     Ok(rollback_targets_from_turns(
-        &turns,
+        turns,
         0,
         Some(turns.len()),
         false,

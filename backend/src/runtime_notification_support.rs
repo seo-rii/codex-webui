@@ -1328,10 +1328,7 @@ pub(crate) async fn reconcile_lost_runtime_activity_for_profile(
                 false,
             )
             .await;
-        let Some(thread) = response
-            .ok()
-            .and_then(|response| response.get("thread").cloned())
-        else {
+        let Some(thread) = response.as_ref().ok().and_then(|value| value.get("thread")) else {
             continue;
         };
         let codex_status =
@@ -1346,6 +1343,7 @@ pub(crate) async fn reconcile_lost_runtime_activity_for_profile(
             continue;
         }
         let status = runtime_status_from_codex_thread_status(&codex_status);
+        drop(response);
         if status == "running" {
             continue;
         }

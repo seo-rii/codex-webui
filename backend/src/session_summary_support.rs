@@ -839,9 +839,9 @@ pub(crate) async fn read_session_summary_ui_snapshot(
                     .get("thread")
                     .and_then(|thread| thread.get("turns"))
                     .and_then(Value::as_array)
-                    .cloned()
+                    .map(Vec::as_slice)
                     .unwrap_or_default();
-                Ok::<bool, ApiError>(active_turn_id_from_turns(&turns).is_some())
+                Ok::<bool, ApiError>(active_turn_id_from_turns(turns).is_some())
             }
             .await
             .ok();

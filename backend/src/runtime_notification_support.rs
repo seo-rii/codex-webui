@@ -469,14 +469,14 @@ pub(crate) async fn emit_runtime_profile_config_updated(state: &AppState, profil
     }
 }
 
-fn notification_thread_id(method: &str, params: &Value) -> Option<String> {
+fn notification_thread_id(method: &str, params: &Value) -> Option<Arc<str>> {
     params
         .get("threadId")
         .or_else(|| params.get("thread_id"))
         .or_else(|| params.get("sessionId"))
         .or_else(|| params.get("session_id"))
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(Arc::from)
         .or_else(|| {
             method
                 .starts_with("thread/")
@@ -485,7 +485,7 @@ fn notification_thread_id(method: &str, params: &Value) -> Option<String> {
                         .get("thread")
                         .and_then(|thread| thread.get("id"))
                         .and_then(Value::as_str)
-                        .map(str::to_string)
+                        .map(Arc::from)
                 })
                 .flatten()
         })
@@ -1567,13 +1567,30 @@ async fn terminal_status_conflicts_with_live_turn(
     false
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_profile_runtime_notification(
     state: &AppState,
     profile_id: &str,
     notification: &AppServerNotification,
 ) {
-    let Some(session_id) = notification_thread_id(&notification.method, &notification.params)
-    else {
+    handle_runtime_notification_for_session(
+        state,
+        profile_id,
+        notification,
+        notification_thread_id(&notification.method, &notification.params),
+        None,
+    )
+    .await;
+}
+
+async fn handle_runtime_notification_for_session(
+    state: &AppState,
+    profile_id: &str,
+    notification: &AppServerNotification,
+    session_id: Option<Arc<str>>,
+    client: Option<(&str, u64)>,
+) {
+    let Some(session_id) = session_id else {
         if matches!(
             notification.method.as_str(),
             "account/updated" | "account/rateLimits/updated"
@@ -1607,6 +1624,18 @@ pub(crate) async fn handle_profile_runtime_notification(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
+    // A session operation may have held the lock across a client replacement.
+    let still_current = || async {
+        match client {
+            Some((key, id)) => {
+                runtime_profile_monitor_instance_is_current(state, profile_id, key, id).await
+            }
+            None => true,
+        }
+    };
+    if lifecycle_guard.is_some() && !still_current().await {
+        return;
+    }
 
     match notification.method.as_str() {
         "turn/started" => {
@@ -1680,7 +1709,7 @@ pub(crate) async fn handle_profile_runtime_notification(
                         "kind": "notification",
                         "method": "codex-webui/sessionAttention",
                         "params": {
-                            "sessionId": session_id,
+                            "sessionId": session_id.as_ref(),
                             "reason": "completed"
                         }
                     }),
@@ -1755,13 +1784,16 @@ pub(crate) async fn handle_profile_runtime_notification(
                     let session_lock =
                         session_operation_lock(state, &resolved_profile_id, &session_id).await;
                     let _session_guard = session_lock.lock().await;
+                    if !still_current().await {
+                        return;
+                    }
                     let active = state.active_turns.lock().await.contains_key(&runtime_key);
                     if !active && !terminal_turn_was_recent(state, &runtime_key, &turn_id).await {
                         let current_status = with_ui_state_read(state, profile_id, |ui_state| {
                             Ok(ui_state
                                 .get("runtimeStatusByThreadId")
                                 .and_then(Value::as_object)
-                                .and_then(|entries| entries.get(&session_id))
+                                .and_then(|entries| entries.get(session_id.as_ref()))
                                 .and_then(|entry| normalized_thread_status(Some(entry))))
                         })
                         .await
@@ -1824,7 +1856,7 @@ pub(crate) async fn handle_profile_runtime_notification(
                     Ok(ui_state
                         .get("runtimeStatusByThreadId")
                         .and_then(Value::as_object)
-                        .and_then(|entries| entries.get(&session_id))
+                        .and_then(|entries| entries.get(session_id.as_ref()))
                         .and_then(|entry| normalized_thread_status(Some(entry))))
                 })
                 .await
@@ -1925,7 +1957,7 @@ pub(crate) async fn handle_profile_runtime_notification(
                     "kind": "notification",
                     "method": "codex-webui/sessionListsInvalidated",
                     "params": {
-                        "threadId": session_id,
+                        "threadId": session_id.as_ref(),
                         "archived": notification.method == "thread/archived"
                     }
                 }),
@@ -2285,8 +2317,82 @@ pub(crate) fn register_runtime_profile_monitor(
     let notification_profile_id = resolved_profile_id.clone();
     let notification_client_key = client_key.to_string();
     let notification_handle = tokio::spawn(async move {
+        // One future per busy session, polled by this monitor. Dropping the monitor
+        // cancels every wait, including handlers blocked on session operations.
+        const MAX_ACTIVE_SESSIONS: usize = 64;
+        const MAX_QUEUED_NOTIFICATIONS: usize = 256;
+        let state = &notification_state;
+        let profile_id = notification_profile_id.as_str();
+        let client_key = notification_client_key.as_str();
+        let dispatch = |session_id: Option<Arc<str>>, notification: AppServerNotification| async move {
+            if !runtime_profile_monitor_instance_is_current(
+                state,
+                profile_id,
+                client_key,
+                client_instance_id,
+            )
+            .await
+            {
+                return None;
+            }
+            handle_runtime_notification_for_session(
+                state,
+                profile_id,
+                &notification,
+                session_id.clone(),
+                Some((client_key, client_instance_id)),
+            )
+            .await;
+            Some(session_id)
+        };
+        let mut running = futures_util::stream::FuturesUnordered::new();
+        let mut queues = HashMap::<_, VecDeque<AppServerNotification>>::new();
+        let mut queued = 0;
+        let mut barrier = None;
         loop {
-            let notification = match notifications.recv().await {
+            let received = if let Some(event) = barrier.take_if(|_| running.is_empty()) {
+                event
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(completed) = running.next(), if !running.is_empty() => {
+                        let Some(session_id) = completed else { break };
+                        if let Some(next) = queues.get_mut(&session_id).and_then(VecDeque::pop_front) {
+                            queued -= 1;
+                            running.push(dispatch(session_id, next));
+                        } else {
+                            queues.remove(&session_id);
+                        }
+                        continue;
+                    }
+                    event = notifications.recv(), if barrier.is_none()
+                        && running.len() < MAX_ACTIVE_SESSIONS
+                        && queued < MAX_QUEUED_NOTIFICATIONS => event,
+                }
+            };
+            let notification = match received {
+                Ok(notification)
+                    if !matches!(
+                        notification.method.as_str(),
+                        "codex-webui/app-server/exited" | "codex-webui/app-server/disconnected"
+                    ) =>
+                {
+                    let session_id =
+                        notification_thread_id(&notification.method, &notification.params);
+                    if let Some(queue) = queues.get_mut(&session_id) {
+                        queue.push_back(notification);
+                        queued += 1;
+                    } else {
+                        queues.insert(session_id.clone(), VecDeque::new());
+                        running.push(dispatch(session_id, notification));
+                    }
+                    continue;
+                }
+                // Never replay earlier session work after exit cleanup or a resync.
+                event if !running.is_empty() => {
+                    barrier = Some(event);
+                    continue;
+                }
                 Ok(notification) => notification,
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(
@@ -2340,10 +2446,12 @@ pub(crate) fn register_runtime_profile_monitor(
                     .await;
                 }
             } else {
-                handle_profile_runtime_notification(
+                handle_runtime_notification_for_session(
                     &notification_state,
                     &notification_profile_id,
                     &notification,
+                    notification_thread_id(&notification.method, &notification.params),
+                    Some((client_key, client_instance_id)),
                 )
                 .await;
             }

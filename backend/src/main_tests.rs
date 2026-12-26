@@ -1323,6 +1323,7 @@ for raw_line in sys.stdin:
 mod attachments_and_recovery;
 mod auth_git_static;
 mod queue_retries;
+mod relay_isolation;
 mod residual_safety;
 mod runtime_queue_and_catalog;
 mod session_flow;

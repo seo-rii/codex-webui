@@ -7474,16 +7474,23 @@
       websocketResyncInFlight = true;
       void (async () => {
         try {
-          await refreshSessions(shouldPinSession(selectedSessionSummary) ? selectedSessionSummary : null);
-          if (selectedSessionId) {
-            await refreshSelectedSessionState(
-              selectedSessionId,
-              Math.max(conversation?.thread.turns.length ?? 0, olderTurnPageSize),
-              true,
-              sessionDetailCacheVersion,
-              false
-            );
-          }
+          // The active thread can recover even while a large session list
+          // is still loading. Keep the resync guard until both reads settle.
+          const pinned = shouldPinSession(selectedSessionSummary) ? selectedSessionSummary : null;
+          const [detail, list] = await Promise.allSettled([
+            selectedSessionId
+              ? refreshSelectedSessionState(
+                  selectedSessionId,
+                  Math.max(conversation?.thread.turns.length ?? 0, olderTurnPageSize),
+                  true,
+                  sessionDetailCacheVersion,
+                  false
+                )
+              : null,
+            refreshSessions(pinned)
+          ]);
+          if (detail.status === "rejected") throw detail.reason;
+          if (list.status === "rejected") throw list.reason;
         } catch (error) {
           errorText = describeError(error);
         } finally {

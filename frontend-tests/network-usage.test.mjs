@@ -110,3 +110,13 @@ test("foreground session catch-up only reloads after a confirmed stream gap", as
     "ordinary streamed deltas must not trigger a full transcript refresh by event count"
   );
 });
+
+test("reconnect refreshes the selected thread without waiting for the session list", async () => {
+  const source = await readFile("src/routes/+page.svelte", "utf8");
+  const start = source.indexOf("function recoverFromWebSocketResync()");
+  const end = source.indexOf("function handleGlobalEvent(", start);
+  assert.ok(start >= 0 && end > start);
+  const resync = source.slice(start, end);
+  assert.doesNotMatch(resync, /await refreshSessions\(/u);
+  assert.match(resync, /Promise\.allSettled\(\[[\s\S]*refreshSelectedSessionState\([\s\S]*refreshSessions\(/u);
+});

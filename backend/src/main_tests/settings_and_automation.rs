@@ -833,6 +833,77 @@ async fn session_relay_pruning_removes_idle_stream_relay() {
 }
 
 #[tokio::test]
+async fn session_unsubscribe_of_finished_task_preserves_reconnected_tab() {
+    let sandbox = unique_test_dir("session-relay-reconnect");
+    let workspace = sandbox.join("workspace");
+    let home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state = test_state(workspace.clone(), vec![workspace], home);
+    let id = "thread-1";
+    let key = session_relay_key("default", id);
+    let (tx, mut rx, _invalidations) = WsOutbound::new(4);
+    let current = Arc::new(Mutex::new(HashMap::new()));
+    subscribe_session(
+        state.clone(),
+        tx.clone(),
+        current.clone(),
+        "default".into(),
+        id.into(),
+        UserRole::Admin,
+        false,
+    )
+    .await
+    .unwrap();
+    let stale = Arc::new(Mutex::new(HashMap::from([(
+        key.clone(),
+        tokio::spawn(async {}),
+    )])));
+    let auth = AuthContext {
+        role: UserRole::Admin,
+        profile_id: "default".into(),
+    };
+    execute_ws_method(
+        &state,
+        &tx,
+        &stale,
+        &auth,
+        "session/unsubscribe",
+        json!({"sessionId": id}),
+    )
+    .await
+    .unwrap();
+    let relay = state
+        .relays
+        .lock()
+        .await
+        .get(&key)
+        .cloned()
+        .expect("the new tab is still listening");
+    relay
+        .send(json!({"kind":"notification","method":"turn/completed"}))
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    execute_ws_method(
+        &state,
+        &tx,
+        &current,
+        &auth,
+        "session/unsubscribe",
+        json!({"sessionId": id}),
+    )
+    .await
+    .unwrap();
+    assert!(!state.relays.lock().await.contains_key(&key));
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test]
 async fn session_subscription_drops_slow_outbound_client() {
     let sandbox = unique_test_dir("session-relay-slow-client");
     let workspace = sandbox.join("workspace");

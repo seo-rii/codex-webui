@@ -1455,8 +1455,11 @@ pub(crate) async fn execute_ws_method(
                 current.remove(&relay_key)
             };
             if let Some(handle) = handle {
-                prune_unsubscribed_session_relay(state, &profile_id, &session_id).await;
+                // This task may have finished already. Its receiver cannot be
+                // inferred from the number of receivers across all tabs.
                 handle.abort();
+                let _ = handle.await;
+                prune_unused_session_relay(state, &profile_id, &session_id).await;
             }
             Ok(json!({ "subscribed": false, "sessionId": session_id, "profileId": profile_id }))
         }

@@ -168,8 +168,12 @@ pub(crate) async fn subscribe_session(
     role: UserRole,
     include_initial_queue: bool,
 ) -> Result<()> {
-    let relay = ensure_stream_relay(&state, &profile_id, &session_id).await?;
-    let mut receiver = relay.subscribe();
+    // Subscribe under the same lock used for pruning. A concurrent disconnect
+    // must not remove the sender between looking it up and adding a receiver.
+    let mut receiver = {
+        let mut relays = state.relays.lock().await;
+        session_relay(&mut relays, &profile_id, &session_id).subscribe()
+    };
     let session_key = session_id.clone();
     let profile_key = profile_id.clone();
     let cleanup_state = state.clone();
@@ -283,8 +287,11 @@ pub(crate) async fn subscribe_session(
         prune_unused_session_relay(&cleanup_state, &profile_key, &session_key).await;
     });
 
-    let mut current = subscriptions.lock().await;
-    if let Some(existing) = current.insert(session_relay_key(&profile_id, &session_id), handle) {
+    let existing = subscriptions
+        .lock()
+        .await
+        .insert(session_relay_key(&profile_id, &session_id), handle);
+    if let Some(existing) = existing {
         existing.abort();
     }
 
@@ -523,21 +530,24 @@ fn filter_global_event_for_role(role: UserRole, event: Value) -> Option<Value> {
     }
 }
 
+fn session_relay<'a>(
+    relays: &'a mut HashMap<String, broadcast::Sender<Value>>,
+    profile_id: &str,
+    session_id: &str,
+) -> &'a broadcast::Sender<Value> {
+    relays
+        .entry(session_relay_key(profile_id, session_id))
+        .or_insert_with(|| broadcast::channel(256).0)
+}
+
+#[cfg(test)]
 pub(crate) async fn ensure_stream_relay(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
 ) -> Result<broadcast::Sender<Value>> {
-    let relay_key = session_relay_key(profile_id, session_id);
     let mut relays = state.relays.lock().await;
-    if let Some(existing) = relays.get(&relay_key) {
-        return Ok(existing.clone());
-    }
-
-    let (sender, _) = broadcast::channel(256);
-    relays.insert(relay_key, sender.clone());
-
-    Ok(sender)
+    Ok(session_relay(&mut relays, profile_id, session_id).clone())
 }
 
 pub(crate) async fn session_relay_has_subscribers(state: &AppState, relay_key: &str) -> bool {
@@ -554,29 +564,12 @@ pub(crate) async fn prune_unused_session_relay(
     profile_id: &str,
     session_id: &str,
 ) {
-    prune_session_relay_with_receiver_limit(state, profile_id, session_id, 0).await;
-}
-
-pub(crate) async fn prune_unsubscribed_session_relay(
-    state: &AppState,
-    profile_id: &str,
-    session_id: &str,
-) {
-    prune_session_relay_with_receiver_limit(state, profile_id, session_id, 1).await;
-}
-
-async fn prune_session_relay_with_receiver_limit(
-    state: &AppState,
-    profile_id: &str,
-    session_id: &str,
-    max_receivers: usize,
-) {
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let relay_key = session_relay_key(&resolved_profile_id, session_id);
     let mut relays = state.relays.lock().await;
     if relays
         .get(&relay_key)
-        .is_some_and(|relay| relay.receiver_count() <= max_receivers)
+        .is_some_and(|relay| relay.receiver_count() == 0)
     {
         relays.remove(&relay_key);
     }

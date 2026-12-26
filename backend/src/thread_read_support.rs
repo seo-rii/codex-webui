@@ -232,7 +232,7 @@ pub(crate) fn normalize_session_item_payload(
     item
 }
 
-fn normalize_item_in_place(item: &mut Value, turn_id: &str, item_index: usize) {
+pub(crate) fn normalize_item_in_place(item: &mut Value, turn_id: &str, item_index: usize) {
     if !item.is_object() {
         *item = json!({});
     }

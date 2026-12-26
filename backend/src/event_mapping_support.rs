@@ -39,34 +39,55 @@ fn summarize_tool_invocation_payload(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn remove_deferred_item_detail_fields(normalized: &mut serde_json::Map<String, Value>) {
-    for key in [
-        "aggregatedOutput",
-        "output",
-        "stdout",
-        "stderr",
-        "logs",
-        "result",
-        "response",
-        "raw",
-        "diff",
-        "original",
-        "modified",
-        "content",
-        "patch",
-        "results",
-        "sources",
-        "citations",
-        "searchResults",
-        "sourceResults",
-        "citationResults",
-        "arguments",
-        "input",
-        "params",
-        "request",
-    ] {
-        normalized.remove(key);
+fn deferred_tool_field(item_type: &str, field: &str) -> bool {
+    match field {
+        "action" => item_type != "fileChange",
+        "invocation" => matches!(
+            item_type,
+            "commandExecution" | "mcpToolCall" | "dynamicToolCall"
+        ),
+        "changes" => item_type == "fileChange",
+        "aggregatedOutput" | "output" | "stdout" | "stderr" | "logs" | "result" | "response"
+        | "raw" | "diff" | "original" | "modified" | "content" | "patch" | "results"
+        | "sources" | "citations" | "searchResults" | "sourceResults" | "citationResults"
+        | "arguments" | "input" | "params" | "request" => true,
+        _ => false,
     }
+}
+
+// A deferred command result, patch or image may dwarf the rest of the turn.
+// Select fields before cloning so previews never own those bodies.
+fn copy_item_fields(
+    item: &Value,
+    turn_id: &str,
+    item_index: usize,
+    keep: impl Fn(&str) -> bool,
+) -> Value {
+    let mut preview = Value::Object(
+        item.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| keep(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    normalize_item_in_place(&mut preview, turn_id, item_index);
+    preview
+}
+
+pub(crate) fn deferred_image_payload(
+    item: &Value,
+    turn_id: &str,
+    item_index: usize,
+) -> Option<Value> {
+    if item.get("result")?.as_str()?.len() <= INLINE_IMAGE_GENERATION_RESULT_MAX_CHARS {
+        return None;
+    }
+    let mut preview = copy_item_fields(item, turn_id, item_index, |key| key != "result");
+    preview["result"] = Value::Null;
+    preview["resultOmitted"] = Value::Bool(true);
+    preview["detailState"] = json!("deferred");
+    Some(preview)
 }
 
 pub(crate) fn prepare_session_deferred_item_payload(
@@ -74,17 +95,27 @@ pub(crate) fn prepare_session_deferred_item_payload(
     turn_id: &str,
     item_index: usize,
 ) -> Value {
-    let mut normalized = match normalize_session_item_payload(item, turn_id, item_index) {
-        Value::Object(fields) => fields,
-        _ => Default::default(),
+    let item_type = detail_item_type(item);
+    let normalized = match item_type {
+        "commandExecution" | "fileChange" | "webSearch" | "mcpToolCall" | "dynamicToolCall" => {
+            copy_item_fields(item, turn_id, item_index, |key| {
+                !deferred_tool_field(item_type, key)
+            })
+        }
+        "imageGeneration" => {
+            deferred_image_payload(item, turn_id, item_index).unwrap_or_else(|| {
+                let mut image = normalize_session_item_payload(item, turn_id, item_index);
+                image["detailState"] = json!("inline");
+                image
+            })
+        }
+        _ => normalize_session_item_payload(item, turn_id, item_index),
     };
-    let item_type = normalized
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_string();
+    let Value::Object(mut normalized) = normalized else {
+        unreachable!("normalized session items are objects")
+    };
 
-    match item_type.as_str() {
+    match item_type {
         "contextCompaction" => {
             normalized.insert("title".to_string(), json!("Context compression"));
             normalized.insert("detailState".to_string(), json!("inline"));
@@ -94,9 +125,6 @@ pub(crate) fn prepare_session_deferred_item_payload(
             );
         }
         "commandExecution" => {
-            remove_deferred_item_detail_fields(&mut normalized);
-            normalized.remove("action");
-            normalized.remove("invocation");
             normalized.insert("title".to_string(), json!("Command"));
             normalized.insert("detailState".to_string(), json!("deferred"));
             normalized.insert(
@@ -112,11 +140,10 @@ pub(crate) fn prepare_session_deferred_item_payload(
             }
         }
         "fileChange" => {
-            remove_deferred_item_detail_fields(&mut normalized);
-            let changes = match normalized.remove("changes") {
-                Some(Value::Array(changes)) => changes,
-                _ => Vec::new(),
-            };
+            let changes = item["changes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let first_path = changes
                 .iter()
                 .find_map(|entry: &Value| entry.get("path").and_then(value_text));
@@ -141,8 +168,8 @@ pub(crate) fn prepare_session_deferred_item_payload(
                 "changes".to_string(),
                 Value::Array(
                     changes
-                        .into_iter()
-                        .map(|entry: Value| {
+                        .iter()
+                        .map(|entry| {
                             json!({
                                 "path": entry.get("path").and_then(value_text).unwrap_or_else(|| "Code edit".to_string()),
                                 "kind": entry.get("kind").and_then(value_text).unwrap_or_else(|| "update".to_string())
@@ -161,23 +188,10 @@ pub(crate) fn prepare_session_deferred_item_payload(
                     .map(Value::String)
                     .unwrap_or(Value::Null),
             );
-            let large_result = normalized
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(|result| result.len() > INLINE_IMAGE_GENERATION_RESULT_MAX_CHARS);
-            if large_result {
-                normalized.insert("result".to_string(), Value::Null);
-                normalized.insert("resultOmitted".to_string(), Value::Bool(true));
-                normalized.insert("detailState".to_string(), json!("deferred"));
-            } else {
-                normalized.insert("detailState".to_string(), json!("inline"));
-            }
         }
         "webSearch" => {
             let detail_preview = value_text(normalized.get("query").unwrap_or(&Value::Null))
-                .or_else(|| summarize_tool_invocation_payload(normalized.get("action")));
-            remove_deferred_item_detail_fields(&mut normalized);
-            normalized.remove("action");
+                .or_else(|| summarize_tool_invocation_payload(item.get("action")));
             normalized.insert("title".to_string(), json!("Web search"));
             normalized.insert("detailState".to_string(), json!("deferred"));
             normalized.insert(
@@ -186,11 +200,8 @@ pub(crate) fn prepare_session_deferred_item_payload(
             );
         }
         "mcpToolCall" | "dynamicToolCall" => {
-            let detail_preview = summarize_tool_invocation_payload(normalized.get("invocation"))
+            let detail_preview = summarize_tool_invocation_payload(item.get("invocation"))
                 .or_else(|| value_text(normalized.get("tool").unwrap_or(&Value::Null)));
-            remove_deferred_item_detail_fields(&mut normalized);
-            normalized.remove("action");
-            normalized.remove("invocation");
             normalized.insert(
                 "title".to_string(),
                 Value::String(if item_type == "mcpToolCall" {
@@ -213,6 +224,39 @@ pub(crate) fn prepare_session_deferred_item_payload(
     }
 
     Value::Object(normalized)
+}
+
+#[test]
+fn deferred_previews_keep_metadata_without_exposing_nested_bodies() {
+    let tool = prepare_session_deferred_item_payload(
+        &json!({"type":"mcp_tool_call","invocation":{
+            "serverName":"docs","toolName":"lookup","arguments":{"input":"omitted"}
+        },"result":{"content":"omitted"},"status":"completed"}),
+        "t",
+        2,
+    );
+    assert_eq!(
+        tool,
+        json!({
+            "id":"t:item:2","type":"mcpToolCall","title":"MCP call",
+            "status":"completed","detailState":"deferred","detailPreview":"docs · lookup"
+        })
+    );
+    let search = prepare_session_deferred_item_payload(
+        &json!({"type":"webSearch","action":{"name":"lookup","params":"omitted"},"results":["omitted"]}),
+        "t",
+        3,
+    );
+    assert_eq!(search["detailPreview"], "lookup");
+    assert!(search.get("action").is_none() && search.get("results").is_none());
+    let change = prepare_session_deferred_item_payload(
+        &json!({"type":"file_change","changes":[{"path":"a.rs","kind":"add","diff":"omitted"}]}),
+        "t",
+        4,
+    );
+    assert_eq!(change["changes"], json!([{"path":"a.rs","kind":"add"}]));
+    assert_eq!(change["firstChangePath"], "a.rs");
+    assert_eq!(change["changeCount"], 1);
 }
 
 fn prepare_session_stream_item_payload(item: &Value, turn_id: &str) -> Value {

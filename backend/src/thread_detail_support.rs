@@ -5,7 +5,6 @@ const SESSION_DETAIL_ROLLOUT_TAIL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SESSION_COMPLETION_ROLLOUT_TAIL_INITIAL_BYTES: u64 = 512 * 1024;
 const SESSION_DETAIL_GOAL_TIMEOUT_MS: u64 = 150;
 const SESSION_DETAIL_ACTIVE_RECONCILE_TIMEOUT_MS: u64 = 1_000;
-const SESSION_DETAIL_INLINE_IMAGE_RESULT_MAX_CHARS: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionTurnDetailMode {
@@ -110,7 +109,7 @@ async fn session_pending_requests_payload(
     requests
 }
 
-fn detail_item_type(item: &Value) -> &str {
+pub(crate) fn detail_item_type(item: &Value) -> &str {
     normalize_session_item_type_name(
         item.get("type")
             .and_then(Value::as_str)
@@ -271,33 +270,15 @@ pub(crate) fn summarize_session_turn_for_detail_payload(
                     item, &turn_id, item_index,
                 ));
             }
+            if item_type == "imageGeneration"
+                && let Some(mut preview) = deferred_image_payload(item, &turn_id, item_index)
+            {
+                preview["detailPreview"] = json!("Generated image payload is available on demand.");
+                return Some(preview);
+            }
             let mut normalized = normalize_session_item_payload(item, &turn_id, item_index);
             if let Some(text) = fallback_text {
                 normalized["text"] = Value::String(text.into_owned());
-            }
-            if item_type == "imageGeneration" {
-                if let Some(result_len) = normalized
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                {
-                    if result_len > SESSION_DETAIL_INLINE_IMAGE_RESULT_MAX_CHARS {
-                        if let Some(item_object) = normalized.as_object_mut() {
-                            item_object.insert("result".to_string(), Value::Null);
-                            item_object.insert("resultOmitted".to_string(), Value::Bool(true));
-                            item_object.insert(
-                                "detailState".to_string(),
-                                Value::String("deferred".to_string()),
-                            );
-                            item_object.insert(
-                                "detailPreview".to_string(),
-                                Value::String(
-                                    "Generated image payload is available on demand.".to_string(),
-                                ),
-                            );
-                        }
-                    }
-                }
             }
             Some(normalized)
         })
@@ -3105,7 +3086,7 @@ pub(crate) async fn local_session_diagnostics_payload(
     let remaining_turns = turn_window
         .loaded_start
         .saturating_add(usize::from(turn_window.truncated));
-    Ok(Some(json!({
+    let mut payload = json!({
         "thread": {
             "id": thread.get("id").cloned().unwrap_or_else(|| json!(session_id)),
             "preview": thread.get("preview").cloned().unwrap_or_else(|| json!("")),
@@ -3117,7 +3098,7 @@ pub(crate) async fn local_session_diagnostics_payload(
             "isSubagent": thread.get("isSubagent").cloned().unwrap_or_else(|| json!(false)),
             "agentNickname": thread.get("agentNickname").cloned().unwrap_or(Value::Null),
             "agentRole": thread.get("agentRole").cloned().unwrap_or(Value::Null),
-            "turns": visible_turns
+            "turns": []
         },
         "hydration": {
             "state": if remaining_turns > 0 { "idle" } else { "complete" },
@@ -3128,7 +3109,9 @@ pub(crate) async fn local_session_diagnostics_payload(
             "remainingTurns": remaining_turns,
             "truncated": turn_window.truncated
         }
-    })))
+    });
+    payload["thread"]["turns"] = Value::Array(visible_turns);
+    Ok(Some(payload))
 }
 
 pub(crate) async fn local_session_has_active_turn_payload(
@@ -4185,10 +4168,18 @@ impl CachedOlderTurns {
             let bytes = &self.bytes[self.ranges[self.end - 1 - index].clone()];
             turns.push(serde_json::from_slice::<Value>(bytes).ok()?);
         }
-        Some(json!({
-            "turns": turns, "loadedTurns": before, "totalTurns": self.total, "remainingTurns": start
-        }))
+        Some(older_turns_page_payload(turns, before, self.total))
     }
+}
+
+fn older_turns_page_payload(turns: Vec<Value>, before: usize, total: usize) -> Value {
+    let mut page = json!({
+        "loadedTurns": before,
+        "totalTurns": total,
+        "remainingTurns": before - turns.len()
+    });
+    page["turns"] = Value::Array(turns);
+    page
 }
 
 fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<Value, String> {
@@ -4245,9 +4236,7 @@ fn local_older_turns_page(path: &Path, before_id: &str, limit: usize) -> Result<
         entries.push_front(Arc::new(entry));
         entries.truncate(OLDER_TURN_CACHE_SESSIONS);
     }
-    Ok(json!({
-        "turns": page, "loadedTurns": before, "totalTurns": turns.len(), "remainingTurns": start
-    }))
+    Ok(older_turns_page_payload(page, before, turns.len()))
 }
 
 #[cfg(all(test, unix))]
@@ -4442,12 +4431,11 @@ pub(crate) async fn session_older_turns_payload(
             )
         })
         .collect::<Vec<_>>();
-    Ok(json!({
-        "turns": visible_turns,
-        "loadedTurns": before_index,
-        "totalTurns": turns.len(),
-        "remainingTurns": start
-    }))
+    Ok(older_turns_page_payload(
+        visible_turns,
+        before_index,
+        turns.len(),
+    ))
 }
 
 pub(crate) async fn session_rollback_targets_payload(
@@ -4481,24 +4469,21 @@ pub(crate) async fn session_rollback_targets_payload(
     ))
 }
 
-fn find_requested_item<'a>(
-    turn: &'a Value,
-    turn_id: &str,
-    item_id: &str,
-) -> Option<(usize, &'a Value)> {
+fn requested_item_index(turn: &Value, turn_id: &str, item_id: &str) -> Option<usize> {
     turn.get("items")?
         .as_array()?
         .iter()
         .enumerate()
-        .find(|(index, item)| {
-            match item
+        .find_map(|(index, item)| {
+            let matches = match item
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|id| !id.trim().is_empty())
             {
                 Some(id) => id == item_id,
                 None => item_id == format!("{turn_id}:item:{index}"),
-            }
+            };
+            matches.then_some(index)
         })
 }
 
@@ -4535,7 +4520,7 @@ async fn session_raw_turn_payload(
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error))?;
         if let Some(turn) = turn.filter(|turn| {
-            required_item_id.is_none_or(|id| find_requested_item(turn, turn_id, id).is_some())
+            required_item_id.is_none_or(|id| requested_item_index(turn, turn_id, id).is_some())
         }) {
             return Ok(turn);
         }
@@ -4555,13 +4540,10 @@ pub(crate) async fn session_turn_payload(
     turn_id: &str,
 ) -> ApiResult<Value> {
     let turn = session_raw_turn_payload(state, profile_id, session_id, turn_id, None).await?;
-    Ok(json!({
-        "turn": summarize_session_turn_for_detail_payload(
-            &turn,
-            0,
-            SessionTurnDetailMode::Expanded,
-        )
-    }))
+    let mut payload = json!({});
+    payload["turn"] =
+        summarize_session_turn_for_detail_payload(&turn, 0, SessionTurnDetailMode::Expanded);
+    Ok(payload)
 }
 
 pub(crate) async fn session_latest_completed_turn_payload(
@@ -4738,16 +4720,41 @@ pub(crate) async fn session_item_detail_payload(
 ) -> ApiResult<Value> {
     let turn =
         session_raw_turn_payload(state, profile_id, session_id, turn_id, Some(item_id)).await?;
-    let (item_index, item) = find_requested_item(&turn, turn_id, item_id)
+    loaded_item_payload(turn, turn_id, item_id)
+}
+
+fn loaded_item_payload(mut turn: Value, turn_id: &str, item_id: &str) -> ApiResult<Value> {
+    let index = requested_item_index(&turn, turn_id, item_id)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Transcript item detail not found."))?;
-    let mut item = normalize_session_item_payload(item, turn_id, item_index);
-    if let Some(item_object) = item.as_object_mut() {
-        item_object.insert(
-            "detailState".to_string(),
-            Value::String("loaded".to_string()),
-        );
-    }
-    Ok(json!({ "item": item }))
+    let mut item = turn["items"][index].take();
+    normalize_item_in_place(&mut item, turn_id, index);
+    item["detailState"] = json!("loaded");
+    let mut payload = json!({});
+    payload["item"] = item;
+    Ok(payload)
+}
+
+#[test]
+fn loaded_item_keeps_original_body_and_generated_id() {
+    let turn = json!({"items":[null, {
+        "type":"command_execution", "aggregatedOutput":"z".repeat(256 * 1024)
+    }]});
+    let body = turn["items"][1]["aggregatedOutput"]
+        .as_str()
+        .unwrap()
+        .as_ptr();
+    let loaded = loaded_item_payload(turn, "test", "test:item:1").unwrap();
+    assert_eq!(loaded["item"]["id"], "test:item:1");
+    assert_eq!(loaded["item"]["type"], "commandExecution");
+    assert_eq!(loaded["item"]["detailState"], "loaded");
+    assert_eq!(
+        loaded["item"]["aggregatedOutput"]
+            .as_str()
+            .unwrap()
+            .as_ptr(),
+        body
+    );
+    assert!(loaded_item_payload(json!({"items":[]}), "test", "missing").is_err());
 }
 
 pub(crate) async fn search_session_turns_payload(

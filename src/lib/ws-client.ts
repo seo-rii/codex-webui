@@ -806,6 +806,12 @@ export class WebSocketRpcClient {
       if (handlerSets.every((handlers) => !handlers)) {
         return;
       }
+      if (payload.event.kind === "notification" && payload.event.method === "codex-webui/sessionReconnected") {
+        // Only the upstream listener changed. Refresh missed events while
+        // keeping this socket and other sessions' pending requests intact.
+        for (const listener of this.resyncRequiredListeners) listener("sessionReconnected");
+        return;
+      }
       for (const handlers of handlerSets) {
         if (!handlers) {
           continue;

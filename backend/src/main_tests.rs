@@ -58,7 +58,11 @@ fn init_test_git_repo(repo_path: &Path) {
     assert!(commit.status.success(), "git commit failed");
 }
 
-fn test_state(project_root: PathBuf, allowed_roots: Vec<PathBuf>, codex_home: PathBuf) -> AppState {
+pub(super) fn test_state(
+    project_root: PathBuf,
+    allowed_roots: Vec<PathBuf>,
+    codex_home: PathBuf,
+) -> AppState {
     let profile_id = "default".to_string();
     let profile_data_dir = project_root
         .join(".data")
@@ -149,6 +153,7 @@ fn test_state(project_root: PathBuf, allowed_roots: Vec<PathBuf>, codex_home: Pa
         queue_drain_retries: Arc::new(Mutex::new(HashMap::new())),
         session_operation_locks: Arc::new(Mutex::new(HashMap::new())),
         session_app_server_assignments: Arc::new(Mutex::new(HashMap::new())),
+        restoring_handoffs: Arc::new(Mutex::new(HashSet::new())),
         session_assignment_epochs: Arc::new(Mutex::new(HashMap::new())),
         active_turns: Arc::new(Mutex::new(HashMap::new())),
         pending_turn_starts: Arc::new(Mutex::new(HashSet::new())),

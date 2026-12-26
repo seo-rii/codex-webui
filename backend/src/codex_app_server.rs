@@ -189,6 +189,7 @@ struct AppServerClientInner {
 
 struct PendingRequest {
     generation: u64,
+    rejoining_thread: bool,
     sender: oneshot::Sender<Result<Value, String>>,
 }
 
@@ -878,6 +879,85 @@ impl AppServerClient {
         }
 
         let process_state = self.spawn_process().await?;
+        self.initialize_process(process_state).await
+    }
+
+    // Recovery is allowed to attach only to a verified, surviving daemon. A
+    // normal request may spawn a process or replace it on timeout, neither of
+    // which is safe when rediscovering the writer of a running thread.
+    pub async fn attach_existing_handoff(&self) -> Result<u64> {
+        let client = self.clone();
+        self.inner
+            .controller
+            .handle
+            .spawn(async move {
+                let _lifecycle = client.inner.lifecycle.read().await;
+                let _start = client.inner.start_lock.lock().await;
+                client.ensure_not_retired()?;
+                if let Some(process) = client.inner.process.lock().await.as_ref() {
+                    if process.handoff_proxy && process_state_is_usable(process) {
+                        return Ok(process.generation);
+                    }
+                    anyhow::bail!("app-server connection is not a usable handoff");
+                }
+                #[cfg(unix)]
+                {
+                    let paths = handoff_paths(
+                        &client.inner.config,
+                        &client.inner.client_key,
+                        &client.inner.profile,
+                    )
+                    .context("app-server handoff disabled")?;
+                    let slot = client
+                        .inner
+                        .controller
+                        .process_slots
+                        .clone()
+                        .try_acquire_owned()
+                        .context("no free app-server slots for handoff")?;
+                    let process = client
+                        .connect_handoff_process(paths, slot)
+                        .await
+                        .map_err(|(error, _)| error)?;
+                    let generation = process.generation;
+                    client.initialize_process(process).await?;
+                    Ok(generation)
+                }
+                #[cfg(not(unix))]
+                anyhow::bail!("app-server handoff unavailable")
+            })
+            .await
+            .context("codex app-server controller task failed")?
+    }
+
+    pub async fn request_on_handoff(
+        &self,
+        generation: u64,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
+        let client = self.clone();
+        self.inner
+            .controller
+            .handle
+            .spawn(async move {
+                let _lifecycle = client.inner.lifecycle.read().await;
+                client.ensure_not_retired()?;
+                client
+                    .request_on_generation(
+                        method.to_owned(),
+                        params,
+                        client.request_timeout(),
+                        false,
+                        Some(generation),
+                    )
+                    .await
+            })
+            .await
+            .context("codex app-server controller task failed")?
+    }
+
+    async fn initialize_process(&self, process_state: ProcessState) -> Result<()> {
         let used_handoff_connection = process_state.handoff_proxy;
         let mut process_state = process_state;
         let supervisor_start_tx = process_state.supervisor_start_tx.take();
@@ -941,6 +1021,24 @@ impl AppServerClient {
         request_timeout: Duration,
         recover_handoff_on_timeout: bool,
     ) -> Result<Value> {
+        self.request_on_generation(
+            method,
+            params,
+            request_timeout,
+            recover_handoff_on_timeout,
+            None,
+        )
+        .await
+    }
+
+    async fn request_on_generation(
+        &self,
+        method: String,
+        params: Value,
+        request_timeout: Duration,
+        recover_handoff_on_timeout: bool,
+        expected_generation: Option<u64>,
+    ) -> Result<Value> {
         let deadline = TokioInstant::now() + request_timeout;
         let id = self.inner.next_request_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -949,6 +1047,11 @@ impl AppServerClient {
             let process = process
                 .as_ref()
                 .ok_or_else(|| anyhow!("codex app-server is not running"))?;
+            if expected_generation
+                .is_some_and(|id| !process.handoff_proxy || id != process.generation)
+            {
+                anyhow::bail!("app-server handoff connection changed");
+            }
             (process.generation, process.writer.clone())
         };
         let method_name = method.clone();
@@ -962,6 +1065,7 @@ impl AppServerClient {
             id,
             PendingRequest {
                 generation,
+                rejoining_thread: expected_generation.is_some() && method_name == "thread/resume",
                 sender: tx,
             },
         );
@@ -1543,6 +1647,42 @@ impl AppServerManager {
             config,
             clients: Arc::new(Mutex::new(HashMap::new())),
             controller,
+        }
+    }
+
+    // Check the identities in one blocking task before the first session list
+    // can mistake an empty in-memory registry for an app-server exit. Do not
+    // open sockets or create clients for historical assignments here.
+    pub async fn existing_handoffs(
+        &self,
+        candidates: Vec<(String, AppServerProfile)>,
+    ) -> Result<Vec<(String, AppServerProfile)>> {
+        #[cfg(not(unix))]
+        {
+            let _ = candidates;
+            Ok(Vec::new())
+        }
+        #[cfg(unix)]
+        {
+            let config = self.config.clone();
+            tokio::task::spawn_blocking(move || {
+                candidates
+                    .into_iter()
+                    .filter(|(key, profile)| {
+                        let Some(paths) = handoff_paths(&config, key, profile) else {
+                            return false;
+                        };
+                        fs::read(&paths.meta_path)
+                            .ok()
+                            .and_then(|data| serde_json::from_slice::<HandoffMeta>(&data).ok())
+                            .is_some_and(|meta| {
+                                handoff_meta_matches(&config, &paths, key, profile, &meta)
+                            })
+                    })
+                    .collect()
+            })
+            .await
+            .context("failed to discover persistent app-servers")
         }
     }
 
@@ -3098,6 +3238,18 @@ async fn read_stdout(
     }
 }
 
+pub fn resumed_active_turn_id(response: &Value) -> Option<&str> {
+    let turn = response
+        .get("initialTurnsPage")?
+        .get("data")?
+        .as_array()?
+        .first()?;
+    if turn.get("status")?.as_str()? != "inProgress" {
+        return None;
+    }
+    turn.get("id")?.as_str().filter(|id| !id.is_empty())
+}
+
 async fn handle_incoming_message(
     inner: &Arc<AppServerClientInner>,
     generation: u64,
@@ -3109,7 +3261,17 @@ async fn handle_incoming_message(
         .store(unix_time_ms(), Ordering::Relaxed);
     match classify_incoming_message(line) {
         Ok(Some(IncomingMessage::Response { id, payload })) => {
-            if let Some(pending) = inner.pending.lock().await.remove(&id) {
+            let pending = inner.pending.lock().await.remove(&id);
+            if let Some(pending) = pending {
+                // Apply the snapshot in receive order. A following turn/completed
+                // must remove this id even if the request task has not woken up.
+                if pending.rejoining_thread
+                    && pending.generation == generation
+                    && let Ok(response) = &payload
+                    && let Some(id) = resumed_active_turn_id(response)
+                {
+                    inner.active_turn_ids.lock().await.insert(id.to_owned());
+                }
                 let _ = pending.sender.send(payload);
             }
         }
@@ -3731,7 +3893,39 @@ mod tests {
         first_manager.detach_all().await.unwrap();
 
         let second_manager = AppServerManager::new(config);
+        let candidates = vec![
+            (profile.id.clone(), profile.clone()),
+            ("missing".to_string(), profile.clone()),
+        ];
+        let found = second_manager.existing_handoffs(candidates).await.unwrap();
+        assert_eq!(found, vec![(profile.id.clone(), profile.clone())]);
+        let missing = second_manager
+            .get_or_create_with_key("missing".into(), profile.clone())
+            .await;
+        assert!(missing.attach_existing_handoff().await.is_err());
         let second_client = second_manager.get_or_create(profile).await;
+        let generation = second_client.attach_existing_handoff().await.unwrap();
+        assert_eq!(
+            generation,
+            second_client.attach_existing_handoff().await.unwrap()
+        );
+        assert!(
+            second_client
+                .request_on_handoff(generation + 1, "echo", json!({}))
+                .await
+                .is_err()
+        );
+        // The test daemon echoes params as its result.
+        let params = json!({"threadId":"thread-1","excludeTurns":true,
+            "initialTurnsPage":{"data":[{"id":"live","status":"inProgress"}]}});
+        assert_eq!(
+            second_client
+                .request_on_handoff(generation, "thread/resume", params.clone())
+                .await
+                .unwrap(),
+            params
+        );
+        assert!(second_client.has_active_turn_id("live").await);
         assert_eq!(
             second_client
                 .request("echo", json!({ "gateway": 2 }))
@@ -3743,7 +3937,7 @@ mod tests {
 
         assert!(
             accepted_connections.load(Ordering::SeqCst) >= 4,
-            "each gateway should probe and then attach to the persistent daemon"
+            "detached clients should reconnect to the persistent daemon"
         );
         let _ = shutdown_tx.send(());
         server.await.unwrap();

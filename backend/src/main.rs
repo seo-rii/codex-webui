@@ -332,6 +332,7 @@ async fn run_gateway(config: Arc<Config>) -> Result<()> {
             queue_drain_retries: Arc::new(Mutex::new(HashMap::new())),
             session_operation_locks: Arc::new(Mutex::new(HashMap::new())),
             session_app_server_assignments: Arc::new(Mutex::new(HashMap::new())),
+            restoring_handoffs: Arc::new(Mutex::new(HashSet::new())),
             session_assignment_epochs: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             pending_turn_starts: Arc::new(Mutex::new(HashSet::new())),
@@ -389,6 +390,13 @@ async fn run_gateway(config: Arc<Config>) -> Result<()> {
             }
         });
 
+        // Make surviving writers visible before lists or automations can
+        // interpret the empty registry as an app-server exit.
+        if config.app_server_handoff_enabled && cfg!(unix) {
+            if let Err(error) = restore_handoff_clients(&state).await {
+                warn!(%error, "failed to discover app-server handoffs");
+            }
+        }
         tokio::spawn(restore_automation_schedules(state.clone()));
         spawn_terminal_cleanup_loop(state.clone(), Duration::from_secs(60));
         state

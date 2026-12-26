@@ -224,7 +224,7 @@ async fn loaded_thread_ids_from_app_server(
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     if !state
         .app_servers
-        .profile_has_active_process(&resolved_profile_id)
+        .client_key_has_active_process(&resolved_profile_id, &resolved_profile_id)
         .await
     {
         return Some(HashSet::new());
@@ -669,10 +669,22 @@ pub(crate) async fn read_session_summary_ui_snapshot(
     .await?;
     let runtime_key_prefix = format!("profile::{resolved_profile_id}::session-runtime::");
     let now_ms = now_unix_ms();
-    let has_active_app_server_process = state
-        .app_servers
-        .profile_has_active_process(&resolved_profile_id)
-        .await;
+    // Discovery registers surviving writers before serving requests. Their
+    // sockets and live turn caches are then restored in the background.
+    // Never wait for a native thread/read in the list path to bridge this gap.
+    let restoring = state
+        .restoring_handoffs
+        .lock()
+        .await
+        .iter()
+        .filter(|key| key.split("::").next() == Some(resolved_profile_id.as_str()))
+        .cloned()
+        .collect::<HashSet<_>>();
+    let has_active_app_server_process = !restoring.is_empty()
+        || state
+            .app_servers
+            .profile_has_active_process(&resolved_profile_id)
+            .await;
     if !has_active_app_server_process {
         let has_cached_active_work = state
             .active_turns
@@ -799,6 +811,12 @@ pub(crate) async fn read_session_summary_ui_snapshot(
     for (runtime_key, session_id, has_cached_activity, observed_status_updated_at) in
         reconcile_candidates
     {
+        if !restoring.is_empty()
+            && restoring
+                .contains(&app_server_client_key_for_session(state, profile_id, &session_id).await)
+        {
+            continue;
+        }
         let observed_cached_turn_id = state.active_turns.lock().await.get(&runtime_key).cloned();
         let mut observed_client = None;
         if has_cached_activity {
@@ -926,9 +944,13 @@ pub(crate) async fn read_session_summary_ui_snapshot(
     );
 
     let (loaded_thread_ids_available, loaded_thread_ids) =
-        match loaded_thread_ids_from_app_server(state, profile_id).await {
-            Some(loaded_thread_ids) => (true, loaded_thread_ids),
-            None => (false, HashSet::new()),
+        if restoring.contains(&resolved_profile_id) {
+            (false, HashSet::new())
+        } else {
+            match loaded_thread_ids_from_app_server(state, profile_id).await {
+                Some(loaded_thread_ids) => (true, loaded_thread_ids),
+                None => (false, HashSet::new()),
+            }
         };
 
     with_ui_state_read(state, profile_id, |ui_state| {

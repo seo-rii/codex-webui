@@ -126,6 +126,207 @@ async fn write_app_server_assignments(
     Ok(())
 }
 
+pub(crate) async fn restore_handoff_clients(state: &AppState) -> Result<()> {
+    ensure_app_server_assignments_loaded(state).await;
+    let keys = {
+        let assignments = state.session_app_server_assignments.lock().await;
+        assignments.values().cloned().collect::<HashSet<_>>()
+    };
+    let candidates = {
+        let (_, profiles) = runtime_profiles_snapshot(&state.config);
+        keys.into_iter()
+            .chain(profiles.keys().cloned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|key| {
+                let id = key.split("::").next()?;
+                let profile = profiles.get(id)?;
+                let profile = AppServerProfile {
+                    id: id.to_owned(),
+                    codex_home: profile.codex_home.clone(),
+                };
+                Some((key, profile))
+            })
+            .collect()
+    };
+    let mut clients = Vec::new();
+    for (key, profile) in state.app_servers.existing_handoffs(candidates).await? {
+        let client = app_server_client_by_key(state, &profile.id, &key).await?;
+        clients.push((profile.id, key, client));
+    }
+    state
+        .restoring_handoffs
+        .lock()
+        .await
+        .extend(clients.iter().map(|(_, key, _)| key.clone()));
+    // Only local metadata discovery is on the startup path. Slow sockets
+    // should neither delay serving HTTP nor serialize unrelated sessions.
+    let state = state.clone();
+    tokio::spawn(async move {
+        futures_util::stream::iter(clients)
+            .for_each_concurrent(4, |(profile_id, key, client)| {
+                let state = state.clone();
+                async move {
+                    reconnect_handoff_client(state.clone(), profile_id, key.clone(), client).await;
+                    state.restoring_handoffs.lock().await.remove(&key);
+                }
+            })
+            .await;
+    });
+    Ok(())
+}
+
+pub(crate) async fn reconnect_handoff_client(
+    state: AppState,
+    profile_id: String,
+    key: String,
+    client: AppServerClient,
+) {
+    for delay in [0, 250, 1000, 3000] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if state
+            .app_servers
+            .client_instance_id(&profile_id, &key)
+            .await
+            != Some(client.instance_id())
+        {
+            return;
+        }
+        match rejoin_loaded_threads(&state, &profile_id, &key, &client).await {
+            Ok(()) => return,
+            Err(error) if delay == 3000 => {
+                warn!(profile_id, client_key = key, %error, "failed to rejoin persistent app-server")
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+async fn rejoin_loaded_threads(
+    state: &AppState,
+    profile_id: &str,
+    key: &str,
+    client: &AppServerClient,
+) -> Result<()> {
+    let generation = client.attach_existing_handoff().await?;
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let mut sessions = HashSet::new();
+    loop {
+        let page = client
+            .request_on_handoff(
+                generation,
+                "thread/loaded/list",
+                json!({"limit": 200, "cursor": cursor}),
+            )
+            .await?;
+        let ids = page["data"]
+            .as_array()
+            .context("invalid loaded thread list")?;
+        for id in ids.iter().filter_map(Value::as_str) {
+            if validate_session_id(id).is_ok() {
+                sessions.insert(id.to_string());
+            }
+        }
+        let Some(next) = page["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
+            break;
+        };
+        if !seen.insert(next.to_owned()) {
+            break;
+        }
+        cursor = Some(next.to_owned());
+    }
+    futures_util::stream::iter(sessions)
+        .for_each_concurrent(4, |id| async move {
+            let fence = capture_session_assignment_fence(state, profile_id, &id).await;
+            if fence.client_key != key {
+                return;
+            }
+            // A new WebSocket does not inherit native thread listeners. Rejoin
+            // only threads already in memory, without loading their items or
+            // starting a turn. Never replay a queue or a pending response here.
+            let params = json!({
+                "threadId": id, "excludeTurns": true,
+                "initialTurnsPage": {"limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}
+            });
+            let response = client
+                .request_on_handoff(generation, "thread/resume", params)
+                .await;
+            match response {
+                Ok(response) => {
+                    restore_rejoined_turn(
+                        state,
+                        profile_id,
+                        &id,
+                        &fence,
+                        client.instance_id(),
+                        &response,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    warn!(profile_id, session_id = id, %error, "failed to rejoin loaded thread")
+                }
+            }
+        })
+        .await;
+    Ok(())
+}
+
+async fn restore_rejoined_turn(
+    state: &AppState,
+    profile_id: &str,
+    id: &str,
+    fence: &SessionAssignmentFence,
+    instance: u64,
+    response: &Value,
+) {
+    let lock = session_operation_lock(state, profile_id, id).await;
+    let _guard = lock.lock().await;
+    if response["thread"]["id"].as_str() != Some(id)
+        || !session_assignment_fence_is_current(state, fence).await
+        || state
+            .app_servers
+            .client_instance_id(profile_id, &fence.client_key)
+            .await
+            != Some(instance)
+    {
+        return;
+    }
+    if let Some(turn_id) = backend::codex_app_server::resumed_active_turn_id(response)
+        && !terminal_turn_was_recent(state, &fence.runtime_key, turn_id).await
+        && !state
+            .pending_turn_starts
+            .lock()
+            .await
+            .contains(&fence.runtime_key)
+    {
+        let mut turns = state.active_turns.lock().await;
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            turns.entry(fence.runtime_key.clone())
+        {
+            slot.insert(turn_id.to_owned());
+            drop(turns);
+            set_runtime_session_status(state, profile_id, id, "running").await;
+        }
+    }
+    drop(_guard);
+    if session_relay_has_subscribers(state, &session_relay_key(profile_id, id)).await {
+        emit_session_notification(
+            state,
+            profile_id,
+            id,
+            json!({
+                "kind":"notification", "method":"codex-webui/sessionReconnected",
+                "params":{"threadId":id}
+            }),
+        )
+        .await;
+    }
+}
+
 pub(crate) async fn app_server_client(
     state: &AppState,
     profile_id: &str,
@@ -771,6 +972,91 @@ pub(crate) fn compare_versions(left: &(u64, u64, u64), right: &(u64, u64, u64)) 
 #[cfg(test)]
 mod assignment_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handoff_rejoin_restores_active_turn_and_resyncs_only_current_writer() {
+        let directory = std::env::temp_dir().join(format!("codex-rejoin-{}", Uuid::new_v4()));
+        let home = directory.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let state = crate::main_tests::test_state(directory.clone(), vec![directory.clone()], home);
+        let profile = "default";
+        let id = "thread-1";
+        let runtime_key = runtime_session_key(profile, id);
+        let key = "default::session::thread-1";
+        write_app_server_assignments(
+            &app_server_assignments_path(&state),
+            HashMap::from([(runtime_key.clone(), key.into())]),
+        )
+        .await
+        .unwrap();
+        let fence = capture_session_assignment_fence(&state, profile, id).await;
+        assert_eq!(fence.client_key, key);
+        state.restoring_handoffs.lock().await.insert(key.to_owned());
+        with_ui_state_write(&state, profile, |ui| {
+            ui["runtimeStatusByThreadId"][id] = json!({"status":"running", "updatedAt":1});
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let snapshot = read_session_summary_ui_snapshot(&state, profile)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.runtime_status_by_thread_id[id]["status"],
+            "running"
+        );
+        assert_eq!(state.app_servers.client_count().await, 0);
+        let client = app_server_client_for_session(&state, profile, id)
+            .await
+            .unwrap();
+        let (tx, mut rx, _invalidations) = WsOutbound::new(4);
+        let subscriptions = Arc::new(Mutex::new(HashMap::new()));
+        subscribe_session(
+            state.clone(),
+            tx,
+            subscriptions,
+            profile.into(),
+            id.into(),
+            UserRole::Admin,
+            false,
+        )
+        .await
+        .unwrap();
+        let response = json!({
+            "thread":{"id":id, "turns":[]},
+            "initialTurnsPage":{"data":[{"id":"live", "status":"inProgress", "items":[]}]}
+        });
+        restore_rejoined_turn(&state, profile, id, &fence, client.instance_id(), &response).await;
+        assert_eq!(state.active_turns.lock().await[&runtime_key], "live");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap(),
+            Some(ServerEnvelope::Event { event, .. }) if event["method"] == "codex-webui/sessionReconnected"
+        ));
+
+        state.active_turns.lock().await.remove(&runtime_key);
+        state
+            .session_assignment_epochs
+            .lock()
+            .await
+            .insert(runtime_key.clone(), fence.epoch + 1);
+        restore_rejoined_turn(&state, profile, id, &fence, client.instance_id(), &response).await;
+        assert!(
+            state.active_turns.lock().await.is_empty(),
+            "stale rejoin after reassignment"
+        );
+        let fence = capture_session_assignment_fence(&state, profile, id).await;
+        state
+            .active_turns
+            .lock()
+            .await
+            .insert(runtime_key.clone(), "newer".into());
+        restore_rejoined_turn(&state, profile, id, &fence, client.instance_id(), &response).await;
+        assert_eq!(state.active_turns.lock().await[&runtime_key], "newer");
+        flush_pending_ui_state_writes(&state).await;
+        let _ = tokio::fs::remove_dir_all(directory).await;
+    }
 
     #[tokio::test]
     async fn dedicated_session_client_key_survives_assignment_store_restart() {

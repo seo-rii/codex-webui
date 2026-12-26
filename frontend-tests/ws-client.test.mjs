@@ -486,3 +486,25 @@ test("reconnecting drops unsent subscription changes for sessions no longer sele
   await settle();
   assert.equal(requests(next, "session/subscribe", "active").length, 1);
 });
+
+test("an upstream handoff refreshes the watched thread without dropping other in-flight requests", async () => {
+  const client = createClient();
+  const reasons = [];
+  client.onResyncRequired((reason) => reasons.push(reason));
+  client.subscribeSession("watched", () => {});
+  const socket = MockWebSocket.instances.at(-1);
+  socket.open();
+  socket.respond(requests(socket, "session/subscribe", "watched")[0]);
+  const other = client.request("turn/send", { sessionId: "other" });
+  for (const sessionId of ["unwatched", "watched"]) {
+    socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
+      kind: "event", sessionId,
+      event: { kind: "notification", method: "codex-webui/sessionReconnected", params: { threadId: sessionId } }
+    }) }));
+  }
+  await settle();
+  assert.deepEqual(reasons, ["sessionReconnected"]);
+  assert.equal(socket.readyState, WebSocket.OPEN);
+  socket.respond(requests(socket, "turn/send", "other")[0]);
+  assert.deepEqual(await other, {});
+});

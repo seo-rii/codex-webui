@@ -2426,6 +2426,19 @@ pub(crate) fn register_runtime_profile_monitor(
             {
                 break;
             }
+            if notification.method == "codex-webui/app-server/disconnected" {
+                if let Ok(client) = app_server_client_by_key(state, profile_id, client_key).await
+                    && client.instance_id() == client_instance_id
+                {
+                    tokio::spawn(reconnect_handoff_client(
+                        state.clone(),
+                        profile_id.to_owned(),
+                        client_key.to_owned(),
+                        client,
+                    ));
+                }
+                continue;
+            }
             if notification.method == "codex-webui/app-server/exited" {
                 let affected_session_ids = clear_runtime_activity_after_app_server_client_exit(
                     &notification_state,

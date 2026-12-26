@@ -3377,22 +3377,22 @@ async fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn classify_incoming_message(line: &str) -> Result<Option<IncomingMessage>> {
     let payload: Value = serde_json::from_str(line).context("invalid json-rpc payload")?;
-    let Some(object) = payload.as_object() else {
+    let Value::Object(mut object) = payload else {
         return Ok(None);
     };
 
-    if let Some(method) = object.get("method").and_then(Value::as_str) {
-        let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
-        if let Some(id) = object.get("id").cloned() {
+    if let Some(Value::String(method)) = object.remove("method") {
+        let params = object.remove("params").unwrap_or_else(|| json!({}));
+        if let Some(id) = object.remove("id") {
             return Ok(Some(IncomingMessage::Request(AppServerRequest {
                 id,
-                method: method.to_string(),
+                method,
                 params,
             })));
         }
 
         return Ok(Some(IncomingMessage::Notification(AppServerNotification {
-            method: method.to_string(),
+            method,
             params,
         })));
     }
@@ -3401,10 +3401,10 @@ fn classify_incoming_message(line: &str) -> Result<Option<IncomingMessage>> {
         return Ok(None);
     };
 
-    if let Some(result) = object.get("result") {
+    if let Some(result) = object.remove("result") {
         return Ok(Some(IncomingMessage::Response {
             id,
-            payload: Ok(result.clone()),
+            payload: Ok(result),
         }));
     }
 

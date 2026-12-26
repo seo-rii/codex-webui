@@ -58,7 +58,7 @@ pub(crate) enum CachedResponseLookup {
 }
 
 pub(crate) enum InflightRequestRegistration {
-    Started(Instant),
+    Started(Arc<()>),
     Cached(ServerEnvelope),
     CacheConflict,
     Joined,
@@ -122,8 +122,10 @@ pub(crate) async fn register_inflight_request(
         CachedResponseLookup::Conflict => return InflightRequestRegistration::CacheConflict,
         CachedResponseLookup::Miss => {}
     }
+    // A slow handler can outlive the TTL. Only expire abandoned registrations,
+    // or a second session could drop the reply and let a retry run twice.
     inflight.retain(|_, request| {
-        !request.waiters.is_empty() && request.created_at.elapsed() < INFLIGHT_REQUEST_TTL
+        request.owner.strong_count() > 0 || request.created_at.elapsed() < INFLIGHT_REQUEST_TTL
     });
 
     if let Some(request) = inflight.get_mut(request_id) {
@@ -141,23 +143,24 @@ pub(crate) async fn register_inflight_request(
         return InflightRequestRegistration::Full;
     }
 
-    let created_at = Instant::now();
+    let owner = Arc::new(());
     inflight.insert(
         request_id.to_string(),
         InflightRequest {
-            created_at,
+            owner: Arc::downgrade(&owner),
+            created_at: Instant::now(),
             method: method.to_string(),
             params_hash: params_hash.to_string(),
             waiters: vec![out_tx.clone()],
         },
     );
-    InflightRequestRegistration::Started(created_at)
+    InflightRequestRegistration::Started(owner)
 }
 
 pub(crate) async fn resolve_inflight_request(
     state: &AppState,
     request_id: &str,
-    started_at: Instant,
+    owner: Arc<()>,
     message: ServerEnvelope,
     cache_response: bool,
 ) {
@@ -169,10 +172,10 @@ pub(crate) async fn resolve_inflight_request(
     };
     let waiters = {
         let mut inflight = state.inflight_requests.lock().await;
-        // An expired request can finish after this ID has already been reused.
+        // Only the handler that registered this instance may finish it.
         if inflight
             .get(request_id)
-            .is_none_or(|entry| entry.created_at != started_at)
+            .is_none_or(|entry| !entry.owner.ptr_eq(&Arc::downgrade(&owner)))
         {
             return;
         }

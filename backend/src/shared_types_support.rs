@@ -185,6 +185,7 @@ pub(crate) struct CachedResponse {
 }
 
 pub(crate) struct InflightRequest {
+    pub(crate) owner: std::sync::Weak<()>,
     pub(crate) created_at: Instant,
     pub(crate) method: String,
     pub(crate) params_hash: String,

@@ -101,6 +101,54 @@ async fn websocket_replay_joins_or_replays_completion_without_dispatching_twice(
 }
 
 #[tokio::test]
+async fn websocket_replay_keeps_a_slow_owner_when_other_sessions_register() {
+    let state = websocket_replay_state();
+    let (first, mut first_rx, _) = WsOutbound::new(1);
+    let (retry, mut retry_rx, _) = WsOutbound::new(1);
+    let InflightRequestRegistration::Started(owner) =
+        register_inflight_request(&state, "request", "turn/send", "params", &first).await
+    else {
+        panic!("expected to own the request")
+    };
+    state
+        .inflight_requests
+        .lock()
+        .await
+        .get_mut("request")
+        .unwrap()
+        .created_at = Instant::now() - INFLIGHT_REQUEST_TTL;
+
+    // Another session's request runs cache cleanup before the slow turn returns.
+    let (other, _other_rx, _) = WsOutbound::new(1);
+    assert!(matches!(
+        register_inflight_request(&state, "other", "session/get", "other", &other).await,
+        InflightRequestRegistration::Started(_)
+    ));
+    assert!(matches!(
+        register_inflight_request(&state, "request", "turn/send", "params", &retry).await,
+        InflightRequestRegistration::Joined
+    ));
+    resolve_inflight_request(
+        &state,
+        "request",
+        owner,
+        websocket_replay_response("started".into()),
+        true,
+    )
+    .await;
+    for reply in [first_rx.try_recv().unwrap(), retry_rx.try_recv().unwrap()] {
+        assert!(matches!(
+            reply,
+            ServerEnvelope::Response { ok: true, result: Some(Value::String(body)), .. } if body == "started"
+        ));
+    }
+    assert!(matches!(
+        register_inflight_request(&state, "request", "turn/send", "params", &retry).await,
+        InflightRequestRegistration::Cached(_)
+    ));
+}
+
+#[tokio::test]
 async fn websocket_replay_late_completion_cannot_resolve_a_reused_id_or_cache_a_limit_error() {
     let state = websocket_replay_state();
     let (tx, mut rx, _) = WsOutbound::new(2);
@@ -124,7 +172,7 @@ async fn websocket_replay_late_completion_cannot_resolve_a_reused_id_or_cache_a_
     resolve_inflight_request(
         &state,
         "request",
-        expired,
+        Arc::new(()),
         websocket_replay_response("old".into()),
         true,
     )

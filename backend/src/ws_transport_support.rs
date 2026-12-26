@@ -437,9 +437,7 @@ async fn handle_ws_message(
                 match register_inflight_request(state, &request_key, &method, &params_hash, out_tx)
                     .await
                 {
-                    InflightRequestRegistration::Started(started_at) => {
-                        Some((request_key, started_at))
-                    }
+                    InflightRequestRegistration::Started(owner) => Some((request_key, owner)),
                     InflightRequestRegistration::Joined => return Ok(()),
                     InflightRequestRegistration::Cached(cached) => {
                         let _ = queue_ws_envelope(out_tx, cached, "cached-response");
@@ -506,8 +504,8 @@ async fn handle_ws_message(
                         "Too many concurrent websocket requests for this profile.".to_string(),
                     ),
                 };
-                if let Some((request_key, started_at)) = replay {
-                    resolve_inflight_request(state, &request_key, started_at, message, false).await;
+                if let Some((request_key, owner)) = replay {
+                    resolve_inflight_request(state, &request_key, owner, message, false).await;
                 } else {
                     let _ = queue_ws_envelope(out_tx, message, "profile-concurrency-limit");
                 }
@@ -622,8 +620,8 @@ async fn handle_ws_message(
                 });
             }
 
-            if let Some((request_key, started_at)) = replay {
-                resolve_inflight_request(state, &request_key, started_at, message, true).await;
+            if let Some((request_key, owner)) = replay {
+                resolve_inflight_request(state, &request_key, owner, message, true).await;
             } else {
                 let _ = queue_ws_envelope(out_tx, message, "response");
             }

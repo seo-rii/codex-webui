@@ -4241,6 +4241,18 @@ async fn send_after_interrupt_waits_for_the_writer_to_become_idle() {
     fs::remove_dir_all(sandbox).unwrap();
 }
 
+async fn session_detail_read_methods(client: &AppServerClient) -> Vec<String> {
+    let log = client.request("debug/requestLog", json!({})).await.unwrap();
+    log["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|method| matches!(*method, "thread/turns/list" | "thread/read"))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_detail_and_turn_search_payloads_use_rust_thread_reads() {
     let sandbox = unique_test_dir("session-detail-rust");
@@ -4325,6 +4337,8 @@ async fn session_detail_and_turn_search_payloads_use_rust_thread_reads() {
     let detail = session_detail_payload(&state, "default", "thread-1", 1)
         .await
         .unwrap();
+    let client = app_server_client(&state, "default").await.unwrap();
+    assert_eq!(session_detail_read_methods(&client).await, ["thread/read"]);
     assert_eq!(
         detail
             .get("thread")
@@ -5972,13 +5986,26 @@ async fn fresh_detail_recovers_async_questions_when_the_rollout_lags() {
         assert_eq!(detail["hydration"]["loadedTurns"], 1);
         assert_eq!(detail["hydration"]["remainingTurns"], 1, "{suffix}");
     }
-    for (target, count) in [("thread/turns/list", 2), ("thread/read", 1)] {
-        let seen = client
-            .request("debug/requestCount", json!({"target":target}))
-            .await
-            .unwrap();
-        assert_eq!(seen["count"], count, "{target}");
-    }
+    assert_eq!(
+        session_detail_read_methods(&client).await,
+        ["thread/turns/list"; 3]
+    );
+
+    // An older server must still supply the missing dialogue through thread/read.
+    client
+        .request(
+            "debug/setError",
+            json!({"method":"thread/turns/list", "message":"method not found"}),
+        )
+        .await
+        .unwrap();
+    let detail = session_detail_payload(&state, "default", &session_id("812"), 1)
+        .await
+        .unwrap();
+    assert_eq!(detail["activeTurnId"], "live");
+    let items = &detail["thread"]["turns"][0]["items"];
+    assert_eq!(items[1]["questions"][0]["title"], "Title?");
+    assert_eq!(items[2]["content"][0]["text"], answer);
     let _ = fs::remove_dir_all(sandbox);
 }
 
@@ -6005,7 +6032,8 @@ async fn final_reply_is_retained_when_native_read_settles_an_active_rollout() {
         None,
     );
     let state = test_state_with_fake_app_server(workspace.clone(), vec![workspace], codex_home);
-    app_server_client(&state, "default").await.unwrap().request(
+    let client = app_server_client(&state, "default").await.unwrap();
+    client.request(
         "thread/seed",
         json!({"thread":{"id":session,"status":"idle","turns":[
             {"id":"t","status":"completed","items":[
@@ -6019,6 +6047,11 @@ async fn final_reply_is_retained_when_native_read_settles_an_active_rollout() {
     let detail = session_detail_payload(&state, "default", session, 1)
         .await
         .unwrap();
+    // The latest turn belongs to a different request. Recover the earlier reply.
+    assert_eq!(
+        session_detail_read_methods(&client).await,
+        ["thread/turns/list", "thread/read"]
+    );
     let turn = &detail["thread"]["turns"][0];
     assert_eq!(turn["status"], "completed");
     assert_eq!(turn["items"][0]["text"], "question");

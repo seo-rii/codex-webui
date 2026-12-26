@@ -3143,10 +3143,9 @@ fn take_thread_turns(thread: &mut Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-// A newly attached browser may have missed turn/started. When the runtime
-// knows the turn but the rollout doesn't, read one turn without asking Codex
-// for the whole thread. Older servers can keep returning the local window.
-async fn read_missing_active_turn(
+// A page of one can confirm the expected live turn, but can't prove that
+// a missing or different turn has completed.
+async fn read_matching_active_turn(
     state: &AppState,
     profile_id: &str,
     session_id: &str,
@@ -3173,6 +3172,32 @@ async fn read_missing_active_turn(
     let turn = response.get_mut("data")?.as_array_mut()?.pop()?;
     (turn["id"] == expected && turn["status"] == "inProgress" && turn["items"].is_array())
         .then_some(turn)
+}
+
+async fn read_thread_for_detail_reconciliation(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    deadline: tokio::time::Instant,
+) -> Option<Value> {
+    tokio::time::timeout_at(deadline, async {
+        let client = app_server_client_for_session(state, profile_id, session_id)
+            .await
+            .ok()?;
+        let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+        let mut response = client
+            .request_with_timeout(
+                "thread/read",
+                json!({ "threadId": session_id, "includeTurns": true }),
+                remaining,
+                false,
+            )
+            .await
+            .ok()?;
+        response.get_mut("thread").map(Value::take)
+    })
+    .await
+    .ok()?
 }
 
 fn question_reply_text(item: &Value) -> Option<std::borrow::Cow<'_, str>> {
@@ -3281,6 +3306,8 @@ pub(crate) async fn session_detail_payload(
     session_id: &str,
     limit: u64,
 ) -> ApiResult<Value> {
+    let reconcile_timeout = Duration::from_millis(SESSION_DETAIL_ACTIVE_RECONCILE_TIMEOUT_MS);
+    let mut turns_from_app_server = false;
     let (
         thread,
         mut visible_turns,
@@ -3302,51 +3329,28 @@ pub(crate) async fn session_detail_payload(
                 && turn_window
                     .modified_at_ms
                     .is_some_and(|modified_at| metadata_updated_at > modified_at);
-            if terminal_metadata_is_newer_than_rollout {
-                if let Ok(Some(mut response)) = tokio::time::timeout(
-                    Duration::from_millis(SESSION_DETAIL_ACTIVE_RECONCILE_TIMEOUT_MS),
-                    async {
-                        let Ok(client) =
-                            app_server_client_for_session(state, profile_id, session_id).await
-                        else {
-                            return None;
-                        };
-                        client
-                            .request_with_timeout(
-                                "thread/read",
-                                json!({
-                                    "threadId": session_id,
-                                    "includeTurns": true
-                                }),
-                                Duration::from_millis(SESSION_DETAIL_ACTIVE_RECONCILE_TIMEOUT_MS),
-                                false,
-                            )
-                            .await
-                            .ok()
-                    },
+            if terminal_metadata_is_newer_than_rollout
+                && let Some(mut authoritative_thread) = read_thread_for_detail_reconciliation(
+                    state,
+                    profile_id,
+                    session_id,
+                    tokio::time::Instant::now() + reconcile_timeout,
                 )
                 .await
-                {
-                    if let Some(mut authoritative_thread) =
-                        response.get_mut("thread").map(Value::take)
-                    {
-                        let mut authoritative_turns = take_thread_turns(&mut authoritative_thread);
-                        if !authoritative_turns.is_empty() {
-                            let window_size = limit.clamp(1, 200) as usize;
-                            let loaded_start =
-                                authoritative_turns.len().saturating_sub(window_size);
-                            turn_window.known_total_turns = Some(authoritative_turns.len());
-                            turn_window.turns = authoritative_turns.split_off(loaded_start);
-                            turn_window.loaded_start = loaded_start;
-                            turn_window.truncated = false;
-                            if let Some(token_usage) =
-                                authoritative_thread.get("tokenUsage").cloned()
-                            {
-                                turn_window.token_usage = token_usage;
-                            }
-                            thread = authoritative_thread;
-                        }
+            {
+                let mut authoritative_turns = take_thread_turns(&mut authoritative_thread);
+                if !authoritative_turns.is_empty() {
+                    turns_from_app_server = true;
+                    let window_size = limit.clamp(1, 200) as usize;
+                    let loaded_start = authoritative_turns.len().saturating_sub(window_size);
+                    turn_window.known_total_turns = Some(authoritative_turns.len());
+                    turn_window.turns = authoritative_turns.split_off(loaded_start);
+                    turn_window.loaded_start = loaded_start;
+                    turn_window.truncated = false;
+                    if let Some(token_usage) = authoritative_thread.get("tokenUsage").cloned() {
+                        turn_window.token_usage = token_usage;
                     }
+                    thread = authoritative_thread;
                 }
             }
             if !turn_window.token_usage.is_null() {
@@ -3397,6 +3401,7 @@ pub(crate) async fn session_detail_payload(
         }
         None => match read_thread_payload(state, profile_id, session_id, true).await {
             Ok(mut thread) => {
+                turns_from_app_server = true;
                 let mut turns = take_thread_turns(&mut thread);
                 let total_turns = turns.len();
                 let window_size = limit.clamp(1, 200) as usize;
@@ -3512,26 +3517,23 @@ pub(crate) async fn session_detail_payload(
         .clone()
         .filter(|status| !is_live_thread_status(status) && status != "starting");
 
-    if (raw_active_turn_id_from_payload.is_some() || stale_starting_runtime_status)
-        && terminal_runtime_status.is_none()
+    let should_reconcile = terminal_runtime_status.is_none()
+        && match raw_active_turn_id_from_payload {
+            Some(_) => !turns_from_app_server,
+            None => stale_starting_runtime_status,
+        };
+    // Share the existing deadline with the full read on older servers or when
+    // the latest turn cannot confirm the local state.
+    let deadline = tokio::time::Instant::now() + reconcile_timeout;
+    if should_reconcile
+        && let Some(id) = raw_active_turn_id_from_payload.as_deref()
+        && let Some(native) = read_matching_active_turn(state, profile_id, session_id, id).await
+        && let Some(local) = visible_turns.iter_mut().rev().find(|turn| turn["id"] == id)
     {
+        restore_native_dialogue(local, &native);
+    } else if should_reconcile {
         let app_server_thread =
-            match app_server_client_for_session(state, profile_id, session_id).await {
-                Ok(client) => client
-                    .request_with_timeout(
-                        "thread/read",
-                        json!({
-                            "threadId": session_id,
-                            "includeTurns": true
-                        }),
-                        Duration::from_millis(SESSION_DETAIL_ACTIVE_RECONCILE_TIMEOUT_MS),
-                        false,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|mut response| response.get_mut("thread").map(Value::take)),
-                Err(_) => None,
-            };
+            read_thread_for_detail_reconciliation(state, profile_id, session_id, deadline).await;
         let app_server_status = app_server_thread
             .as_ref()
             .and_then(|thread| normalized_thread_status(thread.get("status")));
@@ -3624,7 +3626,7 @@ pub(crate) async fn session_detail_payload(
         let expected = state.active_turns.lock().await.get(&runtime_key).cloned();
         if let Some(id) = expected.as_deref()
             && !visible_turns.iter().any(|turn| turn["id"] == id)
-            && let Some(turn) = read_missing_active_turn(state, profile_id, session_id, id).await
+            && let Some(turn) = read_matching_active_turn(state, profile_id, session_id, id).await
             && state
                 .active_turns
                 .lock()

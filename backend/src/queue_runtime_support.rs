@@ -1,6 +1,9 @@
 use super::*;
 
 const QUEUE_DRAIN_RETRY_DELAYS_MS: [u64; 6] = [250, 750, 1_500, 3_000, 5_000, 10_000];
+// Keep the first probe short. Under load even idle sessions can consistently take
+// longer than 500 ms to read, especially behind a previous timed-out request.
+const QUEUE_ACTIVITY_PROBE_TIMEOUTS_MS: [u64; 3] = [500, 2_000, 5_000];
 const QUEUE_ACTIVE_STATUS_FRESH_MS: u64 = 30_000;
 const QUEUE_CACHED_ACTIVE_PROBE_GRACE_MS: u64 = 5_000;
 
@@ -348,13 +351,34 @@ pub(crate) async fn dispatch_queue_item(
     mode: &str,
     expected_turn_id: Option<&str>,
 ) -> ApiResult<()> {
+    dispatch_queue_item_with_attempt(
+        state,
+        profile_id,
+        session_id,
+        queued_item,
+        mode,
+        expected_turn_id,
+        0,
+    )
+    .await
+}
+
+async fn dispatch_queue_item_with_attempt(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &str,
+    queued_item: &Value,
+    mode: &str,
+    expected_turn_id: Option<&str>,
+    attempt: usize,
+) -> ApiResult<()> {
     let queue_id = queued_item
         .get("id")
         .and_then(Value::as_str)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "QUEUE_ITEM_NOT_FOUND"))?;
     if mode == "message"
         && queued_item.get("waitingForWriter").and_then(Value::as_bool) == Some(true)
-        && session_turn_activity(state, profile_id, session_id, true).await
+        && session_turn_activity(state, profile_id, session_id, true, attempt).await
             != SessionTurnActivity::Idle
     {
         return Err(api_error(StatusCode::CONFLICT, json!({
@@ -430,6 +454,7 @@ async fn session_turn_activity(
     profile_id: &str,
     session_id: &str,
     require_idle_writer: bool,
+    attempt: usize,
 ) -> SessionTurnActivity {
     let resolved_profile_id = resolve_runtime_profile_entry(&state.config, profile_id).0;
     let runtime_key = runtime_session_key(&resolved_profile_id, session_id);
@@ -471,6 +496,8 @@ async fn session_turn_activity(
         Err(_) => return SessionTurnActivity::Unknown,
     };
     let include_turns = !require_idle_writer && cached_active_turn_id.is_some();
+    let timeout_ms =
+        QUEUE_ACTIVITY_PROBE_TIMEOUTS_MS[attempt.min(QUEUE_ACTIVITY_PROBE_TIMEOUTS_MS.len() - 1)];
     let response = match client
         .request_with_timeout(
             "thread/read",
@@ -478,7 +505,7 @@ async fn session_turn_activity(
                 "threadId": session_id,
                 "includeTurns": include_turns
             }),
-            Duration::from_millis(500),
+            Duration::from_millis(timeout_ms),
             false,
         )
         .await
@@ -629,11 +656,11 @@ async fn maybe_drain_queue_with_attempt(
             return;
         }
         // A rejected writer needs a verified idle owner even on manual dispatch.
-        // dispatch_queue_item performs that check without the stale-status fallback below.
+        // The dispatch path performs that check without the stale-status fallback below.
         let activity = if queued_item["waitingForWriter"].as_bool() == Some(true) {
             None
         } else {
-            Some(session_turn_activity(state, profile_id, session_id, false).await)
+            Some(session_turn_activity(state, profile_id, session_id, false, attempt).await)
         };
         match activity {
             Some(SessionTurnActivity::Active) => {
@@ -715,7 +742,16 @@ async fn maybe_drain_queue_with_attempt(
             .unwrap_or_default()
             .to_string();
 
-        match dispatch_queue_item(state, profile_id, session_id, queued_item, "message", None).await
+        match dispatch_queue_item_with_attempt(
+            state,
+            profile_id,
+            session_id,
+            queued_item,
+            "message",
+            None,
+            attempt,
+        )
+        .await
         {
             Ok(()) => {
                 match remove_session_queue_item_after_dispatch(

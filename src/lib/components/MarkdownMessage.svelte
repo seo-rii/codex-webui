@@ -168,6 +168,30 @@
     margin-bottom: 0;
   }
 
+  .markdown-body :global(details) {
+    min-width: 0;
+    margin: 0.75rem 0;
+    padding: 0.55rem 0.9rem;
+    border: 1px solid var(--markdown-code-block-border, rgb(229 231 235));
+    border-radius: 0.75rem;
+  }
+
+  .markdown-body :global(details > summary) {
+    cursor: pointer;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .markdown-body :global(details > summary::marker) {
+    color: var(--markdown-code-block-header-fg, rgb(107 114 128));
+  }
+
+  .markdown-body :global(details[open] > summary) {
+    margin-bottom: 0.65rem;
+    padding-bottom: 0.55rem;
+    border-bottom: 1px solid var(--markdown-code-block-border, rgb(229 231 235));
+  }
+
   .markdown-body :global(.markdown-file-link) {
     display: inline-flex;
     max-width: 100%;

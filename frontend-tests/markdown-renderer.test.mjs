@@ -115,6 +115,65 @@ test("escapes raw html and blocks unsafe links", () => {
   assert.match(html, /&lt;script&gt;/u);
 });
 
+test("disclosures render inline summaries and Markdown bodies with document references", () => {
+  const html = renderMarkdown([
+    "Before",
+    "<details open>",
+    "<summary>**Notes** and `code`</summary>",
+    "",
+    "- Read [this][doc]",
+    "- *Then* check",
+    "",
+    "~~~mermaid",
+    "flowchart LR",
+    "A --> B",
+    "~~~",
+    "</details>",
+    "After",
+    "",
+    "[doc]: ./README.md"
+  ].join("\n"), "Copy");
+  assert.match(html, /<p>Before<\/p>\s*<details open><summary><strong>Notes<\/strong> and <code>code<\/code><\/summary>/u);
+  assert.match(html, /<li>Read <a href="\.\/README\.md"/u);
+  assert.match(html, /<li><em>Then<\/em> check<\/li>/u);
+  assert.match(html, /language-mermaid">flowchart LR\nA --&gt; B<\/code>/u);
+  assert.match(html, /<\/details>\s*<p>After<\/p>/u);
+});
+
+test("compact and nested disclosures keep literal closing tags in code fences", () => {
+  const source = [
+    "<details><summary>Outer</summary>",
+    "<detail><summary>Inner</summary>**Body**</detail>",
+    "",
+    "```html",
+    "</details>",
+    "```",
+    "</details>"
+  ].join("\n");
+  const html = renderMarkdown(source, "Copy");
+  assert.match(html, /<details><summary>Outer<\/summary>\s*<details><summary>Inner<\/summary><p><strong>Body<\/strong><\/p>\s*<\/details>/u);
+  assert.match(html, /language-html">&lt;\/details&gt;<\/code>/u);
+  assert.equal(html.match(/<\/details>/gu)?.length, 2);
+  const literal = renderMarkdown("~~~html\n" + source + "\n~~~", "Copy");
+  assert.doesNotMatch(literal, /<details|<summary/u);
+});
+
+test("indented code and quotes cannot close a disclosure early", () => {
+  const html = renderMarkdown("<details>\n    </details>\n\n> </details>\n\nTail\n</details>", "Copy");
+  assert.equal(html.match(/&lt;\/details&gt;/gu)?.length, 2);
+  assert.match(html, /<p>Tail<\/p>\s*<\/details>\s*$/u);
+});
+
+test("only complete disclosures produce HTML and raw tags and attributes stay inert", () => {
+  const partial = "<details><summary><img src=x onerror=alert(1)></summary>\n[bad](javascript:alert(1))";
+  assert.doesNotMatch(renderMarkdown(partial, "Copy"), /<details|<summary|<img/u);
+  const html = renderMarkdown(partial + "\n</details>", "Copy");
+  assert.match(html, /<details><summary>.*&lt;img/u);
+  assert.doesNotMatch(html, /<img|href="javascript:/u);
+  const attrs = renderMarkdown('<details ontoggle="alert(1)"><summary style="color:red">Title</summary>Text</details>', "Copy");
+  assert.doesNotMatch(attrs, /<(?:details|summary)[^>]*(?:ontoggle|style)/u);
+});
+
 test("late reference definitions update earlier paragraphs, table cells and list items together", () => {
   const body = [
     "See [the guide][doc].",

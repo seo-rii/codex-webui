@@ -1,4 +1,4 @@
-import { Marked, Renderer } from "marked";
+import { Lexer, Marked, Renderer } from "marked";
 
 const copyLabelMarker = "__CODEX_WEBUI_COPY_CODE_LABEL__";
 const markdownAllowedTags = new Set([
@@ -7,6 +7,7 @@ const markdownAllowedTags = new Set([
   "br",
   "button",
   "code",
+  "details",
   "div",
   "em",
   "h1",
@@ -22,6 +23,7 @@ const markdownAllowedTags = new Set([
   "pre",
   "span",
   "strong",
+  "summary",
   "svg",
   "table",
   "tbody",
@@ -35,6 +37,7 @@ const markdownGlobalAttributes = new Set(["aria-hidden", "aria-label", "class", 
 const markdownTagAttributes = new Map([
   ["a", new Set(["href", "rel", "target"])],
   ["button", new Set(["data-copy-code", "data-copy-label", "type"])],
+  ["details", new Set(["open"])],
   ["img", new Set(["alt", "loading", "src"])],
   ["path", new Set(["d", "stroke-linecap", "stroke-linejoin", "stroke-width"])],
   ["span", new Set(["data-copy-code-label"])],
@@ -148,10 +151,63 @@ renderer.image = function ({ href, title, text: altText }) {
   return `<div class="my-4 overflow-hidden rounded-xl border border-gray-200 shadow-sm"><img alt="${escapeHtml(altText || "")}" class="w-full h-auto block" loading="lazy" src="${escapeHtml(safe)}"${titleAttr} /></div>`;
 };
 
+// Keep a disclosure in one rendered block, even when its body contains blank
+// lines. Leave incomplete markup to the normal escaped HTML renderer.
+function disclosureBounds(src: string) {
+  const opening = /^ {0,3}<(details?)(?:[ \t]+(open)(?:=(?:"(?:open)?"|'(?:open)?'|open))?)?[ \t]*>/iu.exec(src);
+  if (!opening) return;
+
+  const tags = [opening[1].toLowerCase()];
+  const boundary = /^ {0,3}(?:`{3,}|~{3,}|<(details?)(?=[ \t>]))|<\/(details?)[ \t]*>(?=[ \t]*$)/gimu;
+  boundary.lastIndex = opening[0].length;
+  for (let hit; (hit = boundary.exec(src));) {
+    if (hit[1]) {
+      // Bound both recursion and rescanning of deeply nested input.
+      if (tags.length >= 16) return;
+      tags.push(hit[1].toLowerCase());
+    } else if (hit[2]) {
+      // A quoted or indented example can contain its own closing tag.
+      const prefix = src.slice(src.lastIndexOf("\n", hit.index - 1) + 1, hit.index);
+      if (/^ {0,3}[>\t]|^ {4}/u.test(prefix)) continue;
+      if (tags.pop() !== hit[2].toLowerCase()) return;
+      if (!tags.length) {
+        return {
+          raw: src.slice(0, boundary.lastIndex),
+          open: Boolean(opening[2]),
+          body: src.slice(opening[0].length, hit.index)
+        };
+      }
+    } else {
+      const fence = Lexer.rules.block.gfm.fences.exec(src.slice(hit.index));
+      if (fence) boundary.lastIndex = hit.index + fence[0].length;
+    }
+  }
+}
+
 const marked = new Marked({
   breaks: true,
   gfm: true,
-  renderer
+  renderer,
+  extensions: [{
+    name: "details",
+    level: "block",
+    tokenizer(src) {
+      const block = disclosureBounds(src);
+      if (!block) return;
+      const summary = /^\s*<summary[ \t]*>([\s\S]*?)<\/summary[ \t]*>/iu.exec(block.body);
+      return {
+        type: "details",
+        raw: block.raw,
+        open: block.open,
+        summary: summary && this.lexer.inline(summary[1].trim()),
+        tokens: this.lexer.blockTokens(block.body.slice(summary?.[0].length ?? 0))
+      };
+    },
+    renderer(token) {
+      const summary = token.summary ? `<summary>${this.parser.parseInline(token.summary)}</summary>` : "";
+      return `<details${token.open ? " open" : ""}>${summary}${this.parser.parse(token.tokens ?? [])}</details>\n`;
+    }
+  }]
 });
 
 function sanitizeRenderedMarkdown(parsed: string) {

@@ -141,6 +141,91 @@ async fn fork_session_payload_uses_app_server_fork_and_rollback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_session_payload_handles_empty_history_without_rollback() {
+    let sandbox = unique_test_dir("session-fork-empty");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state =
+        test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], codex_home);
+    let client = app_server_client(&state, "default").await.unwrap();
+    client
+        .request(
+            "thread/seed",
+            json!({"thread": {"id": "empty", "cwd": workspace, "turns": []}}),
+        )
+        .await
+        .unwrap();
+    let error = fork_session_payload(&state, "default", "empty", "fork", None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, "There is no message to fork yet.");
+
+    let fork = fork_session_payload(&state, "default", "empty", "fork", None, Some("Start here"))
+        .await
+        .unwrap();
+    assert_eq!(fork["session"]["name"], "Start here");
+    let calls = client
+        .request("debug/requestCount", json!({"target": "thread/rollback"}))
+        .await
+        .unwrap();
+    assert_eq!(calls["count"], 0);
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_keeps_last_eight_messages_through_anchor_and_earlier_focus() {
+    let sandbox = unique_test_dir("session-handoff-anchor");
+    let workspace = sandbox.join("workspace");
+    let codex_home = sandbox.join("codex-home");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let state =
+        test_state_with_fake_app_server(workspace.clone(), vec![workspace.clone()], codex_home);
+    let client = app_server_client(&state, "default").await.unwrap();
+    let preamble = format!("{ATTACHMENT_PREAMBLE_START}\nprivate\n{ATTACHMENT_PREAMBLE_END}");
+    client
+        .request(
+            "thread/seed",
+            json!({"thread": {"id": "source", "cwd": workspace, "turns": [
+                {"id":"previous", "items":[
+                    {"type":"userMessage", "text":format!("{preamble}\nEarlier request")},
+                    {"type":"agentMessage", "text":"One"},
+                    {"type":"agentMessage", "text":"Two"}
+                ]},
+                {"id":"anchor", "items":[
+                    {"type":"agentMessage", "text":"Three"},
+                    {"type":"agentMessage", "text":"Four"},
+                    {"type":"commandExecution", "aggregatedOutput":"x".repeat(64 * 1024)},
+                    {"type":"agentMessage", "text":"Five"},
+                    {"type":"agentMessage", "text":"Six"},
+                    {"type":"userMessage", "text":preamble},
+                    {"type":"agentMessage", "message":"Seven"},
+                    {"type":"agentMessage", "text":"Eight\n  done"}
+                ]},
+                {"id":"later", "items":[{"type":"userMessage", "text":"Outside the anchor"}]}
+            ]}}),
+        )
+        .await
+        .unwrap();
+    let handoff =
+        fork_session_payload(&state, "default", "source", "handoff", Some("anchor"), None)
+            .await
+            .unwrap();
+    let draft = handoff["draft"].as_str().unwrap();
+    assert!(draft.contains("Focus request:\nEarlier request\n\n"));
+    assert!(!draft.contains("private"));
+    assert!(!draft.contains("Outside the anchor"));
+    let context = draft.split_once("Recent context:\n").unwrap().1;
+    assert_eq!(
+        context.split_once("\n\n").unwrap().0,
+        "- Assistant: One\n- Assistant: Two\n- Assistant: Three\n- Assistant: Four\n- Assistant: Five\n- Assistant: Six\n- Assistant: Seven\n- Assistant: Eight done"
+    );
+    let _ = fs::remove_dir_all(sandbox);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_attachment_payload_removes_attachment_files() {
     let sandbox = unique_test_dir("attachment-delete-rust");
     let workspace = sandbox.join("workspace");

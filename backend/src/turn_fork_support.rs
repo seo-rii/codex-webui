@@ -5,6 +5,46 @@ use crate::thread_listing_support::{
 use crate::thread_read_support::read_thread_payload;
 use crate::thread_support::rename_session_payload;
 
+fn strip_attachment_preamble(value: &str) -> &str {
+    let trimmed = value.trim();
+    let Some(rest) = trimmed
+        .strip_prefix(ATTACHMENT_PREAMBLE_START)
+        .and_then(|tail| tail.strip_prefix('\n'))
+    else {
+        return trimmed;
+    };
+    let Some((_, tail)) = rest.split_once(&format!("\n{ATTACHMENT_PREAMBLE_END}")) else {
+        return trimmed;
+    };
+    tail.trim()
+}
+
+fn recent_messages(turns: &[Value]) -> impl Iterator<Item = (bool, &str)> {
+    turns
+        .iter()
+        .rev()
+        .flat_map(|turn| turn["items"].as_array().into_iter().flatten().rev())
+        .filter_map(|item| {
+            let is_user = match item["type"].as_str()? {
+                "userMessage" => true,
+                "agentMessage" => false,
+                _ => return None,
+            };
+            let text = item["text"].as_str().or_else(|| item["message"].as_str())?;
+            let text = strip_attachment_preamble(text);
+            (!text.is_empty()).then_some((is_user, text))
+        })
+}
+
+// Only the summary survives the fork. Release the history before a possible rollback.
+fn fork_thread_metadata(mut response: Value) -> Option<Value> {
+    let mut thread = response.get_mut("thread")?.take();
+    if let Some(fields) = thread.as_object_mut() {
+        fields.remove("turns");
+    }
+    Some(thread)
+}
+
 pub(crate) async fn fork_session_payload(
     state: &AppState,
     profile_id: &str,
@@ -32,91 +72,40 @@ pub(crate) async fn fork_session_payload(
     let turns = source_thread
         .get("turns")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let anchor_index = turn_id
+    let visible_count = turn_id
         .filter(|value| !value.trim().is_empty())
         .and_then(|turn_id| {
             turns
                 .iter()
                 .position(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
         })
-        .or_else(|| (!turns.is_empty()).then_some(turns.len() - 1));
-    let visible_turns = anchor_index
-        .map(|index| turns[..=index].to_vec())
-        .unwrap_or_else(|| turns.clone());
-
-    let strip_attachment_preamble = |value: &str| {
-        let trimmed = value.trim();
-        let Some(rest) = trimmed.strip_prefix(&format!("{ATTACHMENT_PREAMBLE_START}\n")) else {
-            return trimmed.to_string();
-        };
-        let Some((_, tail)) = rest.split_once(&format!("\n{ATTACHMENT_PREAMBLE_END}")) else {
-            return trimmed.to_string();
-        };
-        tail.trim_start_matches('\n').trim().to_string()
-    };
-
-    let mut selected_message_text = message_text
+        .map_or(turns.len(), |index| index + 1);
+    let visible_turns = &turns[..visible_count];
+    let preview = strip_attachment_preamble(source_thread["preview"].as_str().unwrap_or_default());
+    let selected_message_text = message_text
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    if selected_message_text.is_none() {
-        for turn in visible_turns.iter().rev() {
-            let Some(items) = turn.get("items").and_then(Value::as_array) else {
-                continue;
-            };
-            for item in items.iter().rev() {
-                if item.get("type").and_then(Value::as_str) != Some("userMessage") {
-                    continue;
-                }
-                let text = strip_attachment_preamble(
-                    item.get("text")
-                        .and_then(Value::as_str)
-                        .or_else(|| item.get("message").and_then(Value::as_str))
-                        .unwrap_or_default(),
-                );
-                if !text.is_empty() {
-                    selected_message_text = Some(text);
-                    break;
-                }
-            }
-            if selected_message_text.is_some() {
-                break;
-            }
-        }
-    }
-    if selected_message_text.is_none() {
-        let preview = strip_attachment_preamble(
-            source_thread
-                .get("preview")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
-        if !preview.is_empty() {
-            selected_message_text = Some(preview);
-        }
-    }
-
-    let mut draft = selected_message_text
-        .as_deref()
-        .map(strip_attachment_preamble)
-        .unwrap_or_default();
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            recent_messages(visible_turns).find_map(|(is_user, text)| is_user.then_some(text))
+        })
+        .unwrap_or(preview);
     let source_name = display_thread_name(
         source_thread.get("name").and_then(Value::as_str),
         source_thread.get("preview").and_then(Value::as_str),
     );
-    let next_name =
-        infer_session_display_title(selected_message_text.as_deref().unwrap_or(draft.as_str()))
-            .or_else(|| source_name.clone());
 
     if mode == "fork" {
-        if draft.trim().is_empty() {
+        if strip_attachment_preamble(selected_message_text).is_empty() {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "There is no message to fork yet.",
             ));
         }
+        let next_name = infer_session_display_title(selected_message_text).or(source_name);
+        let rollback_turns = turns.len() - visible_count;
+        drop(source_thread);
 
         let client = app_server_client_for_session(state, profile_id, source_session_id)
             .await
@@ -151,7 +140,7 @@ pub(crate) async fn fork_session_payload(
                     format!("Failed to fork the session: {error}"),
                 )
             })?;
-        let mut forked_thread = response.get("thread").cloned().ok_or_else(|| {
+        let mut forked_thread = fork_thread_metadata(response).ok_or_else(|| {
             api_error(
                 StatusCode::BAD_GATEWAY,
                 "Codex app-server returned an invalid fork payload.",
@@ -167,9 +156,6 @@ pub(crate) async fn fork_session_payload(
                 )
             })?
             .to_string();
-        let rollback_turns = anchor_index
-            .map(|index| turns.len().saturating_sub(index + 1))
-            .unwrap_or(0);
         if rollback_turns > 0 {
             let rolled_back = client
                 .request(
@@ -186,7 +172,7 @@ pub(crate) async fn fork_session_payload(
                         format!("Failed to roll back the forked session: {error}"),
                     )
                 })?;
-            if let Some(thread) = rolled_back.get("thread").cloned() {
+            if let Some(thread) = fork_thread_metadata(rolled_back) {
                 forked_thread = thread;
             }
         }
@@ -242,89 +228,39 @@ pub(crate) async fn fork_session_payload(
         return Err(api_error(StatusCode::BAD_REQUEST, "Unsupported fork mode."));
     }
 
-    let source_name_for_handoff = source_name
-        .clone()
-        .unwrap_or_else(|| "Source thread".to_string());
-    let preview = strip_attachment_preamble(
-        source_thread
-            .get("preview")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
+    let source_name_for_handoff = source_name.unwrap_or_else(|| "Source thread".to_string());
+    let mut draft = format!(
+        "Continue this task in a fresh thread.\n\nSource thread: {source_name_for_handoff}\nWorking directory: {}",
+        source_thread["cwd"].as_str().unwrap_or_default()
     );
-    let mut entries = Vec::new();
-    for turn in &visible_turns {
-        let Some(items) = turn.get("items").and_then(Value::as_array) else {
-            continue;
-        };
-        for item in items {
-            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-            if item_type != "userMessage" && item_type != "agentMessage" {
-                continue;
-            }
-            let text = strip_attachment_preamble(
-                item.get("text")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("message").and_then(Value::as_str))
-                    .unwrap_or_default(),
-            );
-            if !text.is_empty() {
-                entries.push((item_type == "userMessage", text));
+    draft.truncate(draft.trim_end().len());
+    if !preview.is_empty() {
+        draft.push_str("\n\nCurrent goal:\n");
+        draft.push_str(preview);
+    }
+    if !selected_message_text.is_empty() {
+        draft.push_str("\n\nFocus request:\n");
+        draft.push_str(selected_message_text);
+    }
+    let context = recent_messages(visible_turns).take(8).collect::<Vec<_>>();
+    if !context.is_empty() {
+        draft.push_str("\n\nRecent context:");
+        for (is_user, text) in context.into_iter().rev() {
+            draft.push_str(if is_user {
+                "\n- User:"
+            } else {
+                "\n- Assistant:"
+            });
+            for word in text.split_whitespace() {
+                draft.push(' ');
+                draft.push_str(word);
             }
         }
     }
-
-    let mut sections = vec![format!(
-        "Continue this task in a fresh thread.\n\nSource thread: {source_name_for_handoff}\nWorking directory: {}",
-        source_thread
-            .get("cwd")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    )];
-    if !preview.is_empty() {
-        sections.push(format!("Current goal:\n{preview}"));
-    }
-    if let Some(selected_message_text) = selected_message_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        sections.push(format!("Focus request:\n{selected_message_text}"));
-    }
-    if !entries.is_empty() {
-        sections.push(format!(
-            "Recent context:\n{}",
-            entries
-                .iter()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|(is_user, text)| format!(
-                    "- {}: {}",
-                    if *is_user { "User" } else { "Assistant" },
-                    text.split_whitespace().collect::<Vec<_>>().join(" ")
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ));
-    }
-    sections.push(
-        "Continue from this handoff, preserve any existing constraints, and begin with the most sensible next step."
-            .to_string(),
+    drop(source_thread);
+    draft.push_str(
+        "\n\nContinue from this handoff, preserve any existing constraints, and begin with the most sensible next step."
     );
-    draft = sections
-        .into_iter()
-        .map(|section| section.trim().to_string())
-        .filter(|section| !section.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if draft.trim().is_empty() {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "There is no thread context to hand off yet.",
-        ));
-    }
 
     let handoff_name = format!(
         "{} · Handoff",
@@ -348,15 +284,13 @@ pub(crate) async fn fork_session_payload(
             )
         })?
         .to_string();
-    let saved_draft =
+    let mut saved_draft =
         save_session_draft_payload(state, profile_id, &handoff_session_id, &draft, "message")
             .await?;
-    Ok(json!({
-        "session": session,
-        "draft": saved_draft
-            .get("draft")
-            .cloned()
-            .unwrap_or_else(|| Value::String(draft)),
-        "mode": "handoff"
-    }))
+    let mut payload = json!({ "session": session, "mode": "handoff" });
+    payload["draft"] = saved_draft
+        .get_mut("draft")
+        .map(Value::take)
+        .unwrap_or(Value::String(draft));
+    Ok(payload)
 }

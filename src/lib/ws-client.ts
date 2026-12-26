@@ -57,6 +57,8 @@ type PendingRequest = {
   replayable: boolean;
   sentGeneration: number | null;
   timeoutTimer: ReturnType<typeof setTimeout>;
+  snapshotKey: string | null;
+  retirementTimer?: ReturnType<typeof setTimeout>;
 };
 
 type SessionEventHandler = (event: StreamEvent) => void;
@@ -104,6 +106,9 @@ const ACKNOWLEDGED_SUBSCRIPTION_METHODS = new Set([
 ]);
 const MAX_INFLIGHT_REQUESTS = 20;
 const MAX_INFLIGHT_READ_REQUESTS = 12;
+// Opening a session starts one transcript and one draft read together.
+const MAX_UNWATCHED_SNAPSHOT_READS = MAX_INFLIGHT_READ_REQUESTS - 2;
+const ABANDONED_SNAPSHOT_GRACE_MS = 15_000;
 const WS_GZIP_FRAME_MAGIC = new Uint8Array([0x43, 0x57, 0x5a, 0x31]);
 const DEDUPED_READ_METHODS = new Set([
   "arena/list",
@@ -225,6 +230,22 @@ function sessionSubscriptionKey(sessionId: string, profileId: string | null | un
   return `${normalizeSubscriptionProfileId(profileId)}:${sessionId}`;
 }
 
+function snapshotKeyForRequest(method: string, params: unknown) {
+  if (method !== "session/get" && method !== "session/draft/get" && method !== "session/latestCompletedTurn/get") {
+    return null;
+  }
+  if (!params || typeof params !== "object") return null;
+  const { sessionId, profileId, requestProfileId } = params as Record<string, unknown>;
+  if (typeof sessionId !== "string") return null;
+  const profile = typeof profileId === "string" && profileId.trim() ? profileId : requestProfileId;
+  return sessionSubscriptionKey(sessionId, typeof profile === "string" ? profile : null);
+}
+
+function isReadRequest(request: PendingRequest) {
+  // Draft reads use the same slots but must not deduplicate across a draft write.
+  return request.snapshotKey !== null || DEDUPED_READ_METHODS.has(request.message.method);
+}
+
 function terminalSubscriptionKey(terminalId: string) {
   return `terminal:${terminalId}`;
 }
@@ -247,6 +268,7 @@ export class WebSocketRpcClient {
   private pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private connectionGeneration = 0;
+  private restoringSubscriptions = false;
   private manualClose = false;
   private hasConnectedOnce = false;
   private lastActivityAt = 0;
@@ -307,6 +329,7 @@ export class WebSocketRpcClient {
         }
 
         this.pending.delete(id);
+        clearTimeout(pending.retirementTimer);
         pending.reject(new Error("WebSocket request timed out."));
         this.sendPing(true);
         this.flushPending();
@@ -318,6 +341,7 @@ export class WebSocketRpcClient {
         reject,
         replayable: requestCanReplayAfterReconnect(method, scopedParams),
         sentGeneration: null,
+        snapshotKey: snapshotKeyForRequest(method, scopedParams),
         timeoutTimer
       });
       this.ensureConnected();
@@ -333,6 +357,13 @@ export class WebSocketRpcClient {
       void promise.then(cleanup, cleanup);
     }
     return promise;
+  }
+
+  private discardSnapshot(pending: PendingRequest) {
+    this.pending.delete(pending.message.id);
+    clearTimeout(pending.timeoutTimer);
+    clearTimeout(pending.retirementTimer);
+    pending.reject(new DOMException("Session selection changed.", "AbortError"));
   }
 
   subscribeSession(sessionId: string, handler: SessionEventHandler, options: SessionSubscriptionOptions = {}) {
@@ -382,6 +413,19 @@ export class WebSocketRpcClient {
       this.sessionReadGeneration++;
       const options = this.sessionSubscriptionOptions.get(subscriptionKey);
       this.sessionHandlers.delete(subscriptionKey);
+      // Never send obsolete queued snapshots. Sent reads keep their slots
+      // until a reply or a bounded grace period, even after a quick switch back.
+      for (const pending of this.pending.values()) {
+        if (pending.snapshotKey !== subscriptionKey || pending.retirementTimer) continue;
+        if (pending.sentGeneration === null) {
+          this.discardSnapshot(pending);
+        } else {
+          pending.retirementTimer = setTimeout(() => {
+            this.discardSnapshot(pending);
+            this.flushPending();
+          }, ABANDONED_SNAPSHOT_GRACE_MS);
+        }
+      }
       const state = this.sessionSubscriptionStates.get(subscriptionKey) ?? {
         sessionId,
         options: options ?? {
@@ -563,6 +607,7 @@ export class WebSocketRpcClient {
 
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timeoutTimer);
+      clearTimeout(pending.retirementTimer);
       pending.reject(new Error(message));
     }
     this.pending.clear();
@@ -600,7 +645,13 @@ export class WebSocketRpcClient {
       this.reconnectAttempt = 0;
       this.connectionGeneration += 1;
       this.startHeartbeat();
-      this.restoreSubscriptions();
+      // Enqueue every subscription before replayed requests can fill the socket.
+      this.restoringSubscriptions = true;
+      try {
+        this.restoreSubscriptions();
+      } finally {
+        this.restoringSubscriptions = false;
+      }
       this.flushPending();
       this.setConnectionState("connected");
 
@@ -732,6 +783,7 @@ export class WebSocketRpcClient {
 
       this.pending.delete(payload.id);
       clearTimeout(pending.timeoutTimer);
+      clearTimeout(pending.retirementTimer);
       if (payload.ok) {
         pending.resolve(payload.result);
       } else {
@@ -801,7 +853,7 @@ export class WebSocketRpcClient {
   }
 
   private flushPending() {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+    if (this.restoringSubscriptions || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
       return;
     }
 
@@ -809,10 +861,14 @@ export class WebSocketRpcClient {
       if (pending.sentGeneration === this.connectionGeneration) {
         continue;
       }
+      if (pending.retirementTimer) {
+        this.discardSnapshot(pending);
+        continue;
+      }
       if (pending.sentGeneration !== null && !pending.replayable) {
         this.pending.delete(id);
         clearTimeout(pending.timeoutTimer);
-        const skippedReadReplay = DEDUPED_READ_METHODS.has(pending.message.method);
+        const skippedReadReplay = isReadRequest(pending);
         pending.reject(
           new Error(
             skippedReadReplay
@@ -828,31 +884,41 @@ export class WebSocketRpcClient {
 
     let inflightRequests = 0;
     let inflightReadRequests = 0;
-    const queuedRequests = [...this.pending.values()].sort(
-      (left, right) =>
-        Number(ACKNOWLEDGED_SUBSCRIPTION_METHODS.has(right.message.method)) -
-        Number(ACKNOWLEDGED_SUBSCRIPTION_METHODS.has(left.message.method))
-    );
-    for (const pending of queuedRequests) {
-      if (pending.sentGeneration !== this.connectionGeneration) {
-        continue;
-      }
-      inflightRequests += 1;
-      if (DEDUPED_READ_METHODS.has(pending.message.method)) {
-        inflightReadRequests += 1;
+    const subscriptions: PendingRequest[] = [];
+    const queuedRequests: PendingRequest[] = [];
+    const deferredReads: PendingRequest[] = [];
+    for (const pending of this.pending.values()) {
+      if (pending.sentGeneration === this.connectionGeneration) {
+        inflightRequests += 1;
+        if (isReadRequest(pending)) inflightReadRequests += 1;
+      } else if (ACKNOWLEDGED_SUBSCRIPTION_METHODS.has(pending.message.method)) {
+        subscriptions.push(pending);
+      } else if (!isReadRequest(pending)) {
+        // Promote watched snapshots only within consecutive reads. A draft
+        // read must never jump ahead of a queued save while connecting.
+        for (const read of deferredReads) queuedRequests.push(read);
+        deferredReads.length = 0;
+        queuedRequests.push(pending);
+      } else if (pending.snapshotKey && this.sessionHandlers.has(pending.snapshotKey)) {
+        queuedRequests.push(pending);
+      } else {
+        deferredReads.push(pending);
       }
     }
 
-    for (const pending of queuedRequests) {
-      if (pending.sentGeneration === this.connectionGeneration) {
-        continue;
-      }
-
-      const isReadRequest = DEDUPED_READ_METHODS.has(pending.message.method);
+    for (const pending of subscriptions.concat(queuedRequests, deferredReads)) {
+      const read = isReadRequest(pending);
       if (inflightRequests >= MAX_INFLIGHT_REQUESTS) {
         break;
       }
-      if (isReadRequest && inflightReadRequests >= MAX_INFLIGHT_READ_REQUESTS) {
+      if (read && inflightReadRequests >= MAX_INFLIGHT_READ_REQUESTS) {
+        continue;
+      }
+      if (
+        pending.snapshotKey &&
+        !this.sessionHandlers.has(pending.snapshotKey) &&
+        inflightReadRequests >= MAX_UNWATCHED_SNAPSHOT_READS
+      ) {
         continue;
       }
 
@@ -860,7 +926,7 @@ export class WebSocketRpcClient {
         this.socket.send(JSON.stringify(pending.message));
         pending.sentGeneration = this.connectionGeneration;
         inflightRequests += 1;
-        if (isReadRequest) {
+        if (read) {
           inflightReadRequests += 1;
         }
       } catch {
@@ -871,18 +937,31 @@ export class WebSocketRpcClient {
   }
 
   private restoreSubscriptions() {
+    // A subscription belongs to one socket, including changes still queued
+    // when that socket closed. Rebuild from current listeners, not old ACKs.
+    for (const [id, pending] of this.pending) {
+      if (!ACKNOWLEDGED_SUBSCRIPTION_METHODS.has(pending.message.method)) continue;
+      this.pending.delete(id);
+      clearTimeout(pending.timeoutTimer);
+      pending.reject(new Error("WebSocket subscription superseded by reconnect."));
+    }
+
     for (const [subscriptionKey, state] of this.sessionSubscriptionStates.entries()) {
       this.clearSessionSubscriptionRetry(state);
-      state.syncedGeneration = null;
       if (state.desired) {
+        // The old sync loop checks object identity after awaiting its ACK.
+        this.sessionSubscriptionStates.set(subscriptionKey, { ...state, syncedGeneration: null, syncing: false });
         void this.syncSessionSubscription(subscriptionKey);
+      } else {
+        this.sessionSubscriptionStates.delete(subscriptionKey);
+        this.sessionSubscriptionOptions.delete(subscriptionKey);
       }
     }
 
     for (const [subscriptionKey, state] of this.auxiliarySubscriptionStates.entries()) {
       this.clearAuxiliarySubscriptionRetry(state);
-      state.syncedGeneration = null;
       if (state.desired) {
+        this.auxiliarySubscriptionStates.set(subscriptionKey, { ...state, syncedGeneration: null, syncing: false });
         void this.syncAuxiliarySubscription(subscriptionKey);
       } else {
         this.auxiliarySubscriptionStates.delete(subscriptionKey);
